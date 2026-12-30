@@ -304,4 +304,7 @@ to the 2000 px limit), `internal/install`.
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE). The original's copyright is kept there.
+MIT, see [LICENSE](LICENSE).
+
+Inspired by [blender-mcp](https://github.com/ricky-yosh/blender-mcp) by Ricky
+Yoshioka. This is an independent implementation and contains none of its code.

@@ -22,7 +22,7 @@ for the idea and the Godot angle.
 | several agent sessions  | —                                   | any number of clients at once                            |
 | no Blender open         | fails                               | starts a headless Blender itself                         |
 | seeing the scene        | —                                   | viewport capture and renders as images (≤ 2000 px)       |
-| tools                   | 20                                  | 71                                                       |
+| tools                   | 20                                  | 74                                                       |
 | undo                    | —                                   | each tool call is one Ctrl-Z in the GUI                  |
 | install                 | copy a file, enable by hand         | `blender-mcp install`                                    |
 
@@ -94,7 +94,7 @@ Workbench renders through the scene camera.
 | `BLENDER_MCP_FILE` |         | a `.blend` a headless Blender opens                                  |
 | `BLENDER_MCP_PYTHON` | `on`  | `off`: no `execute_python`, plain data paths only (see Security)     |
 | `BLENDER_MCP_READ_ONLY` | `0` | `1`: only tools that do not change the scene or disk                 |
-| `BLENDER_MCP_TOOLS` | `all` | `core`, or a comma list of groups: `scene`, `objects`, `mesh`, `modifiers`, `materials`, `nodes`, `camera`, `animation`, `io`, `capture`, `physics`, `shapes`, `generic` (and later `checks`, `rigging`, `assets`) |
+| `BLENDER_MCP_TOOLS` | `all` | `core`, or a comma list of groups: `scene`, `objects`, `mesh`, `modifiers`, `materials`, `nodes`, `camera`, `animation`, `io`, `capture`, `physics`, `shapes`, `checks`, `generic` (and later `rigging`, `assets`) |
 
 Every tool's schema is sent with every request. All tools come to about
 45 KB (roughly 11k tokens); `core` (scene, objects, materials, camera, io,
@@ -121,6 +121,10 @@ Klaudia's tool search, pay neither up front.
 - **Physics**: `add_physics` (cloth with presets, welding and pinning; collision; rigid and soft
   bodies), `simulate` (runs frame by frame with progress, then freezes the result)
 - **Shapes**: `separate` (by material or loose part, e.g. for an exploded view), `create_text`
+- **Checks**: `mesh_check` (duplicate vertices, non-manifold, loose, interior and zero-area faces,
+  flipped normals, n-gons), `mesh_repair` (reports the check before and after),
+  `check_game_ready` (triangle and texture budgets, unapplied scale, origin, UVs, materials, bone
+  influences); every problem names the tool that fixes it
 - **Animation & rigging**: `animate`, `set_keyframe`, `list_actions`,
   `create_armature`, `add_bones`
 - **Godot & I/O**: `export_gltf`, `export_selected_gltf`, `set_godot_custom_properties`,
@@ -164,7 +168,7 @@ go test ./...                                          # unit tests
 BLENDER_MCP_INTEGRATION=1 go test ./internal/server    # every tool against a real headless Blender
 ```
 
-The integration test is one modelling session through all 71 tools, ending
+The integration test is one modelling session through all 74 tools, ending
 in a glTF export, an import round-trip and a save/reopen. It fails if a
 registered tool has no step in it.
 

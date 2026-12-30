@@ -107,6 +107,22 @@ To have it in one project only, put the same thing in that project's
 already open to reconnect. If a long render times out, set `"timeout"` (in
 seconds) on the `blender` entry.
 
+Settings go in the entry's `env`. For example, to add the Poly Haven tools
+(off by default, since they reach a third-party service):
+
+```json
+{
+  "mcpServers": {
+    "blender": {
+      "command": "/Users/you/.local/bin/blender-mcp",
+      "env": { "BLENDER_MCP_TOOLS": "all,assets" }
+    }
+  }
+}
+```
+
+The other settings are under [Configuration](#configuration).
+
 Other clients are under [Use it from an agent](#use-it-from-an-agent).
 
 **5. Check it.** Open Blender, start your agent, and ask it to call

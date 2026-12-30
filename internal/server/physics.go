@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -36,11 +37,6 @@ type simulateIn struct {
 	FrameStart int      `json:"frame_start,omitempty" jsonschema:"default the scene start"`
 	Freeze     []string `json:"freeze,omitempty" jsonschema:"objects to freeze in their simulated state at frame_end: cloth and soft bodies keep the shape, rigid bodies keep where they landed, and their physics is removed"`
 	Rewind     *bool    `json:"rewind,omitempty" jsonschema:"go back to frame_start after freezing (default true), so animation plays from the start with the frozen result in place"`
-}
-
-type separateIn struct {
-	Object string `json:"object"`
-	By     string `json:"by,omitempty" jsonschema:"MATERIAL (default: one object per material), LOOSE (one per unconnected part)"`
 }
 
 type setCameraIn struct {
@@ -355,97 +351,198 @@ func (s *Server) progress(ctx context.Context, req *mcp.CallToolRequest, n, tota
 	_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{ProgressToken: token, Progress: n, Total: total, Message: msg})
 }
 
-func (s *Server) registerShapes() {
-	add(s, &mcp.Tool{
-		Name:        "blender_separate",
-		Description: "Split a mesh object into several: one per material (e.g. pull a lens off a camera body) or one per loose part. Returns the new objects, ready to move or animate independently, e.g. for an exploded view.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in separateIn) (any, error) {
+type separateIn struct {
+	Object    string   `json:"object"`
+	By        string   `json:"by,omitempty" jsonschema:"MATERIAL (default: one object per material) or LOOSE (one per unconnected part); ignored when materials is given"`
+	Materials []string `json:"materials,omitempty" jsonschema:"pull only the faces with these materials off, into one new object"`
+	Name      string   `json:"name,omitempty" jsonschema:"name for the new object when pulling materials off (default: the first material's name)"`
+}
+
+type partInfo struct {
+	Name      string    `json:"name"`
+	Materials []string  `json:"materials"`
+	Faces     int       `json:"faces"`
+	Center    []float64 `json:"center"`
+	Original  bool      `json:"original"`
+}
+
+// materialsUsed is the set of material names a mesh's faces use, read as
+// arrays and counted here, in Go.
+func (s *Server) materialsUsed(ctx context.Context, req *mcp.CallToolRequest, object string) ([]string, int, error) {
+	obj := bridge.Obj(object)
+	res, err := s.batch(ctx, req, "",
+		bridge.List(obj+".material_slots", "name"),
+		bridge.Array(obj+".data.polygons", "material_index", 1, "int"))
+	if err != nil {
+		return nil, 0, err
+	}
+	slots, err := decode[[]struct {
+		Name string `json:"name"`
+	}](res[0])
+	if err != nil {
+		return nil, 0, err
+	}
+	arr, err := decode[bridge.PackedArray](res[1])
+	if err != nil {
+		return nil, 0, err
+	}
+	idx, err := arr.Ints()
+	if err != nil {
+		return nil, 0, err
+	}
+	seen := map[string]bool{}
+	for _, i := range idx {
+		if int(i) < len(slots) && slots[i].Name != "" {
+			seen[slots[i].Name] = true
+		}
+	}
+	return sortedKeys(seen), len(idx), nil
+}
+
+func (s *Server) objectNames(ctx context.Context, req *mcp.CallToolRequest) (map[string]bool, error) {
+	res, err := s.batch(ctx, req, "", bridge.List("bpy.data.objects", "name"))
+	if err != nil {
+		return nil, err
+	}
+	objs, err := decode[[]struct {
+		Name string `json:"name"`
+	}](res[0])
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for _, o := range objs {
+		out[o.Name] = true
+	}
+	return out, nil
+}
+
+func (s *Server) separate(ctx context.Context, req *mcp.CallToolRequest, in separateIn) (any, error) {
+	obj := bridge.Obj(in.Object)
+	sel := selection(in.Object, nil)
+	before, err := s.objectNames(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	var steps []bridge.Step
+	if len(in.Materials) > 0 {
+		res, err := s.batch(ctx, req, "", bridge.List(obj+".material_slots", "name"))
+		if err != nil {
+			return nil, err
+		}
+		slots, err := decode[[]struct {
+			Name string `json:"name"`
+		}](res[0])
+		if err != nil {
+			return nil, err
+		}
+		steps = append(steps, bridge.Op("mesh.select_all", map[string]any{"action": "DESELECT"}).Ctx(sel).Mode("EDIT"))
+		for _, m := range in.Materials {
+			slot := -1
+			for i, sl := range slots {
+				if sl.Name == m {
+					slot = i
+				}
+			}
+			if slot < 0 {
+				names := make([]string, len(slots))
+				for i, sl := range slots {
+					names[i] = sl.Name
+				}
+				return nil, fmt.Errorf("%q has no material %q; it has %s", in.Object, m, strings.Join(names, ", "))
+			}
+			steps = append(steps,
+				bridge.Set(obj, map[string]any{"active_material_index": slot}),
+				bridge.Op("object.material_slot_select", nil).Ctx(sel).Mode("EDIT"))
+		}
+		steps = append(steps, bridge.Op("mesh.separate", map[string]any{"type": "SELECTED"}).Ctx(sel).Mode("EDIT"))
+	} else {
 		by := strings.ToUpper(or(in.By, "MATERIAL"))
 		if by != "MATERIAL" && by != "LOOSE" {
 			return nil, fmt.Errorf("by %q: want MATERIAL or LOOSE", in.By)
 		}
-		names := bridge.Get("bpy.data").Props(map[string]string{"objects": "=[o.name for o in _o.objects]"})
-		sel := selection(in.Object, nil)
-		res, err := s.batch(ctx, req, "separate "+in.Object,
-			names,
+		steps = append(steps,
 			bridge.Op("mesh.select_all", map[string]any{"action": "SELECT"}).Ctx(sel).Mode("EDIT"),
-			bridge.Op("mesh.separate", map[string]any{"type": by}).Ctx(sel).Mode("EDIT"),
-			names)
+			bridge.Op("mesh.separate", map[string]any{"type": by}).Ctx(sel).Mode("EDIT"))
+	}
+	if _, err := s.batch(ctx, req, "separate "+in.Object, steps...); err != nil {
+		return nil, err
+	}
+	after, err := s.objectNames(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	var added []string
+	for n := range after {
+		if !before[n] {
+			added = append(added, n)
+		}
+	}
+	slices.Sort(added)
+
+	// Name new parts for what they are, not "Camera_01.003". The original
+	// object keeps its name: its children and constraints point at it.
+	var renames []bridge.Step
+	for i, n := range added {
+		mats, _, err := s.materialsUsed(ctx, req, n)
 		if err != nil {
 			return nil, err
 		}
-		before, err := decode[struct{ Objects []string }](res[0])
+		want := ""
+		switch {
+		case len(in.Materials) > 0 && in.Name != "":
+			want = in.Name
+		case len(mats) > 0:
+			want = mats[0]
+		}
+		if want != "" && want != n {
+			// Hold the object by reference, then rename through it: a path by
+			// name stops resolving the moment the name changes.
+			k := len(renames)
+			renames = append(renames,
+				bridge.Get(bridge.Obj(n)),
+				bridge.Set(fmt.Sprintf("$%d", k), map[string]any{"name": want}),
+				bridge.Get(fmt.Sprintf("$%d", k), "name"))
+			added[i] = "" // filled from the rename's result below
+		}
+	}
+	if len(renames) > 0 {
+		res, err := s.batch(ctx, req, "separate "+in.Object, renames...)
 		if err != nil {
 			return nil, err
 		}
-		after, err := decode[struct{ Objects []string }](res[3])
-		if err != nil {
-			return nil, err
-		}
-		had := map[string]bool{}
-		for _, n := range before.Objects {
-			had[n] = true
-		}
-		parts := []string{in.Object}
-		for _, n := range after.Objects {
-			if !had[n] {
-				parts = append(parts, n)
+		j := 0
+		for i := range added {
+			if added[i] == "" {
+				// Blender may have added a .001 suffix; use what it chose.
+				if added[i], err = nameOf(res[3*j+2]); err != nil {
+					return nil, err
+				}
+				j++
 			}
 		}
-		// Name each new part after its material, so a caller can address
-		// "Camera_01_lens" rather than "Camera_01.003". The original keeps
-		// its name: other things (parents, constraints) may point at it.
-		used := "=sorted({_o.material_slots[p.material_index].material.name for p in _o.data.polygons if p.material_index < len(_o.material_slots) and _o.material_slots[p.material_index].material})"
-		var reads []bridge.Step
-		for _, p := range parts {
-			reads = append(reads, bridge.Get(bridge.Obj(p)).Props(map[string]string{"materials": used}))
-		}
-		res, err = s.batch(ctx, req, "", reads...)
+	}
+	parts := []partInfo{}
+	for _, n := range append([]string{in.Object}, added...) {
+		mats, faces, err := s.materialsUsed(ctx, req, n)
 		if err != nil {
 			return nil, err
 		}
-		var renames []bridge.Step
-		for i, p := range parts[1:] {
-			got, err := decode[struct {
-				Materials []string `json:"materials"`
-			}](res[i+1])
-			if err == nil && len(got.Materials) == 1 {
-				renames = append(renames, bridge.Set(bridge.Obj(p), map[string]any{"name": got.Materials[0]}))
-			}
-		}
-		var steps []bridge.Step
-		if len(renames) > 0 {
-			// Renames change the names the reads below must use, so they
-			// go first and the reads find parts by data instead.
-			if _, err := s.batch(ctx, req, "", renames...); err != nil {
-				return nil, err
-			}
-		}
-		res, err = s.batch(ctx, req, "", bridge.Get("bpy.data").Props(map[string]string{"objects": "=[o.name for o in _o.objects]"}))
+		lo, hi, err := s.worldBounds(ctx, req, []string{n})
 		if err != nil {
 			return nil, err
 		}
-		final, err := decode[struct{ Objects []string }](res[0])
-		if err != nil {
-			return nil, err
-		}
-		for _, n := range final.Objects {
-			if had[n] && n != in.Object {
-				continue
-			}
-			steps = append(steps, bridge.Get(bridge.Obj(n)).Props(map[string]string{
-				"name":      "name",
-				"materials": used,
-				"vertices":  "=len(_o.data.vertices)",
-				"center":    "=list(sum((_o.matrix_world @ mathutils.Vector(c) for c in _o.bound_box), mathutils.Vector()) / 8)",
-			}))
-		}
-		res, err = s.batch(ctx, req, "", steps...)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"parts": res}, nil
-	})
+		c := lo.add(hi).scale(0.5)
+		parts = append(parts, partInfo{Name: n, Materials: mats, Faces: faces, Center: c[:], Original: n == in.Object})
+	}
+	return map[string]any{"parts": parts, "note": "the original object keeps its name, parent, children and constraints"}, nil
+}
+
+func (s *Server) registerShapes() {
+	add(s, &mcp.Tool{
+		Name:        "blender_separate",
+		Description: "Split a mesh object: pull just some materials off into a new object (e.g. the lens off a camera body), or split it into one object per material or per loose part. The original object keeps its name, children and constraints; the result marks which part that is.",
+	}, s.separate)
 
 	add(s, &mcp.Tool{
 		Name:        "blender_create_text",

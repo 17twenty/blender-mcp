@@ -330,6 +330,34 @@ func TestHeadlessIntegration(t *testing.T) {
 			}
 		}},
 		{tool: "blender_separate", args: map[string]any{"object": "Body", "by": "VIBES"}, wantErr: "want MATERIAL or LOOSE"},
+		// Pull one material off: the original object keeps its name and
+		// its child, and only the named material moves.
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "Duo", "location": []float64{-8, 4, 1}}},
+		{tool: "blender_assign_material", args: map[string]any{"object": "Duo", "material": "Wood"}},
+		{tool: "blender_create_object", args: map[string]any{"type": "CYLINDER", "name": "DuoLensSrc", "location": []float64{-8, 2.8, 1}, "rotation": []float64{90, 0, 0}, "size": 0.5}},
+		{tool: "blender_assign_material", args: map[string]any{"object": "DuoLensSrc", "material": "Steel"}},
+		{tool: "blender_join_objects", args: map[string]any{"objects": []string{"DuoLensSrc"}, "into": "Duo"}},
+		{tool: "blender_create_object", args: map[string]any{"type": "EMPTY", "name": "DuoChild", "location": []float64{-8, 4, 3}}},
+		{tool: "blender_set_parent", args: map[string]any{"child": "DuoChild", "parent": "Duo"}},
+		{tool: "blender_separate", args: map[string]any{"object": "Duo", "materials": []string{"Steel"}, "name": "DuoLens"}, check: func(t *testing.T, r result) {
+			parts, _ := r.json["parts"].([]any)
+			if len(parts) != 2 {
+				t.Fatalf("want 2 parts, got %s", r.text)
+			}
+			orig, lens := parts[0].(map[string]any), parts[1].(map[string]any)
+			if orig["name"] != "Duo" || orig["original"] != true || strings.Join(toStrings(orig["materials"]), ",") != "Wood" {
+				t.Errorf("original part: %v", orig)
+			}
+			if lens["name"] != "DuoLens" || lens["original"] != false || strings.Join(toStrings(lens["materials"]), ",") != "Steel" {
+				t.Errorf("pulled-off part: %v", lens)
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "DuoChild"}, check: func(t *testing.T, r result) {
+			if r.json["parent"] != "Duo" {
+				t.Errorf("the child lost its parent: %s", r.text)
+			}
+		}},
+		{tool: "blender_separate", args: map[string]any{"object": "Duo", "materials": []string{"Unobtainium"}}, wantErr: `no material "Unobtainium"`},
 
 		// Text
 		// Checks: a cube built inside out with a seam (a duplicated

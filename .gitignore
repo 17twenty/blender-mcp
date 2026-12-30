@@ -3,3 +3,4 @@
 /blender-mcp
 __pycache__/
 *.pyc
+/dist/

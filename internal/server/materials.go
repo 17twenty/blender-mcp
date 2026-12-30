@@ -62,22 +62,31 @@ func rgba(c []float64) ([]float64, error) {
 // principled finds a material's Principled BSDF by type: a material
 // imported or renamed by hand need not call it "Principled BSDF".
 func (s *Server) principled(ctx context.Context, req *mcp.CallToolRequest, material string) (string, error) {
-	res, err := s.batch(ctx, req, "", bridge.Get(matPath(material)).Props(map[string]string{
-		"node": "=next((n.name for n in _o.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None) if _o.node_tree else None",
-	}))
+	res, err := s.batch(ctx, req, "", bridge.Get(matPath(material), "node_tree.name"))
 	if err != nil {
 		return "", err
 	}
-	got, err := decode[struct {
-		Node *string `json:"node"`
-	}](res[0])
-	if err != nil {
-		return "", err
+	var nodes []struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
 	}
-	if got.Node == nil {
-		return "", fmt.Errorf("material %q has no Principled BSDF node; edit its nodes with blender_add_node / blender_link_nodes", material)
+	if tree, _ := decode[map[string]*string](res[0]); tree["node_tree.name"] != nil {
+		if res, err = s.batch(ctx, req, "", bridge.List(matPath(material)+".node_tree.nodes", "name", "type")); err != nil {
+			return "", err
+		}
+		if nodes, err = decode[[]struct {
+			Name string `json:"name"`
+			Type string `json:"type"`
+		}](res[0]); err != nil {
+			return "", err
+		}
 	}
-	return bridge.Item(matPath(material)+".node_tree.nodes", *got.Node), nil
+	for _, n := range nodes {
+		if n.Type == "BSDF_PRINCIPLED" {
+			return bridge.Item(matPath(material)+".node_tree.nodes", n.Name), nil
+		}
+	}
+	return "", fmt.Errorf("material %q has no Principled BSDF node; edit its nodes with blender_add_node / blender_link_nodes", material)
 }
 
 // applyPBR sets whichever pbr fields are present on the Principled BSDF.
@@ -354,9 +363,6 @@ func (s *Server) registerNodes() {
 				"value": "=getattr(_o, 'default_value', None)",
 			}).Depth(2),
 			bridge.List(node+".outputs").Props(map[string]string{"name": "name", "type": "type", "linked": "is_linked"}),
-			bridge.Get(node).Props(map[string]string{
-				"properties": "=dict((p.identifier, getattr(_o, p.identifier)) for p in _o.bl_rna.properties if p.identifier not in bpy.types.Node.bl_rna.properties.keys())",
-			}).Depth(2),
 		)
 		if err != nil {
 			return nil, err
@@ -365,10 +371,15 @@ func (s *Server) registerNodes() {
 		if err != nil {
 			return nil, err
 		}
-		props, _ := decode[map[string]any](res[3])
+		// A node's own settings, not the ones every node has (name,
+		// location, ...).
+		props, err := s.rnaProps(ctx, req, node, "bpy.types.Node")
+		if err != nil {
+			return nil, err
+		}
 		info["inputs"] = json.RawMessage(res[1])
 		info["outputs"] = json.RawMessage(res[2])
-		info["properties"] = props["properties"]
+		info["properties"] = props
 		return info, nil
 	})
 

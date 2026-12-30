@@ -167,10 +167,13 @@ func (s *Server) registerPhysics() {
 		}
 		out := map[string]any{"object": in.Object, "physics": typ}
 		if typ == "CLOTH" {
-			res, err := s.batch(ctx, req, "", bridge.Get(obj).Props(map[string]string{
-				"vertices": "=len(_o.data.vertices)",
-				"pinned":   "=len([v for v in _o.data.vertices if any(g.group == _o.vertex_groups['pin'].index for g in v.groups)]) if 'pin' in _o.vertex_groups else 0",
-			}))
+			steps := []bridge.Step{bridge.Get(obj + ".data").Props(map[string]string{"vertices": "=len(_o.vertices)"})}
+			if in.PinNear != "" {
+				steps = append(steps,
+					bridge.Get(obj+`.vertex_groups["pin"]`, "index"),
+					bridge.Nested(obj+".data.vertices", "groups", []string{"group"}, "group"))
+			}
+			res, err := s.batch(ctx, req, "", steps...)
 			if err != nil {
 				return nil, err
 			}
@@ -178,7 +181,28 @@ func (s *Server) registerPhysics() {
 			if err != nil {
 				return nil, err
 			}
-			out["vertices"], out["pinned"] = got["vertices"], got["pinned"]
+			pinned := 0
+			if in.PinNear != "" {
+				pin, err := decode[struct {
+					Index int `json:"index"`
+				}](res[1])
+				if err != nil {
+					return nil, err
+				}
+				nr, err := bridge.DecodeNested(res[2])
+				if err != nil {
+					return nil, err
+				}
+				in := map[int32]bool{}
+				groups := nr.Ints["group"]
+				for i, p := range nr.Parent {
+					if i < len(groups) && int(groups[i]) == pin.Index {
+						in[p] = true
+					}
+				}
+				pinned = len(in)
+			}
+			out["vertices"], out["pinned"] = got["vertices"], pinned
 			out["preset"] = strings.ToUpper(or(in.Preset, "COTTON"))
 		}
 		return out, nil
@@ -203,25 +227,15 @@ func (s *Server) registerPhysics() {
 		}
 		// Cloth caches end at the scene's end frame by default; a sim run
 		// past it silently stops moving.
-		res, err := s.batch(ctx, req, "", bridge.Get(scenePath).Props(map[string]string{
-			// A rigid-body world with only passive bodies left (after the
-			// active ones were frozen) has nothing to move.
-			"caches": "=[repr(m.point_cache) for o in _o.objects for m in o.modifiers if m.type in ('CLOTH', 'SOFT_BODY')] + ([repr(_o.rigidbody_world.point_cache)] if _o.rigidbody_world and _o.rigidbody_world.collection and any(o.rigid_body and o.rigid_body.type == 'ACTIVE' for o in _o.rigidbody_world.collection.objects) else [])",
-		}))
+		caches, err := s.pointCaches(ctx, req)
 		if err != nil {
 			return nil, err
 		}
-		caches, err := decode[struct {
-			Caches []string `json:"caches"`
-		}](res[0])
-		if err != nil {
-			return nil, err
-		}
-		if len(caches.Caches) == 0 {
+		if len(caches) == 0 {
 			return nil, fmt.Errorf("nothing to simulate: add cloth, a soft body or a rigid body with blender_add_physics")
 		}
 		var cacheSteps []bridge.Step
-		for _, c := range caches.Caches {
+		for _, c := range caches {
 			cacheSteps = append(cacheSteps, bridge.Set(c, map[string]any{"frame_start": start, "frame_end": in.FrameEnd}))
 		}
 		if _, err := s.batch(ctx, req, "", cacheSteps...); err != nil {
@@ -305,23 +319,95 @@ func (s *Server) verticesInside(ctx context.Context, req *mcp.CallToolRequest, o
 	return idx, nil
 }
 
+// pointCaches is the path of every physics cache a simulation should
+// step: each cloth and soft-body modifier's, and the rigid-body world's
+// if any active body is left in it (frozen active bodies leave only
+// passive ones, which have nothing to move).
+func (s *Server) pointCaches(ctx context.Context, req *mcp.CallToolRequest) ([]string, error) {
+	res, err := s.batch(ctx, req, "",
+		bridge.List(scenePath+".objects", "name"),
+		bridge.Get(scenePath, "rigidbody_world.collection.name"))
+	if err != nil {
+		return nil, err
+	}
+	objs, err := names(res[0])
+	if err != nil {
+		return nil, err
+	}
+	rbw, _ := decode[map[string]*string](res[1])
+	var steps []bridge.Step
+	for _, o := range objs {
+		steps = append(steps, bridge.List(bridge.Obj(o)+".modifiers", "name", "type"))
+	}
+	hasWorld := rbw["rigidbody_world.collection.name"] != nil
+	if hasWorld {
+		steps = append(steps, bridge.List(scenePath+".rigidbody_world.collection.objects").Props(map[string]string{"type": "rigid_body.type"}))
+	}
+	var caches []string
+	if len(steps) == 0 {
+		return caches, nil
+	}
+	if res, err = s.batch(ctx, req, "", steps...); err != nil {
+		return nil, err
+	}
+	for i, o := range objs {
+		mods, err := decode[[]struct {
+			Name string `json:"name"`
+			Type string `json:"type"`
+		}](res[i])
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range mods {
+			if m.Type == "CLOTH" || m.Type == "SOFT_BODY" {
+				caches = append(caches, modPath(o, m.Name)+".point_cache")
+			}
+		}
+	}
+	if hasWorld {
+		bodies, err := decode[[]struct {
+			Type *string `json:"type"`
+		}](res[len(objs)])
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range bodies {
+			if b.Type != nil && *b.Type == "ACTIVE" {
+				caches = append(caches, scenePath+".rigidbody_world.point_cache")
+				break
+			}
+		}
+	}
+	return caches, nil
+}
+
 // freeze bakes an object's simulated state into it and removes its physics.
 func (s *Server) freeze(ctx context.Context, req *mcp.CallToolRequest, name string) error {
 	obj := bridge.Obj(name)
-	res, err := s.batch(ctx, req, "", bridge.Get(obj).Props(map[string]string{
-		"mods":  "=[m.name for m in _o.modifiers if m.type in ('CLOTH', 'SOFT_BODY')]",
-		"rigid": "=_o.rigid_body is not None",
-	}))
+	res, err := s.batch(ctx, req, "",
+		bridge.List(obj+".modifiers", "name", "type"),
+		bridge.Get(obj, "rigid_body"))
 	if err != nil {
 		return err
 	}
-	got, err := decode[struct {
-		Mods  []string `json:"mods"`
-		Rigid bool     `json:"rigid"`
+	mods, err := decode[[]struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
 	}](res[0])
 	if err != nil {
 		return err
 	}
+	rb, _ := decode[map[string]json.RawMessage](res[1])
+	var got struct {
+		Mods  []string
+		Rigid bool
+	}
+	for _, m := range mods {
+		if m.Type == "CLOTH" || m.Type == "SOFT_BODY" {
+			got.Mods = append(got.Mods, m.Name)
+		}
+	}
+	got.Rigid = string(rb["rigid_body"]) != "null" && len(rb["rigid_body"]) > 0
 	sel := selection(name, nil)
 	var steps []bridge.Step
 	for _, m := range got.Mods {
@@ -642,7 +728,7 @@ func (s *Server) registerCameraExtras() {
 				"type":           "data.type",
 				"dof":            "data.dof.use_dof",
 				"f_stop":         "data.dof.aperture_fstop",
-				"focus_object":   "=_o.data.dof.focus_object.name if _o.data.dof.focus_object else None",
+				"focus_object":   "data.dof.focus_object.name",
 				"focus_distance": "data.dof.focus_distance",
 			}))
 		if err != nil {

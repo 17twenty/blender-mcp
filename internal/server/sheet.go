@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -76,7 +77,7 @@ func (s *Server) contactSheet(ctx context.Context, req *mcp.CallToolRequest, in 
 
 	// Save what the renders change; put it back however this ends.
 	res, err := s.batch(ctx, req, "", bridge.Get(scenePath).Props(map[string]string{
-		"camera": "=_o.camera.name if _o.camera else None",
+		"camera": "camera.name",
 		"rx":     "render.resolution_x",
 		"ry":     "render.resolution_y",
 		"color":  "display.shading.color_type",
@@ -100,10 +101,20 @@ func (s *Server) contactSheet(ctx context.Context, req *mcp.CallToolRequest, in 
 		if saved.Camera != nil {
 			restore = append(restore, bridge.Set(scenePath, map[string]any{"camera": bridge.Ref(bridge.Obj(*saved.Camera))}))
 		}
-		restore = append(restore,
-			bridge.Get(fmt.Sprintf("[bpy.data.objects.remove(o) for o in bpy.data.objects if o.name == %s]", bridge.Py(sheetCam))),
-			bridge.Get(fmt.Sprintf("[bpy.data.cameras.remove(c) for c in bpy.data.cameras if c.name == %s]", bridge.Py(sheetCam))))
-		_, _ = s.batch(context.WithoutCancel(ctx), req, "", restore...)
+		bg := context.WithoutCancel(ctx)
+		if res, err := s.batch(bg, req, "", bridge.List("bpy.data.objects", "name"), bridge.List("bpy.data.cameras", "name")); err == nil {
+			objs, _ := names(res[0])
+			cams, _ := names(res[1])
+			// The object first: removing the camera data under it would
+			// leave an empty behind.
+			if slices.Contains(objs, sheetCam) {
+				restore = append(restore, bridge.Call("bpy.data.objects.remove", bridge.Ref(bridge.Obj(sheetCam))))
+			}
+			if slices.Contains(cams, sheetCam) {
+				restore = append(restore, bridge.Call("bpy.data.cameras.remove", bridge.Ref(bridge.Item("bpy.data.cameras", sheetCam))))
+			}
+		}
+		_, _ = s.batch(bg, req, "", restore...)
 	}()
 
 	cam := bridge.Obj(sheetCam)
@@ -187,28 +198,32 @@ func (s *Server) contactSheet(ctx context.Context, req *mcp.CallToolRequest, in 
 // visible mesh in the scene).
 func (s *Server) worldBounds(ctx context.Context, req *mcp.CallToolRequest, objects []string) (vec3, vec3, error) {
 	if len(objects) == 0 {
-		res, err := s.batch(ctx, req, "", bridge.Get(scenePath).Props(map[string]string{
-			"names": "=[o.name for o in _o.objects if o.type == 'MESH' and o.visible_get()]",
+		res, err := s.batch(ctx, req, "", bridge.List(scenePath+".objects").Props(map[string]string{
+			"name": "name", "type": "type", "visible": "=_o.visible_get()",
 		}))
 		if err != nil {
 			return vec3{}, vec3{}, err
 		}
-		got, err := decode[struct {
-			Names []string `json:"names"`
+		all, err := decode[[]struct {
+			Name    string `json:"name"`
+			Type    string `json:"type"`
+			Visible bool   `json:"visible"`
 		}](res[0])
 		if err != nil {
 			return vec3{}, vec3{}, err
 		}
-		if len(got.Names) == 0 {
+		for _, o := range all {
+			if o.Type == "MESH" && o.Visible {
+				objects = append(objects, o.Name)
+			}
+		}
+		if len(objects) == 0 {
 			return vec3{}, vec3{}, fmt.Errorf("no visible meshes to frame; name the objects")
 		}
-		objects = got.Names
 	}
 	var steps []bridge.Step
 	for _, o := range objects {
-		steps = append(steps, bridge.Get(bridge.Obj(o)).Props(map[string]string{
-			"corners": "=[list(_o.matrix_world @ mathutils.Vector(c)) for c in _o.bound_box]",
-		}).Depth(3))
+		steps = append(steps, bridge.Get(bridge.Obj(o), "matrix_world", "bound_box").Depth(3))
 	}
 	res, err := s.batch(ctx, req, "", steps...)
 	if err != nil {
@@ -218,12 +233,13 @@ func (s *Server) worldBounds(ctx context.Context, req *mcp.CallToolRequest, obje
 	hi := vec3{math.Inf(-1), math.Inf(-1), math.Inf(-1)}
 	for _, r := range res {
 		got, err := decode[struct {
-			Corners [][]float64 `json:"corners"`
+			MW  [][]float64 `json:"matrix_world"`
+			Box [][]float64 `json:"bound_box"`
 		}](r)
 		if err != nil {
 			return vec3{}, vec3{}, err
 		}
-		for _, c := range got.Corners {
+		for _, c := range worldCorners(got.MW, got.Box) {
 			for i := range 3 {
 				lo[i], hi[i] = math.Min(lo[i], c[i]), math.Max(hi[i], c[i])
 			}

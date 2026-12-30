@@ -229,15 +229,52 @@ func (s *Server) registerModifiers() {
 // modifierInfo reads every RNA property of a modifier, so the model sees
 // what it can set without a schema per modifier type.
 func (s *Server) modifierInfo(ctx context.Context, req *mcp.CallToolRequest, object, modifier string) (any, error) {
-	res, err := s.batch(ctx, req, "", bridge.Get(modPath(object, modifier)).Props(map[string]string{
-		"properties": "=dict((p.identifier, getattr(_o, p.identifier)) for p in _o.bl_rna.properties if p.identifier not in ('rna_type',) and not p.is_hidden)",
-	}).Depth(2))
+	return s.rnaProps(ctx, req, modPath(object, modifier), "")
+}
+
+// rnaProps reads every visible RNA property of the struct at path, minus
+// those its base type (a bpy.types path, or "") also has: the identifiers
+// first, then their values.
+func (s *Server) rnaProps(ctx context.Context, req *mcp.CallToolRequest, path, base string) (map[string]any, error) {
+	steps := []bridge.Step{bridge.List(path+".bl_rna.properties", "identifier", "is_hidden")}
+	if base != "" {
+		steps = append(steps, bridge.List(base+".bl_rna.properties", "identifier"))
+	}
+	res, err := s.batch(ctx, req, "", steps...)
 	if err != nil {
 		return nil, err
 	}
-	got, err := decode[map[string]any](res[0])
+	all, err := decode[[]struct {
+		ID     string `json:"identifier"`
+		Hidden bool   `json:"is_hidden"`
+	}](res[0])
 	if err != nil {
 		return nil, err
 	}
-	return got["properties"], nil
+	skip := map[string]bool{"rna_type": true}
+	if base != "" {
+		inherited, err := decode[[]struct {
+			ID string `json:"identifier"`
+		}](res[1])
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range inherited {
+			skip[p.ID] = true
+		}
+	}
+	var ids []string
+	for _, p := range all {
+		if !p.Hidden && !skip[p.ID] {
+			ids = append(ids, p.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return map[string]any{}, nil
+	}
+	res, err = s.batch(ctx, req, "", bridge.Get(path, ids...).Depth(2))
+	if err != nil {
+		return nil, err
+	}
+	return decode[map[string]any](res[0])
 }

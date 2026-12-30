@@ -20,7 +20,8 @@ import (
 // 3: token authentication before any command.
 // 4: the bulk `array` step, and edit-mode operators refused on hidden
 // objects.
-const Protocol = 4
+// 5: null-safe plain props (no eval), and the `nested` step.
+const Protocol = 5
 
 // Hello is the add-on's first line on a new connection, plus the open file,
 // which the add-on reveals only after authentication.

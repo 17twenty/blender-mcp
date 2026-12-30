@@ -220,7 +220,7 @@ func (s *Server) registerCameraLight() {
 		if err != nil {
 			return nil, err
 		}
-		return decode[map[string]any](res[len(res)-1])
+		return withDegrees(res[len(res)-1])
 	})
 
 	add(s, &mcp.Tool{

@@ -57,10 +57,12 @@ Blender's API (`bpy`) exists only inside Blender's embedded Python
 interpreter; Blender has no C or Go API for add-ons. So one Python file has
 to run inside Blender. Here it is a **generic shim**
 (`internal/addon/blender_mcp.py`, embedded in the binary): a socket, a queue
-onto Blender's main thread, and six data-level step kinds (get, list, set,
-call, operator, exec). It doesn't know what a tool is. Every tool is
-written in Go as a batch of those steps, so adding a tool never touches the
-Python.
+onto Blender's main thread, and eight data-level step kinds (get, list, set,
+call, operator, array and nested for bulk geometry reads, exec). It doesn't
+know what a tool is. Every tool is written in Go as a batch of those steps,
+and the deciding, filtering, counting and geometry maths happen in Go over
+the data they return; a test fails the build if Python logic creeps into a
+Go string. Adding a tool never touches the Python.
 
 ## Install
 

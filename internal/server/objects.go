@@ -255,12 +255,19 @@ func (s *Server) registerObjects() {
 		Name:        "blender_duplicate_object",
 		Description: "Copy an object, with its own mesh or (linked) sharing the original's.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in duplicateIn) (any, error) {
+		// An empty has no data to copy; find out here, not in a Python
+		// conditional.
+		res, err := s.batch(ctx, req, "", bridge.Get(bridge.Obj(in.Name), "data.name"))
+		if err != nil {
+			return nil, err
+		}
+		hasData, _ := decode[map[string]*string](res[0])
 		steps := []bridge.Step{
 			bridge.Get(bridge.Obj(in.Name)),
 			bridge.Call("$0.copy"),
 		}
-		if !in.Linked {
-			steps = append(steps, bridge.Set("$1", map[string]any{"data": bridge.Ref("$0.data.copy() if $0.data else None")}))
+		if !in.Linked && hasData["data.name"] != nil {
+			steps = append(steps, bridge.Set("$1", map[string]any{"data": bridge.Ref("$0.data.copy()")}))
 		}
 		set := map[string]any{}
 		if in.NewName != "" {
@@ -274,7 +281,7 @@ func (s *Server) registerObjects() {
 			bridge.Call("$0.users_collection[0].objects.link", bridge.Ref("$1")),
 			bridge.Get("$1", "name"),
 		)
-		res, err := s.batch(ctx, req, "duplicate", steps...)
+		res, err = s.batch(ctx, req, "duplicate", steps...)
 		if err != nil {
 			return nil, err
 		}
@@ -310,7 +317,7 @@ func (s *Server) registerObjects() {
 		if err != nil {
 			return nil, err
 		}
-		return json.RawMessage(res[len(res)-1]), nil
+		return withDegrees(res[len(res)-1])
 	})
 
 	add(s, &mcp.Tool{
@@ -358,7 +365,11 @@ func (s *Server) registerObjects() {
 		}
 		var steps []bridge.Step
 		if !in.Extend {
-			steps = append(steps, deselectAll())
+			clear, err := s.deselectAll(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			steps = append(steps, clear...)
 		}
 		for _, n := range in.Names {
 			steps = append(steps, bridge.Call(bridge.Obj(n)+".select_set", true))
@@ -487,34 +498,47 @@ var transformProps = map[string]string{
 	"name":           "name",
 	"location":       "location",
 	"rotation_euler": "rotation_euler",
-	"rotation":       "=[round(a * 57.29577951308232, 4) for a in _o.rotation_euler]",
 	"scale":          "scale",
 	"dimensions":     "dimensions",
 }
 
+// withDegrees decodes a transformProps read and adds "rotation" in degrees.
+func withDegrees(raw json.RawMessage) (map[string]any, error) {
+	m, err := decode[map[string]any](raw)
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		R []float64 `json:"rotation_euler"`
+	}
+	_ = json.Unmarshal(raw, &r)
+	m["rotation"] = degrees(r.R)
+	return m, nil
+}
+
 func (s *Server) objectInfo(ctx context.Context, req *mcp.CallToolRequest, name string) (map[string]any, error) {
 	obj := bridge.Obj(name)
-	props := map[string]string{
-		"name":              "name",
-		"type":              "type",
-		"location":          "location",
-		"rotation_euler":    "rotation_euler",
-		"rotation_degrees":  "=[round(a * 57.29577951308232, 4) for a in _o.rotation_euler]",
-		"scale":             "scale",
-		"dimensions":        "dimensions",
-		"world_location":    "matrix_world.translation",
-		"visible":           "=_o.visible_get()",
-		"hide_render":       "hide_render",
-		"parent":            "=_o.parent.name if _o.parent else None",
-		"children":          "=[c.name for c in _o.children]",
-		"collections":       "=[c.name for c in _o.users_collection]",
-		"materials":         "=[s.material.name if s.material else None for s in _o.material_slots]",
-		"modifiers":         "=[{'name': m.name, 'type': m.type, 'show_viewport': m.show_viewport} for m in _o.modifiers]",
-		"constraints":       "=[{'name': c.name, 'type': c.type} for c in _o.constraints]",
-		"custom_properties": "=dict((k, _o[k]) for k in _o.keys() if not k.startswith('_'))",
-		"data":              "=_o.data.name if _o.data else None",
-	}
-	res, err := s.batch(ctx, req, "", bridge.Get(obj).Props(props).Depth(3))
+	res, err := s.batch(ctx, req, "",
+		bridge.Get(obj).Props(map[string]string{
+			"name":           "name",
+			"type":           "type",
+			"location":       "location",
+			"rotation_euler": "rotation_euler",
+			"scale":          "scale",
+			"dimensions":     "dimensions",
+			"world_location": "matrix_world.translation",
+			"visible":        "=_o.visible_get()",
+			"hide_render":    "hide_render",
+			"parent":         "parent.name",
+			"data":           "data.name",
+		}).Depth(3),
+		bridge.List(obj+".children", "name"),
+		bridge.List(obj+".users_collection", "name"),
+		bridge.List(obj+".material_slots").Props(map[string]string{"name": "material.name"}),
+		bridge.List(obj+".modifiers", "name", "type", "show_viewport"),
+		bridge.List(obj+".constraints", "name", "type"),
+		bridge.Get(obj+".keys()"),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -522,33 +546,115 @@ func (s *Server) objectInfo(ctx context.Context, req *mcp.CallToolRequest, name 
 	if err != nil {
 		return nil, err
 	}
-	var extra map[string]string
+	var rot struct {
+		R []float64 `json:"rotation_euler"`
+	}
+	_ = json.Unmarshal(res[0], &rot)
+	info["rotation_degrees"] = degrees(rot.R)
+	for i, key := range []string{"children", "collections"} {
+		if info[key], err = names(res[1+i]); err != nil {
+			return nil, err
+		}
+	}
+	// A slot with no material reads as null, as before.
+	slots, err := decode[[]struct {
+		Name *string `json:"name"`
+	}](res[3])
+	if err != nil {
+		return nil, err
+	}
+	mats := make([]any, len(slots))
+	for i, sl := range slots {
+		if sl.Name != nil {
+			mats[i] = *sl.Name
+		}
+	}
+	info["materials"] = mats
+	info["modifiers"] = json.RawMessage(res[4])
+	info["constraints"] = json.RawMessage(res[5])
+
+	// Custom properties: the keys, then their values, minus the
+	// underscore-prefixed ones Blender and add-ons keep for themselves.
+	keys, _ := decode[[]string](res[6])
+	custom := map[string]any{}
+	props := map[string]string{}
+	for _, k := range keys {
+		if !strings.HasPrefix(k, "_") {
+			props[k] = "[" + bridge.Py(k) + "]"
+		}
+	}
+	if len(props) > 0 {
+		r, err := s.batch(ctx, req, "", bridge.Get(obj).Props(props).Depth(3))
+		if err != nil {
+			return nil, err
+		}
+		if custom, err = decode[map[string]any](r[0]); err != nil {
+			return nil, err
+		}
+	}
+	info["custom_properties"] = custom
+
+	var steps []bridge.Step
 	switch info["type"] {
 	case "MESH":
-		extra = map[string]string{
-			"vertex_count":  "=len(_o.data.vertices)",
-			"edge_count":    "=len(_o.data.edges)",
-			"polygon_count": "=len(_o.data.polygons)",
-			"uv_layers":     "=[u.name for u in _o.data.uv_layers]",
-			"shape_keys":    "=[k.name for k in _o.data.shape_keys.key_blocks] if _o.data.shape_keys else []",
+		steps = []bridge.Step{
+			bridge.Get(obj + ".data").Props(map[string]string{
+				"vertex_count": "=len(_o.vertices)", "edge_count": "=len(_o.edges)", "polygon_count": "=len(_o.polygons)",
+			}),
+			bridge.List(obj+".data.uv_layers", "name"),
+			bridge.Get(obj + ".data.shape_keys"),
 		}
 	case "ARMATURE":
-		extra = map[string]string{"bones": "=[{'name': b.name, 'parent': b.parent.name if b.parent else None} for b in _o.data.bones]"}
+		steps = []bridge.Step{bridge.List(obj + ".data.bones").Props(map[string]string{"name": "name", "parent": "parent.name"})}
 	case "CAMERA":
-		extra = map[string]string{"lens": "data.lens", "camera_type": "data.type", "clip": "=[_o.data.clip_start, _o.data.clip_end]"}
+		steps = []bridge.Step{bridge.Get(obj).Props(map[string]string{"lens": "data.lens", "camera_type": "data.type", "clip_start": "data.clip_start", "clip_end": "data.clip_end"})}
 	case "LIGHT":
-		extra = map[string]string{"light_type": "data.type", "energy": "data.energy", "color": "data.color"}
+		steps = []bridge.Step{bridge.Get(obj).Props(map[string]string{"light_type": "data.type", "energy": "data.energy", "color": "data.color"})}
 	}
-	if extra != nil {
-		res, err := s.batch(ctx, req, "", bridge.Get(obj).Props(extra).Depth(3))
+	if len(steps) == 0 {
+		return info, nil
+	}
+	res, err = s.batch(ctx, req, "", steps...)
+	if err != nil {
+		return nil, err
+	}
+	switch info["type"] {
+	case "MESH":
+		counts, err := decode[map[string]any](res[0])
 		if err != nil {
 			return nil, err
 		}
-		more, err := decode[map[string]any](res[0])
+		for k, v := range counts {
+			info[k] = v
+		}
+		if info["uv_layers"], err = names(res[1]); err != nil {
+			return nil, err
+		}
+		info["shape_keys"] = []string{}
+		if string(res[2]) != "null" {
+			r, err := s.batch(ctx, req, "", bridge.List(obj+".data.shape_keys.key_blocks", "name"))
+			if err != nil {
+				return nil, err
+			}
+			if info["shape_keys"], err = names(r[0]); err != nil {
+				return nil, err
+			}
+		}
+	case "ARMATURE":
+		info["bones"] = json.RawMessage(res[0])
+	case "CAMERA":
+		m, err := decode[map[string]any](res[0])
 		if err != nil {
 			return nil, err
 		}
-		for k, v := range more {
+		info["lens"], info["camera_type"] = m["lens"], m["camera_type"]
+		info["clip"] = []any{m["clip_start"], m["clip_end"]}
+	case "LIGHT":
+		m, err := decode[map[string]any](res[0])
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range m {
 			info[k] = v
 		}
 	}
@@ -559,39 +665,62 @@ func (s *Server) objectInfo(ctx context.Context, req *mcp.CallToolRequest, name 
 // has no loop, so Go reads which collections each object is in and writes
 // one unlink per (object, old collection).
 func (s *Server) moveToCollection(ctx context.Context, req *mcp.CallToolRequest, objects []string, collection string) error {
-	coll := bridge.Py(collection)
-	reads := []bridge.Step{bridge.Get("bpy.data").Props(map[string]string{"exists": "=" + coll + " in _o.collections"})}
+	// Reads are plain lists; which collections an object leaves is
+	// decided here. The scene's master collection is not in
+	// bpy.data.collections, so it is never among the "others".
+	reads := []bridge.Step{
+		bridge.List("bpy.data.collections", "name"),
+		bridge.List("bpy.context.scene.collection.objects", "name"),
+	}
 	for _, o := range objects {
-		reads = append(reads, bridge.Get(bridge.Obj(o)).Props(map[string]string{
-			"in_target": "=any(c.name == " + coll + " for c in _o.users_collection)",
-			"others":    "=[c.name for c in _o.users_collection if c.name != " + coll + " and c != bpy.context.scene.collection]",
-			"in_root":   "=_o.name in bpy.context.scene.collection.objects",
-		}))
+		reads = append(reads, bridge.List(bridge.Obj(o)+".users_collection", "name"))
 	}
 	res, err := s.batch(ctx, req, "", reads...)
 	if err != nil {
 		return err
 	}
-	exists, err := decode[map[string]bool](res[0])
+	all, err := names(res[0])
 	if err != nil {
 		return err
 	}
+	root, err := names(res[1])
+	if err != nil {
+		return err
+	}
+	dataColl := map[string]bool{}
+	for _, c := range all {
+		dataColl[c] = true
+	}
+	inRoot := map[string]bool{}
+	for _, n := range root {
+		inRoot[n] = true
+	}
 	target := bridge.Item("bpy.data.collections", collection)
 	var steps []bridge.Step
-	if !exists["exists"] {
+	if !dataColl[collection] {
 		steps = append(steps,
 			bridge.Call("bpy.data.collections.new", collection),
 			bridge.Call("bpy.context.scene.collection.children.link", bridge.Ref("$0")))
 		target = "$0"
 	}
 	for i, o := range objects {
-		got, err := decode[struct {
-			InTarget bool     `json:"in_target"`
-			Others   []string `json:"others"`
-			InRoot   bool     `json:"in_root"`
-		}](res[i+1])
+		users, err := names(res[i+2])
 		if err != nil {
 			return err
+		}
+		var got struct {
+			InTarget bool
+			Others   []string
+			InRoot   bool
+		}
+		got.InRoot = inRoot[o]
+		for _, c := range users {
+			switch {
+			case c == collection && dataColl[c]:
+				got.InTarget = true
+			case dataColl[c]:
+				got.Others = append(got.Others, c)
+			}
 		}
 		// Link before unlinking: an object in no collection is orphaned,
 		// and would be lost if the batch stopped between the two.
@@ -631,23 +760,9 @@ func (s *Server) setOrigin(ctx context.Context, req *mcp.CallToolRequest, in ori
 	case "BOTTOM":
 		// No operator does this: find the base centre in world space, park
 		// the 3D cursor there, set the origin to the cursor, put it back.
-		res, err := s.batch(ctx, req, "", bridge.Get(bridge.Obj(in.Name)).Props(map[string]string{
-			"corners": "=[list(_o.matrix_world @ mathutils.Vector(c)) for c in _o.bound_box]",
-		}).Depth(3))
+		lo, hi, err := s.worldBounds(ctx, req, []string{in.Name})
 		if err != nil {
 			return nil, err
-		}
-		got, err := decode[struct {
-			Corners [][]float64 `json:"corners"`
-		}](res[0])
-		if err != nil || len(got.Corners) == 0 {
-			return nil, fmt.Errorf("no bounding box for %q: %v", in.Name, err)
-		}
-		lo, hi := vec3{math.Inf(1), math.Inf(1), math.Inf(1)}, vec3{math.Inf(-1), math.Inf(-1), math.Inf(-1)}
-		for _, c := range got.Corners {
-			for i := range 3 {
-				lo[i], hi[i] = math.Min(lo[i], c[i]), math.Max(hi[i], c[i])
-			}
 		}
 		base := []float64{(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2]}
 		cursor := "bpy.context.scene.cursor"
@@ -677,11 +792,31 @@ func nameOf(raw json.RawMessage) (string, error) {
 
 func orTrue(b *bool) bool { return b == nil || *b }
 
-// deselectAll clears the selection through the data API. The operator
-// (object.select_all) reports CANCELLED when nothing was selected, which
-// reads as a failure.
-func deselectAll() bridge.Step {
-	return bridge.Get("[o.select_set(False) for o in bpy.context.view_layer.objects]")
+// deselectAll returns the steps that clear the selection through the data
+// API: one select_set(False) per selected object, found here. The
+// operator (object.select_all) reports CANCELLED when nothing was
+// selected, which reads as a failure.
+func (s *Server) deselectAll(ctx context.Context, req *mcp.CallToolRequest) ([]bridge.Step, error) {
+	res, err := s.batch(ctx, req, "", bridge.List("bpy.context.view_layer.objects").Props(map[string]string{
+		"name": "name", "selected": "=_o.select_get()",
+	}))
+	if err != nil {
+		return nil, err
+	}
+	objs, err := decode[[]struct {
+		Name     string `json:"name"`
+		Selected bool   `json:"selected"`
+	}](res[0])
+	if err != nil {
+		return nil, err
+	}
+	var steps []bridge.Step
+	for _, o := range objs {
+		if o.Selected {
+			steps = append(steps, bridge.Call(bridge.Obj(o.Name)+".select_set", false))
+		}
+	}
+	return steps, nil
 }
 
 func sortedKeys[V any](m map[string]V) []string {

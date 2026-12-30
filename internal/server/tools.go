@@ -133,7 +133,7 @@ var objectSummary = map[string]string{
 	"rotation_euler": "rotation_euler",
 	"scale":          "scale",
 	"visible":        "=_o.visible_get()",
-	"parent":         "=_o.parent.name if _o.parent else None",
+	"parent":         "parent.name",
 }
 
 func (s *Server) registerScene() {
@@ -162,10 +162,10 @@ func (s *Server) registerScene() {
 				"fps":           "render.fps",
 				"engine":        "render.engine",
 				"resolution":    "=[_o.render.resolution_x, _o.render.resolution_y]",
-				"camera":        "=_o.camera.name if _o.camera else None",
-				"collections":   "=[c.name for c in bpy.data.collections]",
+				"camera":        "camera.name",
 			}),
 			bridge.List(scenePath+".objects").Props(objectSummary),
+			bridge.List("bpy.data.collections", "name"),
 		)
 		if err != nil {
 			return nil, err
@@ -175,6 +175,11 @@ func (s *Server) registerScene() {
 			return nil, err
 		}
 		objs, err := decode[[]map[string]any](res[1])
+		if err != nil {
+			return nil, err
+		}
+		colls, err := names(res[2])
+		info["collections"] = colls
 		info["object_count"] = len(objs)
 		info["objects"] = objs
 		return info, err

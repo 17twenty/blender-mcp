@@ -262,7 +262,11 @@ func (s *Server) gltf(ctx context.Context, req *mcp.CallToolRequest, in gltfIn, 
 	}
 	var steps []bridge.Step
 	if selected && len(in.Objects) > 0 {
-		steps = append(steps, deselectAll())
+		clear, err := s.deselectAll(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		steps = append(steps, clear...)
 		for _, o := range in.Objects {
 			steps = append(steps, bridge.Call(bridge.Obj(o)+".select_set", true))
 		}
@@ -355,25 +359,25 @@ func (s *Server) importFile(ctx context.Context, req *mcp.CallToolRequest, path 
 	if _, err := os.Stat(path); err != nil {
 		return nil, err
 	}
-	names := bridge.Get("bpy.data").Props(map[string]string{"objects": "=[o.name for o in _o.objects]"})
-	res, err := s.batch(ctx, req, "import "+filepath.Base(path), names, bridge.Op(op, map[string]any{"filepath": path}), names)
+	list := bridge.List("bpy.data.objects", "name")
+	res, err := s.batch(ctx, req, "import "+filepath.Base(path), list, bridge.Op(op, map[string]any{"filepath": path}), list)
 	if err != nil {
 		return nil, err
 	}
-	before, err := decode[struct{ Objects []string }](res[0])
+	before, err := names(res[0])
 	if err != nil {
 		return nil, err
 	}
-	after, err := decode[struct{ Objects []string }](res[2])
+	after, err := names(res[2])
 	if err != nil {
 		return nil, err
 	}
 	had := map[string]bool{}
-	for _, n := range before.Objects {
+	for _, n := range before {
 		had[n] = true
 	}
 	added := []string{}
-	for _, n := range after.Objects {
+	for _, n := range after {
 		if !had[n] {
 			added = append(added, n)
 		}

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -89,17 +90,20 @@ func (s *Server) registerRigging() {
 				steps = append(steps, bridge.Call(pb+".keyframe_insert").KW(map[string]any{"data_path": p, "frame": *in.Frame}))
 			}
 		}
-		steps = append(steps, bridge.Get(pb).Props(map[string]string{
-			"bone":             "name",
-			"rotation_degrees": "=[round(a * 57.29577951308232, 4) for a in _o.rotation_euler]",
-			"location":         "location",
-			"scale":            "scale",
-		}))
+		steps = append(steps, bridge.Get(pb, "name", "rotation_euler", "location", "scale"))
 		res, err := s.batch(ctx, req, "pose "+in.Bone, steps...)
 		if err != nil {
 			return nil, err
 		}
-		return decode[map[string]any](res[len(res)-1])
+		got, err := decode[map[string]any](res[len(res)-1])
+		if err != nil {
+			return nil, err
+		}
+		var r struct {
+			R []float64 `json:"rotation_euler"`
+		}
+		_ = json.Unmarshal(res[len(res)-1], &r)
+		return map[string]any{"bone": got["name"], "rotation_degrees": degrees(r.R), "location": got["location"], "scale": got["scale"]}, nil
 	})
 }
 
@@ -203,12 +207,90 @@ type autoSkinIn struct {
 	NoRetry       bool   `json:"no_retry,omitempty" jsonschema:"do not weld the mesh and retry when heat weighting leaves vertices unweighted"`
 }
 
-var skinReport = map[string]string{
-	"vertices":       "=len(_o.data.vertices)",
-	"unweighted":     "=sum(1 for v in _o.data.vertices if not any(g.weight > 1e-6 for g in v.groups))",
-	"groups":         "=[g.name for g in _o.vertex_groups]",
-	"max_influences": "=max((sum(1 for g in v.groups if g.weight > 1e-6) for v in _o.data.vertices), default=0)",
-	"armature":       "=next((m.object.name for m in _o.modifiers if m.type == 'ARMATURE' and m.object), None)",
+// skinReport reads a skinned mesh's weights and counts them here: how many
+// vertices have no weight, and the most bones any vertex follows.
+func (s *Server) skinReport(ctx context.Context, req *mcp.CallToolRequest, object string) (map[string]any, error) {
+	obj := bridge.Obj(object)
+	res, err := s.batch(ctx, req, "",
+		bridge.List(obj+".vertex_groups", "name"),
+		bridge.Nested(obj+".data.vertices", "groups", []string{"weight"}),
+		bridge.List(obj+".modifiers", "name", "type"))
+	if err != nil {
+		return nil, err
+	}
+	groups, err := names(res[0])
+	if err != nil {
+		return nil, err
+	}
+	nr, err := bridge.DecodeNested(res[1])
+	if err != nil {
+		return nil, err
+	}
+	mods, err := decode[[]struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
+	}](res[2])
+	if err != nil {
+		return nil, err
+	}
+	weighted := make([]bool, nr.Count)
+	weights := nr.Floats["weight"]
+	for i, p := range nr.Parent {
+		if i < len(weights) && weights[i] > 1e-6 && int(p) < nr.Count {
+			weighted[p] = true
+		}
+	}
+	unweighted := 0
+	for _, ok := range weighted {
+		if !ok {
+			unweighted++
+		}
+	}
+	var armature any
+	for _, m := range mods {
+		if m.Type != "ARMATURE" {
+			continue
+		}
+		r, err := s.batch(ctx, req, "", bridge.Get(bridge.Item(obj+".modifiers", m.Name), "object.name"))
+		if err != nil {
+			return nil, err
+		}
+		if got, _ := decode[map[string]*string](r[0]); got["object.name"] != nil {
+			armature = *got["object.name"]
+			break
+		}
+	}
+	return jsonShaped(map[string]any{
+		"vertices":       nr.Count,
+		"unweighted":     unweighted,
+		"groups":         groups,
+		"max_influences": maxInfluences(nr, 1e-6),
+		"armature":       armature,
+	})
+}
+
+// removeArmatureMods unbinds a mesh: its armature modifiers and its
+// vertex groups.
+func (s *Server) removeArmatureMods(ctx context.Context, req *mcp.CallToolRequest, object string) ([]bridge.Step, error) {
+	obj := bridge.Obj(object)
+	res, err := s.batch(ctx, req, "", bridge.List(obj+".modifiers", "name", "type"))
+	if err != nil {
+		return nil, err
+	}
+	mods, err := decode[[]struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
+	}](res[0])
+	if err != nil {
+		return nil, err
+	}
+	var steps []bridge.Step
+	for _, m := range mods {
+		if m.Type == "ARMATURE" {
+			steps = append(steps, bridge.Call(obj+".modifiers.remove", bridge.Ref(bridge.Item(obj+".modifiers", m.Name))))
+		}
+	}
+	return append(steps, bridge.Call(obj+".vertex_groups.clear")), nil
 }
 
 func (s *Server) registerSkinning() {
@@ -227,17 +309,11 @@ func (s *Server) registerSkinning() {
 		}
 		mesh := bridge.Obj(in.Mesh)
 		bind := func() (map[string]any, error) {
-			res, err := s.batch(ctx, req, "auto skin",
-				bridge.Op("object.parent_set", map[string]any{"type": kind}).Ctx(selection(in.Armature, []string{in.Mesh, in.Armature})),
-				bridge.Get(mesh).Props(skinReport))
-			if err != nil {
+			if _, err := s.batch(ctx, req, "auto skin",
+				bridge.Op("object.parent_set", map[string]any{"type": kind}).Ctx(selection(in.Armature, []string{in.Mesh, in.Armature}))); err != nil {
 				return nil, err
 			}
-			return decode[map[string]any](res[1])
-		}
-		unbind := []bridge.Step{
-			bridge.Get(fmt.Sprintf("[%s.modifiers.remove(m) for m in list(%s.modifiers) if m.type == 'ARMATURE']", mesh, mesh)),
-			bridge.Call(mesh + ".vertex_groups.clear"),
+			return s.skinReport(ctx, req, in.Mesh)
 		}
 		report, err := bind()
 		if err != nil {
@@ -246,6 +322,10 @@ func (s *Server) registerSkinning() {
 		retried := false
 		if n, _ := report["unweighted"].(float64); n > 0 && method == "AUTOMATIC" && !in.NoRetry {
 			sel := selection(in.Mesh, nil)
+			unbind, err := s.removeArmatureMods(ctx, req, in.Mesh)
+			if err != nil {
+				return nil, err
+			}
 			steps := append(unbind,
 				bridge.Set(mesh, map[string]any{"parent": nil}),
 				bridge.Op("mesh.select_all", map[string]any{"action": "SELECT"}).Ctx(sel).Mode("EDIT"),
@@ -260,14 +340,12 @@ func (s *Server) registerSkinning() {
 		}
 		if method != "EMPTY" {
 			sel := selection(in.Mesh, nil)
-			res, err := s.batch(ctx, req, "auto skin",
+			if _, err := s.batch(ctx, req, "auto skin",
 				bridge.Op("object.vertex_group_limit_total", map[string]any{"group_select_mode": "ALL", "limit": maxInf}).Ctx(sel),
-				bridge.Op("object.vertex_group_normalize_all", map[string]any{"group_select_mode": "ALL", "lock_active": false}).Ctx(sel),
-				bridge.Get(mesh).Props(skinReport))
-			if err != nil {
+				bridge.Op("object.vertex_group_normalize_all", map[string]any{"group_select_mode": "ALL", "lock_active": false}).Ctx(sel)); err != nil {
 				return nil, err
 			}
-			if report, err = decode[map[string]any](res[2]); err != nil {
+			if report, err = s.skinReport(ctx, req, in.Mesh); err != nil {
 				return nil, err
 			}
 		}

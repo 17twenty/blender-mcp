@@ -73,7 +73,7 @@ import traceback
 import bpy
 import mathutils
 
-PROTOCOL = 4
+PROTOCOL = 5
 DEFAULT_PORT = 9878
 READY_PREFIX = "BLENDER_MCP_READY"
 
@@ -362,15 +362,41 @@ def _resolve(path, results):
     return eval(path, _namespace(results))  # noqa: S307 - paths come from the local Go server
 
 
+_PROP_PART = re.compile(r"""\.?([A-Za-z_][A-Za-z0-9_]*)|\[("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|-?[0-9]+)\]""")
+
+
+def _walk(obj, prop):
+    """Follow an attribute/subscript chain, null-safe: a None (or a missing
+    key) partway gives None, so `parent.name` reads as null for an object
+    with no parent instead of needing an expression."""
+    pos = 0
+    while pos < len(prop):
+        m = _PROP_PART.match(prop, pos)
+        if not m or m.end() == pos:
+            raise ValueError(f"bad property path {prop!r} at {pos}")
+        if obj is None:
+            return None
+        if m.group(1) is not None:
+            obj = getattr(obj, m.group(1))
+        else:
+            key = eval(m.group(2), {"__builtins__": {}})  # noqa: S307 - a literal key
+            try:
+                obj = obj[key]
+            except (KeyError, IndexError):
+                return None
+        pos = m.end()
+    return obj
+
+
 def _prop(obj, prop, results):
-    """obj.<prop> where prop is an attribute chain and/or subscript, or, with
-    a leading "=", any expression over `_o` (the object)."""
-    ns = _namespace(results)
-    ns["_o"] = obj
+    """obj.<prop>: an attribute chain and/or literal subscripts, null-safe.
+    A leading "=" is an expression over `_o`: the old form, kept only while
+    the Go side still has some (internal/server/ratchet_test.go counts them)."""
     if prop.startswith("="):
+        ns = _namespace(results)
+        ns["_o"] = obj
         return eval(prop[1:], ns)  # noqa: S307
-    sep = "" if prop.startswith("[") else "."
-    return eval("_o" + sep + prop, ns)  # noqa: S307
+    return _walk(obj, prop)
 
 
 _SUBSCRIPT_TAIL = re.compile(r"^(.*)\[([^\[\]]+)\]$")
@@ -509,6 +535,8 @@ def _run_step(step, results):
         return _run_op(step, results)
     if "array" in step:
         return _array(step, results)
+    if "nested" in step:
+        return _nested(step, results)
     if "exec" in step:
         return _exec(step["exec"], results)
     raise ValueError(f"unknown step {sorted(step)}")
@@ -527,6 +555,38 @@ def _array(step, results):
     if sys.byteorder != "little":
         buf.byteswap()
     return {"$array": base64.b64encode(buf.tobytes()).decode("ascii"), "type": step.get("type", "float"), "width": width, "count": len(coll)}
+
+
+def _packed(values, kind):
+    code = {"float": "f", "int": "i"}[kind]
+    buf = array.array(code, values)
+    if sys.byteorder != "little":
+        buf.byteswap()
+    return {"$array": base64.b64encode(buf.tobytes()).decode("ascii"), "type": kind, "width": 1, "count": len(buf)}
+
+
+def _nested(step, results):
+    """For every item of a collection, every element of one of its
+    sub-collections (each vertex's groups, each mesh's loops): the parent
+    index and the named attributes, each as a packed array. It is the
+    jagged data foreach_get cannot reach, such as vertex weights, flattened
+    for the Go side to count. Packed, like `array`, because a JSON list
+    would be cut at _LIST_CAP: a 2450-vertex mesh lost its last weights."""
+    coll = _resolve(step["nested"], results)
+    sub, attrs = step["sub"], step.get("attrs") or []
+    types = step.get("types") or {}
+    parent = []
+    cols = {a: [] for a in attrs}
+    for i, item in enumerate(coll):
+        for el in _walk(item, sub) or ():
+            parent.append(i)
+            for a in attrs:
+                cols[a].append(_walk(el, a))
+    return {
+        "count": len(coll),
+        "parent": _packed(parent, "int"),
+        "attrs": {a: _packed(v, types.get(a, "float")) for a, v in cols.items()},
+    }
 
 
 class StepError(Exception):
@@ -555,9 +615,9 @@ def cmd_batch(params, job):
             # one returned (leaving edit mode frees every EditBone), and
             # reading a freed struct returns garbage or crashes Blender.
             out.append(_to_json(r, depth))
-            stale = not ("get" in step or "list" in step or "array" in step)
+            stale = not ("get" in step or "list" in step or "array" in step or "nested" in step)
         except Exception as e:
-            kind = next((k for k in ("get", "list", "set", "call", "op", "array", "exec") if k in step), "?")
+            kind = next((k for k in ("get", "list", "set", "call", "op", "array", "nested", "exec") if k in step), "?")
             what = "code" if kind == "exec" else step.get(kind)
             raise StepError(f"step {i} ({kind} {what}): {type(e).__name__}: {e}") from e
     if params.get("undo") and not bpy.app.background:

@@ -145,3 +145,51 @@ func Obj(name string) string { return "bpy.data.objects[" + Py(name) + "]" }
 
 // Item is coll[name] for a collection path.
 func Item(coll, name string) string { return coll + "[" + Py(name) + "]" }
+
+// Nested reads, for every item of the collection at coll, every element of
+// its sub-collection sub (e.g. each vertex's "groups"), with attrs of each
+// element. Attributes are floats unless named in ints. Decode the result
+// with DecodeNested.
+func Nested(coll, sub string, attrs []string, ints ...string) Step {
+	types := map[string]string{}
+	for _, a := range ints {
+		types[a] = "int"
+	}
+	return Step{"nested": coll, "sub": sub, "attrs": attrs, "types": types}
+}
+
+// NestedResult is a Nested step's result: Parent[i] is the index of the
+// item element i belongs to; Floats[a][i] or Ints[a][i] is its attribute a.
+type NestedResult struct {
+	Count  int
+	Parent []int32
+	Floats map[string][]float32
+	Ints   map[string][]int32
+}
+
+// DecodeNested decodes a Nested step's result.
+func DecodeNested(raw json.RawMessage) (NestedResult, error) {
+	var w struct {
+		Count  int                    `json:"count"`
+		Parent PackedArray            `json:"parent"`
+		Attrs  map[string]PackedArray `json:"attrs"`
+	}
+	if err := json.Unmarshal(raw, &w); err != nil {
+		return NestedResult{}, err
+	}
+	out := NestedResult{Count: w.Count, Floats: map[string][]float32{}, Ints: map[string][]int32{}}
+	var err error
+	if out.Parent, err = w.Parent.Ints(); err != nil {
+		return out, err
+	}
+	for a, p := range w.Attrs {
+		if p.Type == "int" {
+			if out.Ints[a], err = p.Ints(); err != nil {
+				return out, err
+			}
+		} else if out.Floats[a], err = p.Floats(); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}

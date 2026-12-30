@@ -589,6 +589,24 @@ func TestHeadlessIntegration(t *testing.T) {
 			}
 		}},
 		{tool: "blender_auto_skin", args: map[string]any{"mesh": "Limb", "armature": "LimbRig", "method": "VOODOO"}, wantErr: "want AUTOMATIC"},
+		// Each budget fires: influences on the skinned limb, unapplied scale
+		// on the lid, texture size on the crate (a 64 px checker).
+		{tool: "blender_check_game_ready", args: map[string]any{"objects": []string{"Limb", "ChestLid", "Crate"}, "max_influences": 1, "texture_limit": 32}, check: func(t *testing.T, r result) {
+			objs, _ := r.json["objects"].([]any)
+			if len(objs) != 3 {
+				t.Fatalf("got %s", r.text)
+			}
+			limb, lid, crate := objs[0].(map[string]any), objs[1].(map[string]any), objs[2].(map[string]any)
+			if p := strings.Join(toStrings(limb["problems"]), " | "); !strings.Contains(p, "bone weights per vertex") || limb["armature"] != "LimbRig" {
+				t.Errorf("Limb: want an influence problem and armature LimbRig, got %v / %v", p, limb["armature"])
+			}
+			if p := strings.Join(toStrings(lid["problems"]), " | "); !strings.Contains(p, "is not applied") {
+				t.Errorf("ChestLid: want unapplied scale, got %s", p)
+			}
+			if p := strings.Join(toStrings(crate["problems"]), " | "); !strings.Contains(p, "64x64, over 32 px") {
+				t.Errorf("Crate: want the checker over budget, got %s", p)
+			}
+		}},
 
 		// Collections, selection, visibility, generic access
 		{tool: "blender_create_collection", args: map[string]any{"name": "Lights"}},

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -190,4 +191,45 @@ func imageResult(path string, keep bool, caption string) (*mcp.CallToolResult, e
 		&mcp.TextContent{Text: text},
 		&mcp.ImageContent{Data: img.Data, MIMEType: img.MIMEType},
 	}}, nil
+}
+
+// names decodes a List step of "name" props into the names.
+func names(raw json.RawMessage) ([]string, error) {
+	items, err := decode[[]struct {
+		Name string `json:"name"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.Name
+	}
+	return out, nil
+}
+
+// degrees converts radians to degrees, rounded to 4 places as the
+// transform reports always were.
+func degrees(r []float64) []float64 {
+	out := make([]float64, len(r))
+	for i, a := range r {
+		out[i] = math.Round(a*180/math.Pi*1e4) / 1e4
+	}
+	return out
+}
+
+// worldCorners transforms a bound_box (8 local corners) by matrix_world.
+func worldCorners(mw [][]float64, box [][]float64) [][]float64 {
+	out := make([][]float64, 0, len(box))
+	for _, c := range box {
+		if len(c) != 3 || len(mw) != 4 {
+			continue
+		}
+		p := make([]float64, 3)
+		for r := range 3 {
+			p[r] = mw[r][0]*c[0] + mw[r][1]*c[1] + mw[r][2]*c[2] + mw[r][3]
+		}
+		out = append(out, p)
+	}
+	return out
 }

@@ -86,7 +86,7 @@ func TestProtocolMatchesShim(t *testing.T) {
 	}
 }
 
-const goodHello = `{"type":"hello","protocol":4,"blender":"5.2.2","background":true,"auth":"token"}`
+const goodHello = `{"type":"hello","protocol":5,"blender":"5.2.2","background":true,"auth":"token"}`
 
 func TestDialHello(t *testing.T) {
 	for _, tc := range []struct {
@@ -94,8 +94,8 @@ func TestDialHello(t *testing.T) {
 	}{
 		{"add-on", goodHello, testToken, ""},
 		{"not the add-on", `SSH-2.0-OpenSSH`, testToken, "not a blender-mcp add-on"},
-		{"older add-on", `{"type":"hello","protocol":3}`, testToken, "rerun `blender-mcp install`, then restart Blender"},
-		{"newer add-on", `{"type":"hello","protocol":5}`, testToken, "rerun `blender-mcp install`"},
+		{"older add-on", `{"type":"hello","protocol":4}`, testToken, "rerun `blender-mcp install`, then restart Blender"},
+		{"newer add-on", `{"type":"hello","protocol":6}`, testToken, "rerun `blender-mcp install`"},
 		{"wrong token", goodHello, "nope", "unauthorised"},
 		{"no token", goodHello, "", "unauthorised"},
 	} {

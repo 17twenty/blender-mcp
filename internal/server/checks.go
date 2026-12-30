@@ -220,17 +220,22 @@ func (s *Server) registerChecks() {
 		}
 		names := in.Objects
 		if len(names) == 0 {
-			res, err := s.batch(ctx, req, "", bridge.Get(scenePath).Props(map[string]string{"meshes": "=[o.name for o in _o.objects if o.type == 'MESH']"}))
+			res, err := s.batch(ctx, req, "", bridge.List(scenePath+".objects", "name", "type"))
 			if err != nil {
 				return nil, err
 			}
-			got, err := decode[struct {
-				Meshes []string `json:"meshes"`
+			all, err := decode[[]struct {
+				Name string `json:"name"`
+				Type string `json:"type"`
 			}](res[0])
 			if err != nil {
 				return nil, err
 			}
-			names = got.Meshes
+			for _, o := range all {
+				if o.Type == "MESH" {
+					names = append(names, o.Name)
+				}
+			}
 		}
 		var reports []map[string]any
 		totalTris, ready := 0, 0
@@ -396,26 +401,7 @@ func (s *Server) batchTolerant(ctx context.Context, req *mcp.CallToolRequest, st
 }
 
 func (s *Server) gameReady(ctx context.Context, req *mcp.CallToolRequest, name string, limit, texLimit, maxInf int) (map[string]any, error) {
-	obj := bridge.Obj(name)
-	res, err := s.batch(ctx, req, "", bridge.Get(obj).Props(map[string]string{
-		"type":           "type",
-		"triangles":      "=sum(len(p.vertices) - 2 for p in _o.data.polygons) if _o.type == 'MESH' else 0",
-		"scale":          "scale",
-		"rotation":       "rotation_euler",
-		"uv_layers":      "=len(_o.data.uv_layers) if _o.type == 'MESH' else 0",
-		"materials":      "=[s.material.name for s in _o.material_slots if s.material]",
-		"empty_slots":    "=sum(1 for s in _o.material_slots if not s.material)",
-		"textures":       "=sorted({(n.image.name, n.image.size[0], n.image.size[1]) for s in _o.material_slots if s.material and s.material.node_tree for n in s.material.node_tree.nodes if n.type == 'TEX_IMAGE' and n.image})",
-		"origin_to_base": "=_o.matrix_world.translation.z - min((_o.matrix_world @ mathutils.Vector(c)).z for c in _o.bound_box)",
-		"size":           "dimensions",
-		"max_influences": "=max((sum(1 for g in v.groups if g.weight > 0) for v in _o.data.vertices), default=0) if _o.type == 'MESH' and _o.vertex_groups else 0",
-		"armature":       "=next((m.object.name for m in _o.modifiers if m.type == 'ARMATURE' and m.object), None)",
-		"modifiers":      "=[m.type for m in _o.modifiers]",
-	}).Depth(3))
-	if err != nil {
-		return nil, err
-	}
-	r, err := decode[map[string]any](res[0])
+	r, err := s.gameFacts(ctx, req, name)
 	if err != nil {
 		return nil, err
 	}
@@ -503,4 +489,235 @@ func (s *Server) gameReady(ctx context.Context, req *mcp.CallToolRequest, name s
 		"problems":  problems,
 		"notes":     notes,
 	}, nil
+}
+
+// gameFacts reads what check_game_ready judges, as plain data, and does
+// the counting here: triangles from polygon sizes, bone influences from
+// each vertex's group weights, the origin's height above the base from
+// matrix_world and bound_box.
+func (s *Server) gameFacts(ctx context.Context, req *mcp.CallToolRequest, name string) (map[string]any, error) {
+	obj := bridge.Obj(name)
+	res, err := s.batch(ctx, req, "",
+		bridge.Get(obj, "type", "scale", "rotation_euler", "dimensions", "matrix_world", "bound_box").Depth(3),
+		bridge.List(obj+".material_slots").Props(map[string]string{"name": "material.name"}),
+		bridge.List(obj+".modifiers", "name", "type"),
+		bridge.List(obj+".vertex_groups", "name"),
+	)
+	if err != nil {
+		return nil, err
+	}
+	var base struct {
+		Type string      `json:"type"`
+		S    []float64   `json:"scale"`
+		R    []float64   `json:"rotation_euler"`
+		D    []float64   `json:"dimensions"`
+		MW   [][]float64 `json:"matrix_world"`
+		Box  [][]float64 `json:"bound_box"`
+	}
+	if err := json.Unmarshal(res[0], &base); err != nil {
+		return nil, err
+	}
+	slots, err := decode[[]struct {
+		Name *string `json:"name"`
+	}](res[1])
+	if err != nil {
+		return nil, err
+	}
+	mods, err := decode[[]struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
+	}](res[2])
+	if err != nil {
+		return nil, err
+	}
+	groups, err := names(res[3])
+	if err != nil {
+		return nil, err
+	}
+
+	r := map[string]any{"type": base.Type, "scale": base.S, "rotation": base.R, "size": base.D}
+	materials := []any{}
+	empty := 0
+	seen := map[string]bool{}
+	for _, sl := range slots {
+		if sl.Name == nil {
+			empty++
+		} else if !seen[*sl.Name] {
+			seen[*sl.Name] = true
+			materials = append(materials, *sl.Name)
+		}
+	}
+	r["materials"], r["empty_slots"] = materials, empty
+	modTypes := make([]string, len(mods))
+	var armatureMods []string
+	for i, m := range mods {
+		modTypes[i] = m.Type
+		if m.Type == "ARMATURE" {
+			armatureMods = append(armatureMods, m.Name)
+		}
+	}
+	r["modifiers"] = modTypes
+	r["armature"] = nil
+	if len(base.MW) == 4 {
+		corners := worldCorners(base.MW, base.Box)
+		minZ := math.Inf(1)
+		for _, c := range corners {
+			minZ = math.Min(minZ, c[2])
+		}
+		if len(corners) > 0 {
+			r["origin_to_base"] = base.MW[2][3] - minZ
+		}
+	}
+
+	var steps []bridge.Step
+	for _, m := range armatureMods {
+		steps = append(steps, bridge.Get(bridge.Item(obj+".modifiers", m), "object.name"))
+	}
+	for _, m := range materials {
+		steps = append(steps, bridge.Get(matPath(m.(string)), "node_tree.name"))
+	}
+	isMesh := base.Type == "MESH"
+	if isMesh {
+		steps = append(steps,
+			bridge.Array(obj+".data.polygons", "loop_total", 1, "int"),
+			bridge.List(obj+".data.uv_layers", "name"))
+		if len(groups) > 0 {
+			steps = append(steps, bridge.Nested(obj+".data.vertices", "groups", []string{"weight"}))
+		}
+	}
+	if len(steps) == 0 {
+		r["triangles"], r["uv_layers"], r["textures"], r["max_influences"] = 0, 0, []any{}, 0
+		return jsonShaped(r)
+	}
+	res, err = s.batch(ctx, req, "", steps...)
+	if err != nil {
+		return nil, err
+	}
+	i := 0
+	for range armatureMods {
+		got, _ := decode[map[string]*string](res[i])
+		if n := got["object.name"]; n != nil && r["armature"] == nil {
+			r["armature"] = *n
+		}
+		i++
+	}
+	var withTree []string
+	for _, m := range materials {
+		got, _ := decode[map[string]*string](res[i])
+		if got["node_tree.name"] != nil {
+			withTree = append(withTree, m.(string))
+		}
+		i++
+	}
+	r["triangles"], r["uv_layers"], r["max_influences"] = 0, 0, 0
+	if isMesh {
+		arr, err := decode[bridge.PackedArray](res[i])
+		if err != nil {
+			return nil, err
+		}
+		sizes, err := arr.Ints()
+		if err != nil {
+			return nil, err
+		}
+		tris := 0
+		for _, n := range sizes {
+			tris += max(int(n)-2, 0)
+		}
+		r["triangles"] = tris
+		uvs, err := names(res[i+1])
+		if err != nil {
+			return nil, err
+		}
+		r["uv_layers"] = len(uvs)
+		if len(groups) > 0 {
+			nr, err := bridge.DecodeNested(res[i+2])
+			if err != nil {
+				return nil, err
+			}
+			r["max_influences"] = maxInfluences(nr, 0)
+		}
+	}
+
+	// Image textures across the object's materials, each image once. Node
+	// types first: only image-texture nodes have an image attribute.
+	textures := []any{}
+	if len(withTree) > 0 {
+		var reads []bridge.Step
+		for _, m := range withTree {
+			reads = append(reads, bridge.List(matPath(m)+".node_tree.nodes", "name", "type"))
+		}
+		res, err := s.batch(ctx, req, "", reads...)
+		if err != nil {
+			return nil, err
+		}
+		var imgReads []bridge.Step
+		for j, raw := range res {
+			nodes, err := decode[[]struct {
+				Name string `json:"name"`
+				Type string `json:"type"`
+			}](raw)
+			if err != nil {
+				return nil, err
+			}
+			for _, n := range nodes {
+				if n.Type == "TEX_IMAGE" {
+					imgReads = append(imgReads, bridge.Get(bridge.Item(matPath(withTree[j])+".node_tree.nodes", n.Name)).Props(map[string]string{
+						"image": "image.name", "size": "image.size",
+					}))
+				}
+			}
+		}
+		if len(imgReads) > 0 {
+			if res, err = s.batch(ctx, req, "", imgReads...); err != nil {
+				return nil, err
+			}
+		} else {
+			res = nil
+		}
+		images := map[string]bool{}
+		for _, raw := range res {
+			n, err := decode[struct {
+				Image *string   `json:"image"`
+				Size  []float64 `json:"size"`
+			}](raw)
+			if err != nil {
+				return nil, err
+			}
+			if n.Image != nil && len(n.Size) == 2 && !images[*n.Image] {
+				images[*n.Image] = true
+				textures = append(textures, []any{*n.Image, n.Size[0], n.Size[1]})
+			}
+		}
+	}
+	r["textures"] = textures
+	return jsonShaped(r)
+}
+
+// jsonShaped round-trips a map through JSON, so its numbers are float64
+// and its lists []any: what the checks read it as. Without this a
+// []float64 scale failed the []any assertion silently and the
+// unapplied-scale check never fired.
+func jsonShaped(m map[string]any) (map[string]any, error) {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	return decode[map[string]any](b)
+}
+
+// maxInfluences is the most groups any one vertex has a weight above
+// threshold in, from a Nested(vertices, "groups", "weight") read.
+func maxInfluences(nr bridge.NestedResult, threshold float64) int {
+	per := make([]int, nr.Count)
+	weights := nr.Floats["weight"]
+	for i, p := range nr.Parent {
+		if i < len(weights) && float64(weights[i]) > threshold && int(p) < len(per) {
+			per[p]++
+		}
+	}
+	m := 0
+	for _, n := range per {
+		m = max(m, n)
+	}
+	return m
 }

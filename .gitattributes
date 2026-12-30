@@ -1,0 +1,3 @@
+# LF everywhere, Windows included: the add-on is embedded in the binary as
+# checked out, so every platform must build the same bytes.
+* text=auto eol=lf

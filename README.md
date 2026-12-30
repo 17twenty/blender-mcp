@@ -22,7 +22,7 @@ for the idea and the Godot angle.
 | several agent sessions  | —                                   | any number of clients at once                            |
 | no Blender open         | fails                               | starts a headless Blender itself                         |
 | seeing the scene        | —                                   | viewport capture and renders as images (≤ 2000 px)       |
-| tools                   | 20                                  | 74                                                       |
+| tools                   | 20                                  | 75                                                       |
 | undo                    | —                                   | each tool call is one Ctrl-Z in the GUI                  |
 | install                 | copy a file, enable by hand         | `blender-mcp install`                                    |
 
@@ -129,7 +129,8 @@ Klaudia's tool search, pay neither up front.
   `create_armature`, `add_bones`
 - **Godot & I/O**: `export_gltf`, `export_selected_gltf`, `set_godot_custom_properties`,
   `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import`
-- **See it**: `viewport_capture` (with shading and view angle), `render`
+- **See it**: `viewport_capture` (with shading and view angle), `render`, `contact_sheet` (labelled
+  front/right/top/three-quarter views in one image; works headless)
 - **Escape hatches**: `get`, `set`, `call_operator` (any data path or operator),
   `execute_python`
 
@@ -168,7 +169,7 @@ go test ./...                                          # unit tests
 BLENDER_MCP_INTEGRATION=1 go test ./internal/server    # every tool against a real headless Blender
 ```
 
-The integration test is one modelling session through all 74 tools, ending
+The integration test is one modelling session through all 75 tools, ending
 in a glTF export, an import round-trip and a save/reopen. It fails if a
 registered tool has no step in it.
 

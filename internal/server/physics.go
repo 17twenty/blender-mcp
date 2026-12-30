@@ -1,0 +1,554 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/17twenty/blender-mcp/internal/bridge"
+)
+
+type addPhysicsIn struct {
+	Object    string         `json:"object"`
+	Type      string         `json:"type" jsonschema:"CLOTH (fabric, straps, flags), COLLISION (what cloth and soft bodies hit), RIGID_ACTIVE (falls and tumbles), RIGID_PASSIVE (static ground for rigid bodies), SOFT_BODY"`
+	Preset    string         `json:"preset,omitempty" jsonschema:"CLOTH only: SILK, COTTON (default), LEATHER, DENIM or RUBBER"`
+	Weld      bool           `json:"weld,omitempty" jsonschema:"CLOTH/SOFT_BODY: merge duplicate vertices first. Imported meshes are often split into loose pieces, and cloth then tears apart along every seam"`
+	PinNear   string         `json:"pin_near,omitempty" jsonschema:"CLOTH: pin the vertices inside this object's bounding box (e.g. a strap's ends to the camera body), so the rest hangs from them"`
+	PinMargin float64        `json:"pin_margin,omitempty" jsonschema:"grow pin_near's box by this many metres (default 0)"`
+	Mass      float64        `json:"mass,omitempty" jsonschema:"kg (cloth: per vertex)"`
+	Settings  map[string]any `json:"settings,omitempty" jsonschema:"more physics properties, e.g. cloth {\"bending_stiffness\": 5}, rigid {\"friction\": 0.8, \"restitution\": 0.3, \"collision_shape\": \"MESH\"}"`
+}
+
+// clothPresets are Blender's own cloth presets (scripts/presets/cloth).
+var clothPresets = map[string]map[string]any{
+	"SILK":    {"quality": 5, "mass": 0.15, "tension_stiffness": 5, "compression_stiffness": 5, "shear_stiffness": 5, "bending_stiffness": 0.05, "air_damping": 1},
+	"COTTON":  {"quality": 5, "mass": 0.3, "tension_stiffness": 15, "compression_stiffness": 15, "shear_stiffness": 15, "bending_stiffness": 0.5, "air_damping": 1},
+	"LEATHER": {"quality": 6, "mass": 0.4, "tension_stiffness": 80, "compression_stiffness": 80, "shear_stiffness": 80, "bending_stiffness": 150, "air_damping": 1},
+	"DENIM":   {"quality": 12, "mass": 1, "tension_stiffness": 40, "compression_stiffness": 40, "shear_stiffness": 40, "bending_stiffness": 10, "air_damping": 1},
+	"RUBBER":  {"quality": 7, "mass": 3, "tension_stiffness": 15, "compression_stiffness": 15, "shear_stiffness": 15, "bending_stiffness": 25, "air_damping": 1},
+}
+
+type simulateIn struct {
+	FrameEnd   int      `json:"frame_end" jsonschema:"simulate up to this frame (cloth settles in about 40-80 frames)"`
+	FrameStart int      `json:"frame_start,omitempty" jsonschema:"default the scene start"`
+	Freeze     []string `json:"freeze,omitempty" jsonschema:"objects to freeze in their simulated state at frame_end: cloth and soft bodies keep the shape, rigid bodies keep where they landed, and their physics is removed"`
+	Rewind     *bool    `json:"rewind,omitempty" jsonschema:"go back to frame_start after freezing (default true), so animation plays from the start with the frozen result in place"`
+}
+
+type separateIn struct {
+	Object string `json:"object"`
+	By     string `json:"by,omitempty" jsonschema:"MATERIAL (default: one object per material), LOOSE (one per unconnected part)"`
+}
+
+type setCameraIn struct {
+	Camera        string    `json:"camera,omitempty" jsonschema:"default the scene camera"`
+	Lens          float64   `json:"lens,omitempty" jsonschema:"focal length, mm"`
+	FStop         float64   `json:"f_stop,omitempty" jsonschema:"aperture; setting it turns depth of field on. 1.4 is a shallow, dreamy focus, 8 keeps most things sharp"`
+	FocusObject   string    `json:"focus_object,omitempty" jsonschema:"keep this object in focus (turns depth of field on)"`
+	FocusDistance float64   `json:"focus_distance,omitempty" jsonschema:"metres, when not focusing on an object"`
+	DOF           *bool     `json:"dof,omitempty" jsonschema:"depth of field on or off"`
+	Ortho         float64   `json:"ortho_scale,omitempty" jsonschema:"switch to orthographic with this view width"`
+	Perspective   bool      `json:"perspective,omitempty" jsonschema:"switch back to perspective"`
+	Clip          []float64 `json:"clip,omitempty" jsonschema:"[near, far] metres"`
+}
+
+type constraintIn struct {
+	Object   string         `json:"object"`
+	Type     string         `json:"type" jsonschema:"TRACK_TO (always face the target: cameras, lights), DAMPED_TRACK, COPY_LOCATION, COPY_ROTATION, CHILD_OF, FOLLOW_PATH (target a curve), LIMIT_LOCATION, FLOOR, ..."`
+	Target   string         `json:"target,omitempty" jsonschema:"target object"`
+	Name     string         `json:"name,omitempty"`
+	Settings map[string]any `json:"settings,omitempty" jsonschema:"constraint properties, e.g. {\"influence\": 0.5}; FOLLOW_PATH {\"use_curve_follow\": true}"`
+}
+
+type removeConstraintIn struct {
+	Object     string `json:"object"`
+	Constraint string `json:"constraint"`
+}
+
+type textIn struct {
+	Text     string    `json:"text"`
+	Name     string    `json:"name,omitempty"`
+	Location []float64 `json:"location,omitempty"`
+	Rotation []float64 `json:"rotation,omitempty" jsonschema:"[x, y, z] degrees; [90, 0, 0] stands it upright facing -Y"`
+	Size     float64   `json:"size,omitempty" jsonschema:"letter height, metres (default 1)"`
+	Extrude  float64   `json:"extrude,omitempty" jsonschema:"depth, metres"`
+	Bevel    float64   `json:"bevel,omitempty" jsonschema:"rounded edges, metres"`
+	Align    string    `json:"align,omitempty" jsonschema:"LEFT, CENTER (default) or RIGHT"`
+	Font     string    `json:"font,omitempty" jsonschema:"path to a .ttf/.otf; default Blender's built-in font"`
+	ToMesh   bool      `json:"to_mesh,omitempty" jsonschema:"convert to a mesh (needed for some modifiers and for glTF export)"`
+}
+
+func (s *Server) registerPhysics() {
+	add(s, &mcp.Tool{
+		Name:        "blender_add_physics",
+		Description: "Make an object physical: cloth (with presets, welding and pinning), collision, rigid bodies, soft bodies. Then run it with blender_simulate.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in addPhysicsIn) (any, error) {
+		obj := bridge.Obj(in.Object)
+		sel := selection(in.Object, nil)
+		typ := strings.ToUpper(in.Type)
+		var steps []bridge.Step
+		if in.Weld && (typ == "CLOTH" || typ == "SOFT_BODY") {
+			steps = append(steps,
+				bridge.Op("mesh.select_all", map[string]any{"action": "SELECT"}).Ctx(sel).Mode("EDIT"),
+				bridge.Op("mesh.remove_doubles", map[string]any{"threshold": 0.0002}).Ctx(sel).Mode("EDIT"))
+		}
+		settings := map[string]any{}
+		switch typ {
+		case "CLOTH":
+			preset := strings.ToUpper(or(in.Preset, "COTTON"))
+			p, ok := clothPresets[preset]
+			if !ok {
+				return nil, fmt.Errorf("preset %q: want one of %s", in.Preset, strings.Join(sortedKeys(clothPresets), ", "))
+			}
+			for k, v := range p {
+				settings["settings."+k] = v
+			}
+			if in.Mass > 0 {
+				settings["settings.mass"] = in.Mass
+			}
+			n := len(steps)
+			steps = append(steps, bridge.Call(obj+".modifiers.new", "Cloth", "CLOTH"))
+			mod := fmt.Sprintf("$%d", n)
+			// Without a minimum distance scaled to the object, cloth at
+			// real-world scale sinks into what it lands on.
+			settings["collision_settings.distance_min"] = 0.008
+			if in.PinNear != "" {
+				// The pin test runs where the mesh lives: the vertex list is
+				// too long to ship to Go and back.
+				expr := fmt.Sprintf(`[v.index for v in _o.data.vertices if (lambda p, b: all(b[0][i] - %[2]g <= p[i] <= b[1][i] + %[2]g for i in range(3)))(_o.matrix_world @ v.co, (lambda w: ([min(c[i] for c in w) for i in range(3)], [max(c[i] for c in w) for i in range(3)]))([%[1]s.matrix_world @ mathutils.Vector(c) for c in %[1]s.bound_box]))]`,
+					bridge.Obj(in.PinNear), in.PinMargin)
+				g := len(steps) + 1
+				steps = append(steps,
+					bridge.Get(obj).Props(map[string]string{"indices": "=" + expr}),
+					bridge.Call(obj+".vertex_groups.new").KW(map[string]any{"name": "pin"}),
+					bridge.Call(fmt.Sprintf("$%d.add", g), bridge.Ref(fmt.Sprintf("$%d['indices']", g-1)), 1.0, "REPLACE"),
+				)
+				settings["settings.vertex_group_mass"] = "pin"
+			}
+			for k, v := range in.Settings {
+				settings["settings."+k] = resolveRefs(v)
+			}
+			steps = append(steps, bridge.Set(mod, settings))
+		case "COLLISION":
+			steps = append(steps, bridge.Call(obj+".modifiers.new", "Collision", "COLLISION"))
+			vals := map[string]any{"collision.thickness_outer": 0.01}
+			for k, v := range in.Settings {
+				vals["collision."+k] = v
+			}
+			steps = append(steps, bridge.Set(obj, vals))
+		case "SOFT_BODY":
+			steps = append(steps, bridge.Call(obj+".modifiers.new", "Softbody", "SOFT_BODY"))
+			vals := map[string]any{"use_goal": false}
+			if in.Mass > 0 {
+				vals["mass"] = in.Mass
+			}
+			for k, v := range in.Settings {
+				vals[k] = v
+			}
+			steps = append(steps, bridge.Set(fmt.Sprintf("$%d.settings", len(steps)-1), vals))
+		case "RIGID_ACTIVE", "RIGID_PASSIVE":
+			kind := strings.TrimPrefix(typ, "RIGID_")
+			steps = append(steps, bridge.Op("rigidbody.object_add", map[string]any{"type": kind}).Ctx(sel))
+			vals := map[string]any{}
+			if in.Mass > 0 {
+				vals["mass"] = in.Mass
+			}
+			for k, v := range in.Settings {
+				vals[k] = v
+			}
+			steps = append(steps, bridge.Set(obj+".rigid_body", vals))
+		default:
+			return nil, fmt.Errorf("type %q: want CLOTH, COLLISION, SOFT_BODY, RIGID_ACTIVE or RIGID_PASSIVE", in.Type)
+		}
+		if _, err := s.batch(ctx, req, "add "+strings.ToLower(typ), steps...); err != nil {
+			return nil, err
+		}
+		out := map[string]any{"object": in.Object, "physics": typ}
+		if typ == "CLOTH" {
+			res, err := s.batch(ctx, req, "", bridge.Get(obj).Props(map[string]string{
+				"vertices": "=len(_o.data.vertices)",
+				"pinned":   "=len([v for v in _o.data.vertices if any(g.group == _o.vertex_groups['pin'].index for g in v.groups)]) if 'pin' in _o.vertex_groups else 0",
+			}))
+			if err != nil {
+				return nil, err
+			}
+			got, err := decode[map[string]any](res[0])
+			if err != nil {
+				return nil, err
+			}
+			out["vertices"], out["pinned"] = got["vertices"], got["pinned"]
+			out["preset"] = strings.ToUpper(or(in.Preset, "COTTON"))
+		}
+		return out, nil
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_simulate",
+		Description: "Run the physics (cloth, soft and rigid bodies) frame by frame up to frame_end, with progress, then optionally freeze objects in their final state so the result stays put. Watch it happen live in the GUI.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in simulateIn) (any, error) {
+		start := in.FrameStart
+		if start == 0 {
+			res, err := s.batch(ctx, req, "", bridge.Get(scenePath+".frame_start"))
+			if err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(res[0], &start); err != nil {
+				return nil, err
+			}
+		}
+		if in.FrameEnd <= start {
+			return nil, fmt.Errorf("frame_end %d must be after frame_start %d", in.FrameEnd, start)
+		}
+		// Cloth caches end at the scene's end frame by default; a sim run
+		// past it silently stops moving.
+		res, err := s.batch(ctx, req, "", bridge.Get(scenePath).Props(map[string]string{
+			// A rigid-body world with only passive bodies left (after the
+			// active ones were frozen) has nothing to move.
+			"caches": "=[repr(m.point_cache) for o in _o.objects for m in o.modifiers if m.type in ('CLOTH', 'SOFT_BODY')] + ([repr(_o.rigidbody_world.point_cache)] if _o.rigidbody_world and _o.rigidbody_world.collection and any(o.rigid_body and o.rigid_body.type == 'ACTIVE' for o in _o.rigidbody_world.collection.objects) else [])",
+		}))
+		if err != nil {
+			return nil, err
+		}
+		caches, err := decode[struct {
+			Caches []string `json:"caches"`
+		}](res[0])
+		if err != nil {
+			return nil, err
+		}
+		if len(caches.Caches) == 0 {
+			return nil, fmt.Errorf("nothing to simulate: add cloth, a soft body or a rigid body with blender_add_physics")
+		}
+		var cacheSteps []bridge.Step
+		for _, c := range caches.Caches {
+			cacheSteps = append(cacheSteps, bridge.Set(c, map[string]any{"frame_start": start, "frame_end": in.FrameEnd}))
+		}
+		if _, err := s.batch(ctx, req, "", cacheSteps...); err != nil {
+			return nil, err
+		}
+		// Chunks of frames, one batch each: Blender redraws between
+		// batches, so the GUI shows the simulation running, and each chunk
+		// is a progress notification.
+		const chunk = 4
+		total := in.FrameEnd - start + 1
+		for f := start; f <= in.FrameEnd; f += chunk {
+			var steps []bridge.Step
+			for g := f; g < f+chunk && g <= in.FrameEnd; g++ {
+				steps = append(steps, bridge.Call(scenePath+".frame_set", g))
+			}
+			if _, err := s.batch(ctx, req, "", steps...); err != nil {
+				return nil, err
+			}
+			done := min(f+chunk-1, in.FrameEnd) - start + 1
+			s.progress(ctx, req, float64(done), float64(total), fmt.Sprintf("frame %d of %d", min(f+chunk-1, in.FrameEnd), in.FrameEnd))
+		}
+		frozen := []string{}
+		for _, name := range in.Freeze {
+			if err := s.freeze(ctx, req, name); err != nil {
+				return nil, fmt.Errorf("freezing %s: %w", name, err)
+			}
+			frozen = append(frozen, name)
+		}
+		if len(frozen) > 0 && (in.Rewind == nil || *in.Rewind) {
+			if _, err := s.batch(ctx, req, "simulate", bridge.Call(scenePath+".frame_set", start)); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{"simulated": []int{start, in.FrameEnd}, "frozen": frozen}, nil
+	})
+}
+
+// freeze bakes an object's simulated state into it and removes its physics.
+func (s *Server) freeze(ctx context.Context, req *mcp.CallToolRequest, name string) error {
+	obj := bridge.Obj(name)
+	res, err := s.batch(ctx, req, "", bridge.Get(obj).Props(map[string]string{
+		"mods":  "=[m.name for m in _o.modifiers if m.type in ('CLOTH', 'SOFT_BODY')]",
+		"rigid": "=_o.rigid_body is not None",
+	}))
+	if err != nil {
+		return err
+	}
+	got, err := decode[struct {
+		Mods  []string `json:"mods"`
+		Rigid bool     `json:"rigid"`
+	}](res[0])
+	if err != nil {
+		return err
+	}
+	sel := selection(name, nil)
+	var steps []bridge.Step
+	for _, m := range got.Mods {
+		steps = append(steps, bridge.Op("object.modifier_apply", map[string]any{"modifier": m}).Ctx(sel))
+	}
+	if got.Rigid {
+		steps = append(steps,
+			bridge.Op("object.visual_transform_apply", nil).Ctx(sel),
+			bridge.Op("rigidbody.object_remove", nil).Ctx(sel))
+	}
+	if len(steps) == 0 {
+		return fmt.Errorf("no cloth, soft body or rigid body to freeze")
+	}
+	_, err = s.batch(ctx, req, "freeze "+name, steps...)
+	return err
+}
+
+// progress sends an MCP progress notification if the client asked for them.
+func (s *Server) progress(ctx context.Context, req *mcp.CallToolRequest, n, total float64, msg string) {
+	if req == nil || req.Params == nil || req.Session == nil {
+		return
+	}
+	token := req.Params.GetProgressToken()
+	if token == nil {
+		return
+	}
+	_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{ProgressToken: token, Progress: n, Total: total, Message: msg})
+}
+
+func (s *Server) registerShapes() {
+	add(s, &mcp.Tool{
+		Name:        "blender_separate",
+		Description: "Split a mesh object into several: one per material (e.g. pull a lens off a camera body) or one per loose part. Returns the new objects, ready to move or animate independently, e.g. for an exploded view.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in separateIn) (any, error) {
+		by := strings.ToUpper(or(in.By, "MATERIAL"))
+		if by != "MATERIAL" && by != "LOOSE" {
+			return nil, fmt.Errorf("by %q: want MATERIAL or LOOSE", in.By)
+		}
+		names := bridge.Get("bpy.data").Props(map[string]string{"objects": "=[o.name for o in _o.objects]"})
+		sel := selection(in.Object, nil)
+		res, err := s.batch(ctx, req, "separate "+in.Object,
+			names,
+			bridge.Op("mesh.select_all", map[string]any{"action": "SELECT"}).Ctx(sel).Mode("EDIT"),
+			bridge.Op("mesh.separate", map[string]any{"type": by}).Ctx(sel).Mode("EDIT"),
+			names)
+		if err != nil {
+			return nil, err
+		}
+		before, err := decode[struct{ Objects []string }](res[0])
+		if err != nil {
+			return nil, err
+		}
+		after, err := decode[struct{ Objects []string }](res[3])
+		if err != nil {
+			return nil, err
+		}
+		had := map[string]bool{}
+		for _, n := range before.Objects {
+			had[n] = true
+		}
+		parts := []string{in.Object}
+		for _, n := range after.Objects {
+			if !had[n] {
+				parts = append(parts, n)
+			}
+		}
+		// Name each new part after its material, so a caller can address
+		// "Camera_01_lens" rather than "Camera_01.003". The original keeps
+		// its name: other things (parents, constraints) may point at it.
+		used := "=sorted({_o.material_slots[p.material_index].material.name for p in _o.data.polygons if p.material_index < len(_o.material_slots) and _o.material_slots[p.material_index].material})"
+		var reads []bridge.Step
+		for _, p := range parts {
+			reads = append(reads, bridge.Get(bridge.Obj(p)).Props(map[string]string{"materials": used}))
+		}
+		res, err = s.batch(ctx, req, "", reads...)
+		if err != nil {
+			return nil, err
+		}
+		var renames []bridge.Step
+		for i, p := range parts[1:] {
+			got, err := decode[struct {
+				Materials []string `json:"materials"`
+			}](res[i+1])
+			if err == nil && len(got.Materials) == 1 {
+				renames = append(renames, bridge.Set(bridge.Obj(p), map[string]any{"name": got.Materials[0]}))
+			}
+		}
+		var steps []bridge.Step
+		if len(renames) > 0 {
+			// Renames change the names the reads below must use, so they
+			// go first and the reads find parts by data instead.
+			if _, err := s.batch(ctx, req, "", renames...); err != nil {
+				return nil, err
+			}
+		}
+		res, err = s.batch(ctx, req, "", bridge.Get("bpy.data").Props(map[string]string{"objects": "=[o.name for o in _o.objects]"}))
+		if err != nil {
+			return nil, err
+		}
+		final, err := decode[struct{ Objects []string }](res[0])
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range final.Objects {
+			if had[n] && n != in.Object {
+				continue
+			}
+			steps = append(steps, bridge.Get(bridge.Obj(n)).Props(map[string]string{
+				"name":      "name",
+				"materials": used,
+				"vertices":  "=len(_o.data.vertices)",
+				"center":    "=list(sum((_o.matrix_world @ mathutils.Vector(c) for c in _o.bound_box), mathutils.Vector()) / 8)",
+			}))
+		}
+		res, err = s.batch(ctx, req, "", steps...)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"parts": res}, nil
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_create_text",
+		Description: "Add 3D text: signage, titles, logos. Extrude and bevel give it depth; an emission material makes it a neon sign.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in textIn) (any, error) {
+		kw := map[string]any{}
+		if in.Location != nil {
+			kw["location"] = in.Location
+		}
+		if in.Rotation != nil {
+			kw["rotation"] = deg(in.Rotation)
+		}
+		data := map[string]any{
+			"body":    in.Text,
+			"align_x": strings.ToUpper(or(in.Align, "CENTER")),
+			"align_y": "CENTER",
+		}
+		if in.Size > 0 {
+			data["size"] = in.Size
+		}
+		if in.Extrude > 0 {
+			data["extrude"] = in.Extrude
+		}
+		if in.Bevel > 0 {
+			data["bevel_depth"] = in.Bevel
+			data["bevel_resolution"] = 3
+		}
+		if in.Font != "" {
+			data["font"] = bridge.Ref("bpy.data.fonts.load(" + bridge.Py(absPath(in.Font)) + ", check_existing=True)")
+		}
+		steps := []bridge.Step{
+			bridge.Op("object.text_add", kw),
+			bridge.Set(activePath+".data", data),
+			bridge.Set(activePath, map[string]any{"name": or(in.Name, "Text")}),
+			bridge.Get(activePath, "name"),
+		}
+		res, err := s.batch(ctx, req, "create text", steps...)
+		if err != nil {
+			return nil, err
+		}
+		name, err := nameOf(res[3])
+		if err != nil {
+			return nil, err
+		}
+		if in.ToMesh {
+			if _, err := s.batch(ctx, req, "text to mesh", bridge.Op("object.convert", map[string]any{"target": "MESH"}).Ctx(selection(name, nil))); err != nil {
+				return nil, err
+			}
+		}
+		return s.objectInfo(ctx, req, name)
+	})
+}
+
+func (s *Server) registerCameraExtras() {
+	add(s, &mcp.Tool{
+		Name:        "blender_set_camera",
+		Description: "Camera lens and focus: focal length, depth of field (f-stop, focus on an object or at a distance), orthographic or perspective, clipping.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in setCameraIn) (any, error) {
+		cam := scenePath + ".camera"
+		if in.Camera != "" {
+			cam = bridge.Obj(in.Camera)
+		}
+		vals := map[string]any{}
+		if in.Lens > 0 {
+			vals["lens"] = in.Lens
+		}
+		if in.Ortho > 0 {
+			vals["type"] = "ORTHO"
+			vals["ortho_scale"] = in.Ortho
+		} else if in.Perspective {
+			vals["type"] = "PERSP"
+		}
+		if len(in.Clip) == 2 {
+			vals["clip_start"], vals["clip_end"] = in.Clip[0], in.Clip[1]
+		}
+		dof := in.DOF
+		if dof == nil && (in.FStop > 0 || in.FocusObject != "" || in.FocusDistance > 0) {
+			dof = ptr(true)
+		}
+		if dof != nil {
+			vals["dof.use_dof"] = *dof
+		}
+		if in.FStop > 0 {
+			vals["dof.aperture_fstop"] = in.FStop
+		}
+		if in.FocusObject != "" {
+			vals["dof.focus_object"] = bridge.Ref(bridge.Obj(in.FocusObject))
+		} else if in.FocusDistance > 0 {
+			vals["dof.focus_object"] = nil
+			vals["dof.focus_distance"] = in.FocusDistance
+		}
+		res, err := s.batch(ctx, req, "camera settings",
+			bridge.Set(cam+".data", vals),
+			bridge.Get(cam).Props(map[string]string{
+				"camera":         "name",
+				"lens":           "data.lens",
+				"type":           "data.type",
+				"dof":            "data.dof.use_dof",
+				"f_stop":         "data.dof.aperture_fstop",
+				"focus_object":   "=_o.data.dof.focus_object.name if _o.data.dof.focus_object else None",
+				"focus_distance": "data.dof.focus_distance",
+			}))
+		if err != nil {
+			if strings.Contains(err.Error(), "NoneType") {
+				err = fmt.Errorf("the scene has no camera: create one with blender_create_camera (%w)", err)
+			}
+			return nil, err
+		}
+		return json.RawMessage(res[1]), nil
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_add_constraint",
+		Description: "Add a constraint: make a camera or light always face a target (TRACK_TO), follow a curve, copy another object's transform, stay above a floor, and so on.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in constraintIn) (any, error) {
+		typ := strings.ToUpper(in.Type)
+		vals := map[string]any{}
+		if in.Name != "" {
+			vals["name"] = in.Name
+		}
+		if in.Target != "" {
+			vals["target"] = bridge.Ref(bridge.Obj(in.Target))
+		}
+		if typ == "TRACK_TO" {
+			// Cameras and lights look down -Z with +Y up; Blender's
+			// default (track Y, up Z) points them sideways.
+			vals["track_axis"], vals["up_axis"] = "TRACK_NEGATIVE_Z", "UP_Y"
+		}
+		for k, v := range in.Settings {
+			vals[k] = resolveRefs(v)
+		}
+		res, err := s.batch(ctx, req, "add constraint",
+			bridge.Call(bridge.Obj(in.Object)+".constraints.new", typ),
+			bridge.Set("$0", vals),
+			bridge.Get("$0", "name", "type"))
+		if err != nil {
+			return nil, err
+		}
+		got, err := decode[map[string]any](res[2])
+		if err != nil {
+			return nil, err
+		}
+		got["object"], got["target"] = in.Object, in.Target
+		return got, nil
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_remove_constraint",
+		Description: "Remove a constraint from an object.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in removeConstraintIn) (any, error) {
+		path := bridge.Obj(in.Object) + ".constraints"
+		_, err := s.batch(ctx, req, "remove constraint", bridge.Call(path+".remove", bridge.Ref(bridge.Item(path, in.Constraint))))
+		return map[string]any{"removed": in.Constraint, "object": in.Object}, err
+	})
+}

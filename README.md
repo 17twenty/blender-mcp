@@ -22,7 +22,7 @@ for the idea and the Godot angle.
 | several agent sessions  | —                                   | any number of clients at once                            |
 | no Blender open         | fails                               | starts a headless Blender itself                         |
 | seeing the scene        | —                                   | viewport capture and renders as images (≤ 2000 px)       |
-| tools                   | 20                                  | 64                                                       |
+| tools                   | 20                                  | 71                                                       |
 | undo                    | —                                   | each tool call is one Ctrl-Z in the GUI                  |
 | install                 | copy a file, enable by hand         | `blender-mcp install`                                    |
 
@@ -108,7 +108,11 @@ Workbench renders through the scene camera.
   `set_material_pbr`, `list_materials`, `add_texture`
 - **Nodes** (materials, world, geometry nodes): `list_nodes`, `get_node`,
   `add_node`, `set_node`, `link_nodes`, `remove_node`
-- **Camera, light, world**: `create_camera`, `create_light`, `look_at`, `set_world` (colour or HDRI)
+- **Camera, light, world**: `create_camera`, `create_light`, `look_at`, `set_world` (colour or HDRI),
+  `set_camera` (lens, depth of field, focus), `add_constraint`, `remove_constraint`
+- **Physics**: `add_physics` (cloth with presets, welding and pinning; collision; rigid and soft
+  bodies), `simulate` (runs frame by frame with progress, then freezes the result)
+- **Shapes**: `separate` (by material or loose part, e.g. for an exploded view), `create_text`
 - **Animation & rigging**: `animate`, `set_keyframe`, `list_actions`,
   `create_armature`, `add_bones`
 - **Godot & I/O**: `export_gltf`, `export_selected_gltf`, `set_godot_custom_properties`,
@@ -126,7 +130,7 @@ go test ./...                                          # unit tests
 BLENDER_MCP_INTEGRATION=1 go test ./internal/server    # every tool against a real headless Blender
 ```
 
-The integration test is one modelling session through all 64 tools, ending
+The integration test is one modelling session through all 71 tools, ending
 in a glTF export, an import round-trip and a save/reopen. It fails if a
 registered tool has no step in it.
 

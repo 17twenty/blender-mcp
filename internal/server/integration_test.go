@@ -257,6 +257,90 @@ func TestHeadlessIntegration(t *testing.T) {
 				t.Errorf("got %s", r.text)
 			}
 		}},
+		{tool: "blender_set_camera", args: map[string]any{"camera": "Cam", "f_stop": 1.4, "focus_object": "Crate"}, check: func(t *testing.T, r result) {
+			if r.json["dof"] != true || r.json["focus_object"] != "Crate" || r.json["f_stop"] != 1.4 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_add_constraint", args: map[string]any{"object": "Key", "type": "TRACK_TO", "target": "Crate", "name": "Aim"}, check: func(t *testing.T, r result) {
+			if r.json["name"] != "Aim" || r.json["type"] != "TRACK_TO" {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_remove_constraint", args: map[string]any{"object": "Key", "constraint": "Aim"}},
+
+		// Physics: a silk sheet drops over the crate and a die onto
+		// passive ground, in one simulation; both are frozen.
+		{tool: "blender_create_object", args: map[string]any{"type": "GRID", "name": "Sheet", "location": []float64{0, 0, 4}, "size": 4, "options": map[string]any{"x_subdivisions": 24, "y_subdivisions": 24}}},
+		{tool: "blender_add_physics", args: map[string]any{"object": "Sheet", "type": "CLOTH", "preset": "SILK", "weld": true}, check: func(t *testing.T, r result) {
+			if r.json["preset"] != "SILK" || num(r.json["vertices"]) != 625 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_add_physics", args: map[string]any{"object": "Crate", "type": "COLLISION"}},
+		{tool: "blender_add_physics", args: map[string]any{"object": "Sheet", "type": "VAPOUR"}, wantErr: "want CLOTH"},
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "Die", "location": []float64{6, 0, 5}, "size": 0.5}},
+		{tool: "blender_add_physics", args: map[string]any{"object": "Die", "type": "RIGID_ACTIVE", "mass": 2}},
+		{tool: "blender_create_object", args: map[string]any{"type": "PLANE", "name": "Ground", "location": []float64{6, 0, 0}, "size": 6}},
+		{tool: "blender_add_physics", args: map[string]any{"object": "Ground", "type": "RIGID_PASSIVE"}},
+		{tool: "blender_simulate", args: map[string]any{"frame_end": 40, "freeze": []string{"Sheet", "Die"}}, check: func(t *testing.T, r result) {
+			if frozen, _ := r.json["frozen"].([]any); len(frozen) != 2 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Sheet"}, check: func(t *testing.T, r result) {
+			// It started flat at z 4; draped over a 2 m crate it has depth,
+			// and with the cloth applied there is no modifier left.
+			if d := vec(r.json["dimensions"]); d[2] < 0.5 || len(r.json["modifiers"].([]any)) != 0 {
+				t.Errorf("sheet did not drape and freeze: dims %v, modifiers %v", d, r.json["modifiers"])
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Die"}, check: func(t *testing.T, r result) {
+			// Fell from z 5 to rest on the ground (half its 0.5 m size up).
+			if z := vec(r.json["world_location"])[2]; z > 0.5 {
+				t.Errorf("die at z %.3f, want it landed", z)
+			}
+		}},
+		{tool: "blender_simulate", args: map[string]any{"frame_end": 10}, wantErr: "nothing to simulate"},
+
+		// Separate: two objects with different materials, joined, then
+		// split again by material; the new part is named for its material.
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "Body", "location": []float64{-6, 0, 1}}},
+		{tool: "blender_assign_material", args: map[string]any{"object": "Body", "material": "Wood"}},
+		{tool: "blender_create_material", args: map[string]any{"name": "Steel", "metallic": 1.0, "roughness": 0.2}},
+		{tool: "blender_create_object", args: map[string]any{"type": "CYLINDER", "name": "Lens", "location": []float64{-6, -1.2, 1}, "rotation": []float64{90, 0, 0}, "size": 0.5}},
+		{tool: "blender_assign_material", args: map[string]any{"object": "Lens", "material": "Steel"}},
+		{tool: "blender_join_objects", args: map[string]any{"objects": []string{"Lens"}, "into": "Body"}},
+		{tool: "blender_separate", args: map[string]any{"object": "Body", "by": "MATERIAL"}, check: func(t *testing.T, r result) {
+			// Blender decides which part keeps the original object; the
+			// other is named for its material.
+			parts, _ := r.json["parts"].([]any)
+			names := map[string]string{}
+			for _, p := range parts {
+				m := p.(map[string]any)
+				mats := m["materials"].([]any)
+				if len(mats) == 1 {
+					names[mats[0].(string)] = m["name"].(string)
+				}
+			}
+			if len(parts) != 2 || names["Steel"] == "" || names["Wood"] == "" ||
+				(names["Steel"] != "Body" && names["Steel"] != "Steel") || (names["Wood"] != "Body" && names["Wood"] != "Wood") {
+				t.Errorf("want two parts, one per material, got %s", r.text)
+			}
+		}},
+		{tool: "blender_separate", args: map[string]any{"object": "Body", "by": "VIBES"}, wantErr: "want MATERIAL or LOOSE"},
+
+		// Text
+		{tool: "blender_create_text", args: map[string]any{"text": "KLAUDIA", "name": "Sign", "location": []float64{0, 5, 2}, "rotation": []float64{90, 0, 0}, "size": 1.2, "extrude": 0.08, "bevel": 0.01}, check: func(t *testing.T, r result) {
+			if r.json["type"] != "FONT" || vec(r.json["dimensions"])[0] < 3 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_create_text", args: map[string]any{"text": "MESH", "name": "SignMesh", "location": []float64{0, 8, 2}, "to_mesh": true}, check: func(t *testing.T, r result) {
+			if r.json["type"] != "MESH" || num(r.json["vertex_count"]) == 0 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
 
 		// Animation and rigging
 		{tool: "blender_animate", args: map[string]any{"object": "Ball", "data_path": "location", "interpolation": "LINEAR", "keyframes": []map[string]any{

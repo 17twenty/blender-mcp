@@ -30,11 +30,11 @@ You can watch it work in your own Blender and undo any step with Ctrl-Z. It's
 one program with nothing else to install but Blender itself:
 **[get started](#install)**.
 
-It's a Go rewrite of [ricky-yosh/blender-mcp](https://github.com/ricky-yosh/blender-mcp),
-a Python server purpose-built for Blender → Godot game development. It keeps
-that focus (glTF export tuned for Godot, custom properties as Godot metadata)
-and fixes what made the original hard to live with. Thanks to the original
-for the idea and the Godot angle.
+It was inspired by [ricky-yosh/blender-mcp](https://github.com/ricky-yosh/blender-mcp),
+a Python server for Blender → Godot game development. This one was rebuilt
+from the ground up in Go and extended well beyond it, and it keeps the Godot
+focus: glTF export tuned for Godot, and custom properties as Godot metadata.
+Thanks to the original for the idea.
 
 ## What's different
 
@@ -44,11 +44,11 @@ for the idea and the Godot angle.
 | Blender side            | add-on holding every tool's code    | a small fixed shim; every tool is Go                     |
 | connection              | new TCP connection per call         | one persistent, multiplexed connection                   |
 | long renders/exports    | fail at a fixed 30 s timeout        | no timeout; progress notifications                       |
-| several agent sessions  | —                                   | any number of clients at once                            |
+| several agent sessions  | -                                   | any number of clients at once                            |
 | no Blender open         | fails                               | starts a headless Blender itself                         |
-| seeing the scene        | —                                   | viewport capture and renders as images (≤ 2000 px)       |
+| seeing the scene        | -                                   | viewport capture and renders as images (≤ 2000 px)       |
 | tools                   | 20                                  | 78                                                       |
-| undo                    | —                                   | each tool call is one Ctrl-Z in the GUI                  |
+| undo                    | -                                   | each tool call is one Ctrl-Z in the GUI                  |
 | install                 | copy a file, enable by hand         | `blender-mcp install`                                    |
 
 ### Why there is still some Python

@@ -296,7 +296,7 @@ def _from_json(v, results):
 
 _SAFE_BUILTINS = {
     f.__name__: f
-    for f in (len, next, getattr, hasattr, isinstance, min, max, sum, abs, round, sorted, list, tuple, dict, str, int, float, bool, range, zip, enumerate, any, all)
+    for f in (len, next, getattr, hasattr, isinstance, min, max, sum, abs, round, sorted, list, tuple, dict, set, str, repr, int, float, bool, range, zip, enumerate, any, all)
 }
 
 

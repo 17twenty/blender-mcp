@@ -44,6 +44,9 @@ func (s *Server) register() {
 	s.registerAnimation()
 	s.registerIO()
 	s.registerCapture()
+	s.registerPhysics()
+	s.registerShapes()
+	s.registerCameraExtras()
 	s.registerGeneric()
 }
 

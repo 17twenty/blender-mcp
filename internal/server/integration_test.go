@@ -218,6 +218,12 @@ func TestHeadlessIntegration(t *testing.T) {
 		{tool: "blender_assign_material", args: map[string]any{"object": "Crate", "material": "Wood"}},
 		{tool: "blender_set_material_pbr", args: map[string]any{"material": "Wood", "metallic": 0.1, "emission": []float64{1, 0.5, 0}, "emission_strength": 0.2}},
 		{tool: "blender_set_material_color", args: map[string]any{"material": "Wood", "color": []float64{0.5, 0.3, 0.1, 1}}},
+		// Solid view and Workbench show the viewport colour, not the shader's.
+		{tool: "blender_get", args: map[string]any{"path": `bpy.data.materials["Wood"]`, "props": []string{"diffuse_color", "metallic"}}, check: func(t *testing.T, r result) {
+			if c := vec(r.json["diffuse_color"]); len(c) != 4 || !near(c[0], 0.5) || !near(c[2], 0.1) || !near(num(r.json["metallic"]), 0.1) {
+				t.Errorf("viewport colour does not follow the material: %s", r.text)
+			}
+		}},
 		{tool: "blender_add_texture", args: map[string]any{"material": "Wood", "image": texture}},
 		{tool: "blender_add_node", args: map[string]any{"material": "Wood", "type": "ShaderNodeTexNoise", "name": "Grain", "inputs": map[string]any{"Scale": 12.0}}},
 		{tool: "blender_link_nodes", args: map[string]any{"material": "Wood", "from_node": "Grain", "from_socket": "Fac", "to_node": "Principled BSDF", "to_socket": "Roughness"}},

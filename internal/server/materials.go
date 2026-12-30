@@ -129,6 +129,23 @@ func (s *Server) applyPBR(ctx context.Context, req *mcp.CallToolRequest, materia
 		}
 	}
 	steps := []bridge.Step{bridge.Set(node, vals)}
+	// The viewport display colour, separate from the shader's: it is what
+	// Solid view and Workbench renders show. Left at its default, every
+	// material looked the same grey in contact sheets and headless
+	// viewport captures (seen on the README's treasure-chest prompt).
+	view := map[string]any{}
+	if c, ok := updated["color"].([]float64); ok {
+		view["diffuse_color"] = c
+	}
+	if p.Metallic != nil {
+		view["metallic"] = *p.Metallic
+	}
+	if p.Roughness != nil {
+		view["roughness"] = *p.Roughness
+	}
+	if len(view) > 0 {
+		steps = append(steps, bridge.Set(matPath(material), view))
+	}
 	if p.Alpha != nil && *p.Alpha < 1 {
 		// Without blending the alpha socket does nothing in EEVEE, and the
 		// glTF exporter writes alphaMode OPAQUE, so Godot ignores it too.

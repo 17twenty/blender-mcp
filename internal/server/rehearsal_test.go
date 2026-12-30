@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,8 +110,78 @@ func TestRehearsal(t *testing.T) {
 
 	// Beat 6: split the lens off and rig it on its optical axis; the body's
 	// own bone becomes the turntable.
-	call("blender_separate", map[string]any{"object": "Camera_01", "by": "MATERIAL"})
-	call("blender_contact_sheet", map[string]any{"objects": []string{"Camera_01_lens_body"}, "views": []string{"FRONT", "TOP"}})
+	// The body turned -25° about Z, so the lens's optical axis is the
+	// body's -Y turned the same way.
+	axis := []float64{-0.4226, -0.9063, 0}
+	call("blender_separate", map[string]any{"object": "Camera_01", "materials": []string{"Camera_01_lens_body", "Camera_01_lens"}, "name": "Leica Lens"})
+	// The rangefinder windows share the lens's glass material, so they came
+	// off too. Split the lens into loose pieces, put the pieces far from
+	// the lens back on the body, and rejoin the rest.
+	var split struct {
+		Parts []struct {
+			Name      string    `json:"name"`
+			Faces     int       `json:"faces"`
+			Center    []float64 `json:"center"`
+			Materials []string  `json:"materials"`
+		} `json:"parts"`
+	}
+	if err := json.Unmarshal([]byte(call("blender_separate", map[string]any{"object": "Leica Lens", "by": "LOOSE"})), &split); err != nil {
+		t.Fatal(err)
+	}
+	biggest := split.Parts[0]
+	for _, p := range split.Parts {
+		if p.Faces > biggest.Faces {
+			biggest = p
+		}
+	}
+	// Every lens element is centred on the optical axis; the windows sit
+	// off it. Distance from the axis line through the lens's biggest piece.
+	offAxis := func(c []float64) float64 {
+		d := [3]float64{c[0] - biggest.Center[0], c[1] - biggest.Center[1], c[2] - biggest.Center[2]}
+		along := d[0]*axis[0] + d[1]*axis[1] + d[2]*axis[2]
+		r := 0.0
+		for i := range 3 {
+			x := d[i] - along*axis[i]
+			r += x * x
+		}
+		return math.Sqrt(r)
+	}
+	glassOnly := func(m []string) bool { return len(m) == 1 && m[0] == "Camera_01_lens" }
+	var windows, lensParts []string
+	for _, p := range split.Parts {
+		switch {
+		case glassOnly(p.Materials) && offAxis(p.Center) > 0.1:
+			windows = append(windows, p.Name)
+		case p.Name != "Leica Lens":
+			lensParts = append(lensParts, p.Name)
+		}
+	}
+	t.Logf("    windows back on the body: %v; %d lens pieces rejoined", windows, len(lensParts))
+	if len(windows) > 0 {
+		call("blender_join_objects", map[string]any{"objects": windows, "into": "Camera_01"})
+	}
+	if len(lensParts) > 0 {
+		call("blender_join_objects", map[string]any{"objects": lensParts, "into": "Leica Lens"})
+	}
+
+	call("blender_rig_mechanical", map[string]any{"name": "Leica Rig", "parts": []map[string]any{
+		{"object": "Camera_01", "bone": "Body", "pivot": "ORIGIN", "axis": "Z"},
+		{"object": "Leica Lens", "bone": "Lens", "pivot": "CENTER", "direction": axis, "parent": "Body"},
+	}})
+	// Unscrew: out with a turn and a half over frames 1-36, hold, back in
+	// by 84, so the 96-frame turntable loops.
+	lens := func(frame int, spin float64, out float64) {
+		call("blender_pose_bone", map[string]any{"armature": "Leica Rig", "bone": "Lens", "spin": spin, "location": []float64{0, out, 0}, "frame": frame})
+	}
+	lens(1, 0, 0)
+	lens(36, -540, 0.6)
+	lens(60, -540, 0.6)
+	lens(84, 0, 0)
+	call("blender_pose_bone", map[string]any{"armature": "Leica Rig", "bone": "Body", "reset": true})
+	call("blender_animate", map[string]any{"object": "Leica Rig", "data_path": `pose.bones["Body"].rotation_euler`, "interpolation": "LINEAR",
+		"keyframes": []map[string]any{{"frame": 1, "value": []float64{0, 0, 0}}, {"frame": 97, "value": []float64{0, 6.283185, 0}}}})
+	call("blender_set_frame", map[string]any{"start": 1, "end": 96, "current": 48})
+	call("blender_contact_sheet", map[string]any{"objects": []string{"Camera_01", "Leica Lens", "Camera_01_strap"}, "views": []string{"FRONT", "TOP", "ISO"}})
 
 	// Beat 7: light it, frame it.
 	call("blender_polyhaven_search", map[string]any{"type": "hdri", "query": "studio"})
@@ -120,7 +191,9 @@ func TestRehearsal(t *testing.T) {
 	call("blender_create_light", map[string]any{"type": "AREA", "name": "Key", "location": []float64{-3, -2.5, 3.5}, "look_at": []float64{0, 0, 0.9}, "energy": 350, "size": 2.5, "color": []float64{1, 0.92, 0.82}})
 	call("blender_create_light", map[string]any{"type": "AREA", "name": "Rim", "location": []float64{2.5, 3.5, 2.8}, "look_at": []float64{0, 0, 1}, "energy": 500, "size": 1.5, "color": []float64{0.7, 0.8, 1}})
 	call("blender_set_render_settings", map[string]any{"engine": "BLENDER_EEVEE", "resolution_x": 1280, "resolution_y": 720, "samples": 32})
-	call("blender_render", map[string]any{"path": filepath.Join(out, "hero.png")})
+	call("blender_render", map[string]any{"path": filepath.Join(out, "hero-frame48.png")})
+	call("blender_set_frame", map[string]any{"current": 1})
+	call("blender_render", map[string]any{"path": filepath.Join(out, "hero-frame1.png")})
 }
 
 func itoa(i int) string {

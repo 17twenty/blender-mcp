@@ -17,7 +17,7 @@ import (
 // source carry Python logic (comprehensions, lambdas, conditionals). The
 // design is tool logic in Go over data the shim reads; these are the
 // places it is not yet. Lower it as they are moved into Go; never raise it.
-const maxLogicExprs = 48
+const maxLogicExprs = 44
 
 var pythonLogic = regexp.MustCompile(`\bfor\b|\blambda\b|\bif\b`)
 

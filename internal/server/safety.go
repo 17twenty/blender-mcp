@@ -17,6 +17,41 @@ type Options struct {
 	// ReadOnly (BLENDER_MCP_READ_ONLY=1) registers only the tools that do
 	// not change the scene or the disk, plus the captures.
 	ReadOnly bool
+	// Groups (BLENDER_MCP_TOOLS) are the tool groups to register; nil is
+	// all of them.
+	Groups map[string]bool
+}
+
+// ParseGroups reads BLENDER_MCP_TOOLS: "" or "all", "core", or a comma
+// list of group names (which may include "core").
+func ParseGroups(s string) (map[string]bool, error) {
+	s = strings.TrimSpace(strings.ToLower(s))
+	if s == "" || s == "all" {
+		return nil, nil
+	}
+	known := map[string]bool{}
+	for _, g := range Groups {
+		known[g.Name] = true
+	}
+	out := map[string]bool{}
+	for _, name := range strings.Split(s, ",") {
+		name = strings.TrimSpace(name)
+		switch {
+		case name == "core":
+			for _, g := range CoreGroups {
+				out[g] = true
+			}
+		case known[name]:
+			out[name] = true
+		case name != "":
+			names := make([]string, 0, len(Groups))
+			for _, g := range Groups {
+				names = append(names, g.Name)
+			}
+			return nil, fmt.Errorf("BLENDER_MCP_TOOLS: unknown group %q; want all, core, or a comma list of %s", name, strings.Join(names, ", "))
+		}
+	}
+	return out, nil
 }
 
 var (

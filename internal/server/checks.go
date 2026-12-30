@@ -151,7 +151,6 @@ func (s *Server) registerChecks() {
 		if err != nil {
 			return nil, err
 		}
-		defer restore()
 		order := in.Steps
 		if len(order) == 0 {
 			order = []string{"MERGE", "DELETE_LOOSE", "DISSOLVE_DEGENERATE", "INTERIOR", "NORMALS"}
@@ -181,8 +180,19 @@ func (s *Server) registerChecks() {
 				steps = append(steps, all, f(in.Object).Ctx(sel).Mode("EDIT"))
 			}
 		}
-		if _, err := s.batchTolerant(ctx, req, "repair "+in.Object, steps); err != nil {
-			return nil, err
+		// Each operator runs as its own batch (one with nothing to do
+		// reports CANCELLED and must not abandon the rest), so none of them
+		// pushes undo. The object is hidden again first, then one push makes
+		// the whole repair a single Ctrl-Z, including when a step failed
+		// part-way. Pushing before the restore would let a redo bring back
+		// the temporarily unhidden state.
+		_, rerr := s.batchTolerant(ctx, req, steps)
+		restore()
+		if _, err := s.batch(ctx, req, "repair "+in.Object); err != nil && rerr == nil {
+			rerr = err
+		}
+		if rerr != nil {
+			return nil, rerr
 		}
 		after, err := s.meshCheck(ctx, req, in.Object)
 		if err != nil {
@@ -281,17 +291,100 @@ func (s *Server) unhideForEdit(ctx context.Context, req *mcp.CallToolRequest, ob
 	}
 	if v, _ := decode[map[string]bool](res[2]); !v["visible"] {
 		restore()
-		return nil, fmt.Errorf("%q is in a collection excluded from the view layer; include the collection to edit it", object)
+		return nil, s.collectionBlock(ctx, req, object)
 	}
 	return restore, nil
 }
 
+// collectionBlock explains why an object that is not hidden itself is
+// still invisible: one of its collections is excluded from the view layer
+// (the Outliner checkbox), or hidden in it (the eye) or disabled in
+// viewports (the screen icon). They are different switches, and naming
+// the wrong one sends the user to the wrong icon.
+func (s *Server) collectionBlock(ctx context.Context, req *mcp.CallToolRequest, object string) error {
+	res, err := s.batch(ctx, req, "", bridge.List(bridge.Obj(object)+".users_collection", "name"))
+	if err != nil {
+		return err
+	}
+	mine, err := decode[[]struct {
+		Name string `json:"name"`
+	}](res[0])
+	if err != nil {
+		return err
+	}
+	want := map[string]bool{}
+	for _, c := range mine {
+		want[c.Name] = true
+	}
+	type node struct {
+		path                 string
+		excluded, hidden     bool
+		excludedBy, hiddenBy string
+	}
+	level := []node{{path: "bpy.context.view_layer.layer_collection"}}
+	var excluded, hidden []string // "collection (because of ancestor)" descriptions
+	for depth := 0; len(level) > 0 && depth < 16; depth++ {
+		var next []node
+		for _, n := range level {
+			res, err := s.batch(ctx, req, "", bridge.List(n.path+".children").Props(map[string]string{
+				"name": "name", "exclude": "exclude", "hide": "hide_viewport", "disabled": "collection.hide_viewport",
+			}))
+			if err != nil {
+				return err
+			}
+			kids, err := decode[[]struct {
+				Name     string `json:"name"`
+				Exclude  bool   `json:"exclude"`
+				Hide     bool   `json:"hide"`
+				Disabled bool   `json:"disabled"`
+			}](res[0])
+			if err != nil {
+				return err
+			}
+			for _, k := range kids {
+				c := node{path: bridge.Item(n.path+".children", k.Name), excluded: n.excluded, hidden: n.hidden, excludedBy: n.excludedBy, hiddenBy: n.hiddenBy}
+				if k.Exclude && !c.excluded {
+					c.excluded, c.excludedBy = true, k.Name
+				}
+				if (k.Hide || k.Disabled) && !c.hidden {
+					c.hidden, c.hiddenBy = true, k.Name
+				}
+				if want[k.Name] {
+					switch {
+					case c.excluded:
+						excluded = append(excluded, describe(k.Name, c.excludedBy))
+					case c.hidden:
+						hidden = append(hidden, describe(k.Name, c.hiddenBy))
+					}
+				}
+				next = append(next, c)
+			}
+		}
+		level = next
+	}
+	switch {
+	case len(excluded) > 0:
+		return fmt.Errorf("%q is in %s, excluded from the view layer (the unticked checkbox in the Outliner): include it to edit the object", object, strings.Join(excluded, ", "))
+	case len(hidden) > 0:
+		return fmt.Errorf("%q is in %s, hidden in the viewport (the eye or screen icon in the Outliner): show it to edit the object", object, strings.Join(hidden, ", "))
+	}
+	return fmt.Errorf("%q is not visible in the view layer, and neither it nor its collections say why; check its local view or the viewport's filters", object)
+}
+
+func describe(coll, by string) string {
+	if by == coll {
+		return fmt.Sprintf("collection %q", coll)
+	}
+	return fmt.Sprintf("collection %q (inside %q)", coll, by)
+}
+
 // batchTolerant runs repair steps one batch each, so an operator that has
-// nothing to do (and reports CANCELLED) does not abandon the rest.
-func (s *Server) batchTolerant(ctx context.Context, req *mcp.CallToolRequest, undo string, steps []bridge.Step) ([]string, error) {
+// nothing to do (and reports CANCELLED) does not abandon the rest. None of
+// them pushes undo: the caller pushes one step for the whole repair.
+func (s *Server) batchTolerant(ctx context.Context, req *mcp.CallToolRequest, steps []bridge.Step) ([]string, error) {
 	var skipped []string
 	for _, st := range steps {
-		if _, err := s.batch(ctx, req, undo, st); err != nil {
+		if _, err := s.batch(ctx, req, "", st); err != nil {
 			if strings.Contains(err.Error(), "was cancelled") {
 				skipped = append(skipped, fmt.Sprint(st["op"]))
 				continue

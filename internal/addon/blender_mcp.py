@@ -73,7 +73,7 @@ import traceback
 import bpy
 import mathutils
 
-PROTOCOL = 3
+PROTOCOL = 4
 DEFAULT_PORT = 9878
 READY_PREFIX = "BLENDER_MCP_READY"
 

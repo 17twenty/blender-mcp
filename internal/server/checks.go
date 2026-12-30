@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/17twenty/blender-mcp/internal/bridge"
+	"github.com/17twenty/blender-mcp/internal/meshcheck"
 )
 
 type meshCheckIn struct {
@@ -28,105 +30,84 @@ type gameReadyIn struct {
 	MaxInfluences int      `json:"max_influences,omitempty" jsonschema:"bone weights per vertex the engine keeps (default 4; Godot can use 8)"`
 }
 
-var meshCheckProps = map[string]string{
-	"vertices":           "=len(_o.data.vertices)",
-	"faces":              "=len(_o.data.polygons)",
-	"triangles":          "=sum(len(p.vertices) - 2 for p in _o.data.polygons)",
-	"ngons":              "=sum(1 for p in _o.data.polygons if len(p.vertices) > 4)",
-	"degenerate_faces":   "=sum(1 for p in _o.data.polygons if p.area < 1e-10)",
-	"duplicate_vertices": "=len(_o.data.vertices) - len({tuple(round(c, 5) for c in v.co) for v in _o.data.vertices})",
-	// A heuristic, for closed shapes: faces whose normal points towards the
-	// mesh centre. A bowl or a plane can show some legitimately.
-	"inward_faces": "=(lambda c: sum(1 for p in _o.data.polygons if (p.center - c).dot(p.normal) < 0))(sum((v.co for v in _o.data.vertices), mathutils.Vector()) / max(1, len(_o.data.vertices)))",
-}
-
-// selectCount runs a select operator in edit mode and counts what it
-// selected. The op step returns to object mode, which writes the edit
-// selection back to the mesh, so the count reads plain mesh data.
-func selectCount(object, op string, kw map[string]any) []bridge.Step {
-	sel := selection(object, nil)
-	return []bridge.Step{
-		// select_non_manifold refuses face select mode, and the operator
-		// that sets the mode reports CANCELLED when it is already set.
-		bridge.Set(scenePath+".tool_settings", map[string]any{"mesh_select_mode": []bool{true, false, false}}),
-		bridge.Op("mesh.select_all", map[string]any{"action": "DESELECT"}).Ctx(sel).Mode("EDIT"),
-		bridge.Op(op, kw).Ctx(sel).Mode("EDIT"),
-		bridge.Get(bridge.Obj(object)).Props(map[string]string{"n": "=sum(1 for v in _o.data.vertices if v.select)"}),
-	}
-}
-
-// meshCheck reports a mesh's defects. Selection is the user's, so it is
-// saved first and put back after.
-func (s *Server) meshCheck(ctx context.Context, req *mcp.CallToolRequest, object string) (map[string]any, error) {
+// readMesh fetches a mesh object's geometry as flat arrays. It reads data,
+// not edit mode or the selection: a hidden object's edit-mode operators
+// act on nothing, and counting "what got selected" then read the mesh's
+// old selection: a clean hidden cube reported all 8 vertices as
+// non-manifold, loose and interior, and the repair it recommended deletes
+// selected faces.
+func (s *Server) readMesh(ctx context.Context, req *mcp.CallToolRequest, object string) (meshcheck.Mesh, error) {
 	obj := bridge.Obj(object)
-	res, err := s.batch(ctx, req, "", bridge.Get(obj).Props(map[string]string{"type": "type"}))
+	res, err := s.batch(ctx, req, "", bridge.Get(obj).Props(map[string]string{"type": "type", "mode": "mode"}))
 	if err != nil {
-		return nil, err
+		return meshcheck.Mesh{}, err
 	}
-	if t, _ := decode[map[string]any](res[0]); t["type"] != "MESH" {
-		return nil, fmt.Errorf("%q is a %v, not a mesh", object, t["type"])
+	info, _ := decode[map[string]any](res[0])
+	if info["type"] != "MESH" {
+		return meshcheck.Mesh{}, fmt.Errorf("%q is a %v, not a mesh", object, info["type"])
 	}
-	steps := []bridge.Step{
-		bridge.Get(obj).Props(map[string]string{"saved": "=[v.index for v in _o.data.vertices if v.select]"}),
-		bridge.Get(obj).Props(meshCheckProps),
+	var steps []bridge.Step
+	if info["mode"] == "EDIT" {
+		// The mesh data lags edit mode until it is written back.
+		steps = append(steps, bridge.Call(obj+".update_from_editmode"))
 	}
-	checks := []struct {
-		key, op string
-		kw      map[string]any
-	}{
-		{"non_manifold_vertices", "mesh.select_non_manifold", map[string]any{"extend": false}},
-		{"loose_vertices", "mesh.select_loose", map[string]any{"extend": false}},
-		{"interior_face_vertices", "mesh.select_interior_faces", nil},
-	}
-	for _, c := range checks {
-		steps = append(steps, selectCount(object, c.op, c.kw)...)
-	}
+	me := obj + ".data"
+	steps = append(steps,
+		bridge.Array(me+".vertices", "co", 3, "float"),
+		bridge.Array(me+".loops", "vertex_index", 1, "int"),
+		bridge.Array(me+".polygons", "loop_start", 1, "int"),
+		bridge.Array(me+".polygons", "loop_total", 1, "int"),
+		bridge.Array(me+".edges", "vertices", 2, "int"),
+	)
 	res, err = s.batch(ctx, req, "", steps...)
 	if err != nil {
-		return nil, err
+		return meshcheck.Mesh{}, err
 	}
-	saved, _ := decode[struct {
-		Saved []int `json:"saved"`
-	}](res[0])
-	report, err := decode[map[string]any](res[1])
+	res = res[len(res)-5:]
+	arrays := make([]bridge.PackedArray, 5)
+	for i := range arrays {
+		if arrays[i], err = decode[bridge.PackedArray](res[i]); err != nil {
+			return meshcheck.Mesh{}, err
+		}
+	}
+	var m meshcheck.Mesh
+	if m.Co, err = arrays[0].Floats(); err != nil {
+		return m, err
+	}
+	for i, dst := range []*[]int32{&m.LoopVert, &m.PolyStart, &m.PolyTotal, &m.EdgeVerts} {
+		if *dst, err = arrays[i+1].Ints(); err != nil {
+			return m, err
+		}
+	}
+	return m, nil
+}
+
+// meshCheck reports a mesh's defects, each with the tool that fixes it.
+func (s *Server) meshCheck(ctx context.Context, req *mcp.CallToolRequest, object string) (map[string]any, error) {
+	m, err := s.readMesh(ctx, req, object)
 	if err != nil {
 		return nil, err
 	}
-	for i, c := range checks {
-		got, _ := decode[struct {
-			N int `json:"n"`
-		}](res[2+4*i+3])
-		report[c.key] = got.N
-	}
-	// Put the user's selection back. MeshVertex has no select_set; the
-	// whole selection is written in one foreach_set.
-	nv := 0
-	if f, ok := report["vertices"].(float64); ok {
-		nv = int(f)
-	}
-	mask := make([]bool, nv)
-	for _, i := range saved.Saved {
-		if i >= 0 && i < nv {
-			mask[i] = true
-		}
-	}
-	if _, err := s.batch(ctx, req, "", bridge.Call(obj+".data.vertices.foreach_set", "select", mask)); err != nil {
-		return nil, err
-	}
+	rep := meshcheck.Check(m)
+	raw, _ := json.Marshal(rep)
+	var report map[string]any
+	_ = json.Unmarshal(raw, &report)
+
 	var problems []string
-	add := func(cond bool, msg string) {
+	add := func(cond bool, msg string, args ...any) {
 		if cond {
-			problems = append(problems, msg)
+			problems = append(problems, fmt.Sprintf(msg, args...))
 		}
 	}
-	n := func(k string) int { f, _ := report[k].(float64); i, _ := report[k].(int); return i + int(f) }
-	add(n("duplicate_vertices") > 0, fmt.Sprintf("%d duplicate vertices: the mesh is split along seams (cloth tears there, auto-weights fail). blender_mesh_repair MERGE", n("duplicate_vertices")))
-	add(n("non_manifold_vertices") > 0, fmt.Sprintf("%d non-manifold vertices: holes, or edges shared by more than two faces. Fine for flat cards; a problem for 3D printing, booleans and solidify", n("non_manifold_vertices")))
-	add(n("loose_vertices") > 0, fmt.Sprintf("%d loose vertices or edges with no face. blender_mesh_repair DELETE_LOOSE", n("loose_vertices")))
-	add(n("interior_face_vertices") > 0, fmt.Sprintf("%d vertices on interior faces (hidden inside the volume). blender_mesh_repair INTERIOR", n("interior_face_vertices")))
-	add(n("degenerate_faces") > 0, fmt.Sprintf("%d zero-area faces. blender_mesh_repair DISSOLVE_DEGENERATE", n("degenerate_faces")))
-	add(n("inward_faces") > n("faces")/2 && n("faces") > 0, "most faces point inward: the normals are probably flipped. blender_mesh_repair NORMALS")
-	add(n("ngons") > 0, fmt.Sprintf("%d n-gons (faces of 5+ sides): they triangulate unpredictably on export; fine if flat", n("ngons")))
+	add(rep.Duplicates > 0, "%d duplicate vertices: the mesh is split along seams (cloth tears there, auto-weights fail). blender_mesh_repair MERGE", rep.Duplicates)
+	add(rep.NonManifold > 0, "%d non-manifold vertices (%d boundary edges, %d edges on 3+ faces, %d wire edges): fine for flat cards; a problem for 3D printing, booleans and solidify", rep.NonManifold, rep.BoundaryEdges, rep.MultiFaceEdges, rep.WireEdges)
+	add(rep.Loose > 0, "%d loose vertices (on no face). blender_mesh_repair DELETE_LOOSE", rep.Loose)
+	add(rep.InteriorVerts > 0, "%d vertices on interior faces (hidden inside the volume). blender_mesh_repair INTERIOR", rep.InteriorVerts)
+	add(rep.DegenerateFaces > 0, "%d zero-area faces. blender_mesh_repair DISSOLVE_DEGENERATE", rep.DegenerateFaces)
+	// A heuristic for closed shapes; a bowl or a plane can legitimately
+	// have some faces pointing at the centre.
+	add(rep.Faces > 0 && rep.InwardFaces > rep.Faces/2, "most faces point inward: the normals are probably flipped. blender_mesh_repair NORMALS")
+	add(rep.NGons > 0, "%d n-gons (faces of 5+ sides): they triangulate unpredictably on export; fine if flat", rep.NGons)
 	if problems == nil {
 		problems = []string{}
 	}
@@ -166,6 +147,11 @@ func (s *Server) registerChecks() {
 		if err != nil {
 			return nil, err
 		}
+		restore, err := s.unhideForEdit(ctx, req, in.Object)
+		if err != nil {
+			return nil, err
+		}
+		defer restore()
 		order := in.Steps
 		if len(order) == 0 {
 			order = []string{"MERGE", "DELETE_LOOSE", "DISSOLVE_DEGENERATE", "INTERIOR", "NORMALS"}
@@ -259,6 +245,45 @@ func (s *Server) registerChecks() {
 			"budgets":         map[string]int{"triangles_per_object": limit, "texture_side": texLimit, "influences_per_vertex": maxInf},
 		}, nil
 	})
+}
+
+// unhideForEdit makes a hidden object visible so edit-mode operators reach
+// it (the shim refuses them on hidden objects), and returns a func that
+// hides it again as it was.
+func (s *Server) unhideForEdit(ctx context.Context, req *mcp.CallToolRequest, object string) (func(), error) {
+	obj := bridge.Obj(object)
+	res, err := s.batch(ctx, req, "", bridge.Get(obj).Props(map[string]string{
+		"hidden": "=_o.hide_get()", "hide_viewport": "hide_viewport", "visible": "=_o.visible_get()",
+	}))
+	if err != nil {
+		return nil, err
+	}
+	st, err := decode[struct {
+		Hidden       bool `json:"hidden"`
+		HideViewport bool `json:"hide_viewport"`
+		Visible      bool `json:"visible"`
+	}](res[0])
+	if err != nil || st.Visible {
+		return func() {}, err
+	}
+	res, err = s.batch(ctx, req, "",
+		bridge.Call(obj+".hide_set", false),
+		bridge.Set(obj, map[string]any{"hide_viewport": false}),
+		bridge.Get(obj).Props(map[string]string{"visible": "=_o.visible_get()"}))
+	restore := func() {
+		_, _ = s.batch(context.WithoutCancel(ctx), req, "",
+			bridge.Call(obj+".hide_set", st.Hidden),
+			bridge.Set(obj, map[string]any{"hide_viewport": st.HideViewport}))
+	}
+	if err != nil {
+		restore()
+		return nil, err
+	}
+	if v, _ := decode[map[string]bool](res[2]); !v["visible"] {
+		restore()
+		return nil, fmt.Errorf("%q is in a collection excluded from the view layer; include the collection to edit it", object)
+	}
+	return restore, nil
 }
 
 // batchTolerant runs repair steps one batch each, so an operator that has

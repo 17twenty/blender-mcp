@@ -356,6 +356,56 @@ func TestHeadlessIntegration(t *testing.T) {
 			}
 		}},
 		{tool: "blender_mesh_repair", args: map[string]any{"object": "Broken", "steps": []string{"POLISH"}}, wantErr: "want MERGE"},
+		// A clean cube must check clean however it is hidden. A hidden
+		// object's edit-mode select operators see nothing, and the count
+		// then read whatever selection the mesh already had.
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "HiddenEye", "location": []float64{-12, 0, 0}}},
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "HiddenViewport", "location": []float64{-14, 0, 0}}},
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "HiddenCollection", "location": []float64{-16, 0, 0}, "collection": "Stash"}},
+		{tool: "blender_set_visibility", args: map[string]any{"name": "HiddenEye", "hidden": true}},
+		{tool: "blender_set_visibility", args: map[string]any{"name": "HiddenViewport", "hide_viewport": true}},
+		{tool: "blender_set", args: map[string]any{"path": `bpy.context.view_layer.layer_collection.children["Stash"]`, "values": map[string]any{"exclude": true}}},
+		{tool: "blender_mesh_check", args: map[string]any{"object": "HiddenEye"}, check: func(t *testing.T, r result) {
+			if r.json["clean"] != true {
+				t.Errorf("hidden (eye) clean cube reported defects: %v", r.json["problems"])
+			}
+		}},
+		{tool: "blender_mesh_check", args: map[string]any{"object": "HiddenViewport"}, check: func(t *testing.T, r result) {
+			if r.json["clean"] != true {
+				t.Errorf("hidden (viewport) clean cube reported defects: %v", r.json["problems"])
+			}
+		}},
+		{tool: "blender_mesh_check", args: map[string]any{"object": "HiddenCollection"}, check: func(t *testing.T, r result) {
+			if r.json["clean"] != true {
+				t.Errorf("cube in an excluded collection reported defects: %v", r.json["problems"])
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "HiddenEye"}, check: func(t *testing.T, r result) {
+			// Checking must not unhide it.
+			if r.json["visible"] != false {
+				t.Errorf("mesh_check left HiddenEye visible")
+			}
+		}},
+		// Repair unhides for the edit and hides it again; an edit-mode tool
+		// on a hidden object is refused rather than acting on stale data.
+		{tool: "blender_mesh_repair", args: map[string]any{"object": "HiddenEye"}, check: func(t *testing.T, r result) {
+			after, _ := r.json["after"].(map[string]any)
+			if after["clean"] != true || num(after["vertices"]) != 8 {
+				t.Errorf("repairing a hidden clean cube changed it: %v", after)
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "HiddenEye"}, check: func(t *testing.T, r result) {
+			if r.json["visible"] != false {
+				t.Errorf("mesh_repair did not hide HiddenEye again")
+			}
+		}},
+		{tool: "blender_edit_mesh", args: map[string]any{"object": "HiddenEye", "operations": []map[string]any{{"operator": "mesh.delete", "kwargs": map[string]any{"type": "FACE"}}}}, wantErr: "is hidden"},
+		{tool: "blender_mesh_repair", args: map[string]any{"object": "HiddenCollection"}, wantErr: "excluded from the view layer"},
+		{tool: "blender_mesh_check", args: map[string]any{"object": "HiddenEye"}, check: func(t *testing.T, r result) {
+			if r.json["clean"] != true || num(r.json["vertices"]) != 8 {
+				t.Errorf("the refused delete changed the mesh: %s", r.text)
+			}
+		}},
 		{tool: "blender_check_game_ready", args: map[string]any{"objects": []string{"Broken", "Crate"}, "triangle_limit": 10}, check: func(t *testing.T, r result) {
 			objs, _ := r.json["objects"].([]any)
 			if len(objs) != 2 {

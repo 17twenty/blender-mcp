@@ -226,67 +226,69 @@ func (s *Server) registerCameraLight() {
 	add(s, &mcp.Tool{
 		Name:        "blender_set_world",
 		Description: "Set the background: a flat colour and strength, or an HDRI environment map that lights the scene.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in worldIn) (any, error) {
-		check := bridge.Get(scenePath).Props(map[string]string{
-			"has_world":      "=_o.world is not None",
-			"has_background": "=_o.world is not None and _o.world.node_tree is not None and 'Background' in _o.world.node_tree.nodes",
-		})
-		type state struct {
-			HasWorld      bool `json:"has_world"`
-			HasBackground bool `json:"has_background"`
-		}
-		res, err := s.batch(ctx, req, "", check)
-		if err != nil {
-			return nil, err
-		}
-		got, err := decode[state](res[0])
-		if err != nil {
-			return nil, err
-		}
-		if !got.HasWorld {
-			// The empty startup file has no world at all.
-			if res, err = s.batch(ctx, req, "create world",
-				bridge.Call("bpy.data.worlds.new", "World"),
-				bridge.Set(scenePath, map[string]any{"world": bridge.Ref("$0")}),
-				check); err != nil {
-				return nil, err
-			}
-			if got, err = decode[state](res[2]); err != nil {
-				return nil, err
-			}
-		}
-		if !got.HasBackground {
-			return nil, fmt.Errorf("the world has no Background node; edit it with blender_add_node (world: true)")
-		}
-		var steps []bridge.Step
-		tree := "bpy.context.scene.world.node_tree"
-		bg := tree + `.nodes["Background"]`
-		vals := map[string]any{}
-		if in.Color != nil {
-			c, err := rgba(in.Color)
-			if err != nil {
-				return nil, err
-			}
-			vals[`inputs["Color"].default_value`] = c
-		}
-		if in.Strength != nil {
-			vals[`inputs["Strength"].default_value`] = *in.Strength
-		}
-		steps = append(steps, bridge.Set(bg, vals))
-		if in.HDRI != "" {
-			n := len(steps)
-			steps = append(steps,
-				bridge.Call(tree+".nodes.new", "ShaderNodeTexEnvironment"),
-				bridge.Set(fmt.Sprintf("$%d", n), map[string]any{
-					"image":    bridge.Ref("bpy.data.images.load(" + bridge.Py(absPath(in.HDRI)) + ", check_existing=True)"),
-					"location": []float64{-300, 300},
-				}),
-				bridge.Call(tree+".links.new", bridge.Ref(fmt.Sprintf(`$%d.outputs["Color"]`, n)), bridge.Ref(bg+`.inputs["Color"]`)),
-			)
-		}
-		_, err = s.batch(ctx, req, "set world", steps...)
-		return map[string]any{"color": in.Color, "strength": in.Strength, "hdri": in.HDRI}, err
+	}, s.setWorld)
+}
+
+func (s *Server) setWorld(ctx context.Context, req *mcp.CallToolRequest, in worldIn) (any, error) {
+	check := bridge.Get(scenePath).Props(map[string]string{
+		"has_world":      "=_o.world is not None",
+		"has_background": "=_o.world is not None and _o.world.node_tree is not None and 'Background' in _o.world.node_tree.nodes",
 	})
+	type state struct {
+		HasWorld      bool `json:"has_world"`
+		HasBackground bool `json:"has_background"`
+	}
+	res, err := s.batch(ctx, req, "", check)
+	if err != nil {
+		return nil, err
+	}
+	got, err := decode[state](res[0])
+	if err != nil {
+		return nil, err
+	}
+	if !got.HasWorld {
+		// The empty startup file has no world at all.
+		if res, err = s.batch(ctx, req, "create world",
+			bridge.Call("bpy.data.worlds.new", "World"),
+			bridge.Set(scenePath, map[string]any{"world": bridge.Ref("$0")}),
+			check); err != nil {
+			return nil, err
+		}
+		if got, err = decode[state](res[2]); err != nil {
+			return nil, err
+		}
+	}
+	if !got.HasBackground {
+		return nil, fmt.Errorf("the world has no Background node; edit it with blender_add_node (world: true)")
+	}
+	var steps []bridge.Step
+	tree := "bpy.context.scene.world.node_tree"
+	bg := tree + `.nodes["Background"]`
+	vals := map[string]any{}
+	if in.Color != nil {
+		c, err := rgba(in.Color)
+		if err != nil {
+			return nil, err
+		}
+		vals[`inputs["Color"].default_value`] = c
+	}
+	if in.Strength != nil {
+		vals[`inputs["Strength"].default_value`] = *in.Strength
+	}
+	steps = append(steps, bridge.Set(bg, vals))
+	if in.HDRI != "" {
+		n := len(steps)
+		steps = append(steps,
+			bridge.Call(tree+".nodes.new", "ShaderNodeTexEnvironment"),
+			bridge.Set(fmt.Sprintf("$%d", n), map[string]any{
+				"image":    bridge.Ref("bpy.data.images.load(" + bridge.Py(absPath(in.HDRI)) + ", check_existing=True)"),
+				"location": []float64{-300, 300},
+			}),
+			bridge.Call(tree+".links.new", bridge.Ref(fmt.Sprintf(`$%d.outputs["Color"]`, n)), bridge.Ref(bg+`.inputs["Color"]`)),
+		)
+	}
+	_, err = s.batch(ctx, req, "set world", steps...)
+	return map[string]any{"color": in.Color, "strength": in.Strength, "hdri": in.HDRI}, err
 }
 
 func or(s, def string) string {

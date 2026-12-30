@@ -113,8 +113,8 @@ func (s *Server) contactSheet(ctx context.Context, req *mcp.CallToolRequest, in 
 		bridge.Call("bpy.context.scene.collection.objects.link", bridge.Ref("$1")),
 		bridge.Set(scenePath, map[string]any{
 			"render.resolution_x": size, "render.resolution_y": size,
-			// Workbench shows each object's material colour, not one grey.
-			"display.shading.color_type": "MATERIAL",
+			// Workbench shows image textures (marble, leather), not one grey.
+			"display.shading.color_type": "TEXTURE",
 		}),
 	); err != nil {
 		return nil, err

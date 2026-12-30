@@ -32,7 +32,7 @@ func TestRehearsal(t *testing.T) {
 	m := bridge.NewManager(bridge.Config{Mode: bridge.ModeHeadless, Log: testLog{t}})
 	defer m.Close()
 	ct, st := mcp.NewInMemoryTransports()
-	if _, err := New(m, "rehearsal", Options{Python: true}).Connect(ctx, st, nil); err != nil {
+	if _, err := New(m, "rehearsal", Options{Python: true, Groups: rehearsalGroups()}).Connect(ctx, st, nil); err != nil {
 		t.Fatal(err)
 	}
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "rehearsal"}, nil).Connect(ctx, ct, nil)
@@ -70,19 +70,28 @@ func TestRehearsal(t *testing.T) {
 	}
 
 	call("blender_new_file", map[string]any{"empty": true})
-	call("blender_import", map[string]any{"path": filepath.Join(demo, "camera", "Camera_01_2k.gltf")})
-	call("blender_mesh_check", map[string]any{"object": "Camera_01_strap"})
+	// Beat 1: the agent finds and fetches its own model and lighting.
+	call("blender_polyhaven_search", map[string]any{"type": "model", "query": "camera"})
+	call("blender_polyhaven_import", map[string]any{"id": "Camera_01", "resolution": "2k"})
 	call("blender_check_game_ready", map[string]any{"objects": []string{"Camera_01", "Camera_01_strap"}})
+
+	// Beat 2: stage it.
 	call("blender_set_parent", map[string]any{"child": "Camera_01_strap", "parent": "Camera_01"})
 	call("blender_set_origin", map[string]any{"name": "Camera_01", "to": "BOTTOM"})
 	call("blender_set_transform", map[string]any{"name": "Camera_01", "location": []float64{0, 0, 0.6}, "rotation": []float64{0, 0, -25}, "scale": []float64{10, 10, 10}})
 	call("blender_create_object", map[string]any{"type": "CYLINDER", "name": "Plinth", "location": []float64{0, 0, 0.3}, "size": 1.3, "options": map[string]any{"depth": 0.6, "vertices": 64}})
+	call("blender_add_modifier", map[string]any{"object": "Plinth", "type": "BEVEL", "settings": map[string]any{"width": 0.03, "segments": 4, "limit_method": "ANGLE"}})
+	call("blender_shade", map[string]any{"names": []string{"Plinth"}, "mode": "AUTO", "angle": 35})
+	call("blender_polyhaven_search", map[string]any{"type": "texture", "query": "marble"})
+	call("blender_polyhaven_import", map[string]any{"id": "marble_01", "resolution": "2k", "apply_to": "Plinth"})
 	call("blender_create_object", map[string]any{"type": "PLANE", "name": "Floor", "size": 40})
+	call("blender_create_material", map[string]any{"name": "Studio Floor", "color": []float64{0.55, 0.5, 0.45}, "roughness": 0.6})
+	call("blender_assign_material", map[string]any{"object": "Floor", "material": "Studio Floor"})
+
+	// Beat 3: look, spot the hovering strap.
 	call("blender_contact_sheet", map[string]any{"objects": []string{"Camera_01", "Camera_01_strap", "Plinth"}})
 
-	// The strap drape: unparent so the cloth is not dragged by a parent,
-	// bake the scale in (cloth simulates in object space), weld, pin to the
-	// body, simulate, freeze, parent back.
+	// Beat 4: drape it with cloth.
 	call("blender_set_parent", map[string]any{"child": "Camera_01_strap"})
 	call("blender_apply_transform", map[string]any{"name": "Camera_01_strap", "location": false})
 	call("blender_add_physics", map[string]any{"object": "Camera_01_strap", "type": "CLOTH", "preset": "LEATHER", "weld": true, "pin_near": "Camera_01"})
@@ -92,9 +101,34 @@ func TestRehearsal(t *testing.T) {
 	call("blender_simulate", map[string]any{"frame_end": 60, "freeze": []string{"Camera_01_strap"}})
 	call("blender_set_parent", map[string]any{"child": "Camera_01_strap", "parent": "Camera_01"})
 	call("blender_contact_sheet", map[string]any{"objects": []string{"Camera_01", "Camera_01_strap", "Plinth"}})
+
+	// Beat 5: restyle: oxblood leather.
+	call("blender_add_node", map[string]any{"material": "Camera_01_body", "type": "ShaderNodeMixRGB", "name": "Oxblood Tint", "location": []float64{-180, 600}, "inputs": map[string]any{"Color2": []float64{0.32, 0.015, 0.02, 1}, "Fac": 1}, "properties": map[string]any{"blend_type": "SCREEN"}})
+	call("blender_link_nodes", map[string]any{"material": "Camera_01_body", "from_node": "Image Texture", "from_socket": "Color", "to_node": "Oxblood Tint", "to_socket": "Color1"})
+	call("blender_link_nodes", map[string]any{"material": "Camera_01_body", "from_node": "Oxblood Tint", "from_socket": "Color", "to_node": "Principled BSDF", "to_socket": "Base Color"})
+
+	// Beat 6: split the lens off and rig it on its optical axis; the body's
+	// own bone becomes the turntable.
+	call("blender_separate", map[string]any{"object": "Camera_01", "by": "MATERIAL"})
+	call("blender_contact_sheet", map[string]any{"objects": []string{"Camera_01_lens_body"}, "views": []string{"FRONT", "TOP"}})
+
+	// Beat 7: light it, frame it.
+	call("blender_polyhaven_search", map[string]any{"type": "hdri", "query": "studio"})
+	call("blender_polyhaven_import", map[string]any{"id": "studio_small_09", "resolution": "2k"})
+	call("blender_create_camera", map[string]any{"name": "Hero Cam", "location": []float64{3.2, -4.6, 2.3}, "look_at": []float64{0, 0, 0.95}, "lens": 75})
+	call("blender_set_camera", map[string]any{"camera": "Hero Cam", "f_stop": 2.8, "focus_object": "Camera_01"})
+	call("blender_create_light", map[string]any{"type": "AREA", "name": "Key", "location": []float64{-3, -2.5, 3.5}, "look_at": []float64{0, 0, 0.9}, "energy": 350, "size": 2.5, "color": []float64{1, 0.92, 0.82}})
+	call("blender_create_light", map[string]any{"type": "AREA", "name": "Rim", "location": []float64{2.5, 3.5, 2.8}, "look_at": []float64{0, 0, 1}, "energy": 500, "size": 1.5, "color": []float64{0.7, 0.8, 1}})
+	call("blender_set_render_settings", map[string]any{"engine": "BLENDER_EEVEE", "resolution_x": 1280, "resolution_y": 720, "samples": 32})
+	call("blender_render", map[string]any{"path": filepath.Join(out, "hero.png")})
 }
 
 func itoa(i int) string {
 	b, _ := json.Marshal(i)
 	return string(b)
+}
+
+func rehearsalGroups() map[string]bool {
+	g, _ := ParseGroups("all,assets")
+	return g
 }

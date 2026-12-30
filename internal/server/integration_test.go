@@ -331,6 +331,50 @@ func TestHeadlessIntegration(t *testing.T) {
 		{tool: "blender_separate", args: map[string]any{"object": "Body", "by": "VIBES"}, wantErr: "want MATERIAL or LOOSE"},
 
 		// Text
+		// Checks: a cube built inside out with a seam (a duplicated
+		// corner) and a stray vertex, checked, repaired, checked again.
+		{tool: "blender_create_mesh", args: map[string]any{
+			"name": "Broken", "location": []float64{-10, 0, 0},
+			// Vertex 8 duplicates vertex 0 (a seam); vertex 9 is loose.
+			"vertices": [][]float64{{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}, {0, 0, 0}, {5, 5, 5}},
+			// Wound clockwise from outside, so every normal points in.
+			"faces": [][]int{{8, 1, 2, 3}, {4, 7, 6, 5}, {0, 4, 5, 1}, {1, 5, 6, 2}, {2, 6, 7, 3}, {3, 7, 4, 0}},
+		}},
+		{tool: "blender_mesh_check", args: map[string]any{"object": "Broken"}, check: func(t *testing.T, r result) {
+			if r.json["clean"] != false || num(r.json["duplicate_vertices"]) != 1 || num(r.json["loose_vertices"]) < 1 {
+				t.Errorf("want a duplicate and a loose vertex, got %s", r.text)
+			}
+			if !strings.Contains(r.text, "flipped") {
+				t.Errorf("want flipped normals reported, got %v", r.json["problems"])
+			}
+		}},
+		{tool: "blender_mesh_repair", args: map[string]any{"object": "Broken"}, check: func(t *testing.T, r result) {
+			after, _ := r.json["after"].(map[string]any)
+			if after["clean"] != true || num(after["vertices"]) != 8 || num(after["non_manifold_vertices"]) != 0 {
+				t.Errorf("want a clean, closed 8-vertex cube after repair, got %v", after)
+			}
+		}},
+		{tool: "blender_mesh_repair", args: map[string]any{"object": "Broken", "steps": []string{"POLISH"}}, wantErr: "want MERGE"},
+		{tool: "blender_check_game_ready", args: map[string]any{"objects": []string{"Broken", "Crate"}, "triangle_limit": 10}, check: func(t *testing.T, r result) {
+			objs, _ := r.json["objects"].([]any)
+			if len(objs) != 2 {
+				t.Fatalf("got %s", r.text)
+			}
+			broken := objs[0].(map[string]any)
+			// 12 triangles over a budget of 10; no UVs; no material.
+			probs := strings.Join(toStrings(broken["problems"]), " | ")
+			for _, want := range []string{"over the 10 budget", "no UV map", "no material"} {
+				if !strings.Contains(probs, want) {
+					t.Errorf("Broken: want %q in %s", want, probs)
+				}
+			}
+			crate := objs[1].(map[string]any)
+			if !strings.Contains(strings.Join(toStrings(crate["problems"]), " "), "budget") {
+				t.Errorf("Crate: want over budget, got %v", crate["problems"])
+			}
+		}},
+
+		// Text
 		{tool: "blender_create_text", args: map[string]any{"text": "KLAUDIA", "name": "Sign", "location": []float64{0, 5, 2}, "rotation": []float64{90, 0, 0}, "size": 1.2, "extrude": 0.08, "bevel": 0.01}, check: func(t *testing.T, r result) {
 			if r.json["type"] != "FONT" || vec(r.json["dimensions"])[0] < 3 {
 				t.Errorf("got %s", r.text)
@@ -501,6 +545,16 @@ func TestHeadlessIntegration(t *testing.T) {
 		}
 	}
 	t.Logf("%d tools, %d steps", len(tools.Tools), len(steps))
+}
+
+func toStrings(v any) []string {
+	a, _ := v.([]any)
+	out := make([]string, 0, len(a))
+	for _, x := range a {
+		s, _ := x.(string)
+		out = append(out, s)
+	}
+	return out
 }
 
 func writeChecker(t *testing.T, path string) {

@@ -66,6 +66,7 @@ var Groups = []struct {
 	{"capture", (*Server).registerCapture},
 	{"physics", (*Server).registerPhysics},
 	{"shapes", (*Server).registerShapes},
+	{"checks", (*Server).registerChecks},
 	{"generic", (*Server).registerGeneric},
 }
 

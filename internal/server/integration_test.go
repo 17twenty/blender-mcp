@@ -132,6 +132,24 @@ func TestHeadlessIntegration(t *testing.T) {
 				t.Errorf("rotation = %v, want z 45°", rot)
 			}
 		}},
+		// glTF imports arrive in QUATERNION mode. Setting rotation_euler
+		// before rotation_mode (JSON sorts the keys) let the mode switch
+		// convert the old quaternion back over the new angle: measured in
+		// the live demo as a rotation that silently stayed 0.
+		{tool: "blender_set", args: map[string]any{"path": `bpy.data.objects["Pyramid"]`, "values": map[string]any{"rotation_mode": "QUATERNION"}}},
+		{tool: "blender_set_transform", args: map[string]any{"name": "Pyramid", "rotation": []float64{0, 0, 30}}, check: func(t *testing.T, r result) {
+			if rot := vec(r.json["rotation"]); !near(rot[2], 30) {
+				t.Errorf("from quaternion mode: rotation = %v, want z 30°", rot)
+			}
+		}},
+		{tool: "blender_set", args: map[string]any{"path": `bpy.data.objects["Ball"]`, "values": map[string]any{"rotation_mode": "QUATERNION"}}},
+		{tool: "blender_look_at", args: map[string]any{"object": "Ball", "look_at": []float64{3, 0, 10}}, check: func(t *testing.T, r result) {
+			// Looking straight up from below: -Z points up, so rotation x 180°.
+			if rot := vec(r.json["rotation"]); !near(math.Abs(rot[0]), 180) {
+				t.Errorf("from quaternion mode: rotation = %v, want x 180°", rot)
+			}
+		}},
+		{tool: "blender_set_transform", args: map[string]any{"name": "Ball", "rotation": []float64{0, 0, 0}}},
 		{tool: "blender_set_origin", args: map[string]any{"name": "Crate", "to": "BOTTOM"}, check: func(t *testing.T, r result) {
 			// The crate spans z 0..2, so its base is at z 0.
 			if loc := vec(r.json["location"]); !near(loc[2], 0) {

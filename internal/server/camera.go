@@ -99,11 +99,11 @@ func placeNew(name string, dataSteps []bridge.Step, location, rotation []float64
 	if location != nil {
 		vals["location"] = location
 	}
+	steps = append(steps, bridge.Set(obj, vals))
 	if rotation != nil {
-		vals["rotation_mode"] = "XYZ"
-		vals["rotation_euler"] = rotation
+		steps = append(steps, setRotation(obj, rotation)...)
 	}
-	return append(steps, bridge.Set(obj, vals), bridge.Get(obj, "name"))
+	return append(steps, bridge.Get(obj, "name"))
 }
 
 func (s *Server) registerCameraLight() {
@@ -132,6 +132,7 @@ func (s *Server) registerCameraLight() {
 			data["ortho_scale"] = in.Ortho
 		}
 		steps := placeNew(name, []bridge.Step{bridge.Call("bpy.data.cameras.new", name), bridge.Set("$0", data)}, loc, rot)
+		nameAt := len(steps) - 1
 		if in.SetActive == nil || *in.SetActive {
 			steps = append(steps, bridge.Set(scenePath, map[string]any{"camera": bridge.Ref("$2")}))
 		}
@@ -139,7 +140,7 @@ func (s *Server) registerCameraLight() {
 		if err != nil {
 			return nil, err
 		}
-		got, err := nameOf(res[5])
+		got, err := nameOf(res[nameAt])
 		if err != nil {
 			return nil, err
 		}
@@ -185,7 +186,7 @@ func (s *Server) registerCameraLight() {
 		if err != nil {
 			return nil, err
 		}
-		got, err := nameOf(res[5])
+		got, err := nameOf(res[len(res)-1])
 		if err != nil {
 			return nil, err
 		}
@@ -214,12 +215,12 @@ func (s *Server) registerCameraLight() {
 			return nil, fmt.Errorf("give look_at or look_at_object")
 		}
 		res, err = s.batch(ctx, req, "look at",
-			bridge.Set(bridge.Obj(in.Object), map[string]any{"rotation_mode": "XYZ", "rotation_euler": rot}),
-			bridge.Get(bridge.Obj(in.Object)).Props(transformProps))
+			append(setRotation(bridge.Obj(in.Object), rot),
+				bridge.Get(bridge.Obj(in.Object)).Props(transformProps))...)
 		if err != nil {
 			return nil, err
 		}
-		return decode[map[string]any](res[1])
+		return decode[map[string]any](res[len(res)-1])
 	})
 
 	add(s, &mcp.Tool{

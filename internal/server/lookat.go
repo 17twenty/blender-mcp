@@ -3,6 +3,8 @@ package server
 import (
 	"fmt"
 	"math"
+
+	"github.com/17twenty/blender-mcp/internal/bridge"
 )
 
 type vec3 [3]float64
@@ -49,6 +51,18 @@ func lookAtEuler(from, to vec3) (vec3, error) {
 		math.Asin(math.Max(-1, math.Min(1, -r20))),
 		math.Atan2(r10, r00),
 	}, nil
+}
+
+// setRotation sets an XYZ Euler rotation (radians) on the object at path.
+// Two steps, not one Set: a Set's values are a JSON object, whose keys Go
+// sorts, so rotation_euler landed before rotation_mode, and switching a
+// QUATERNION object (every glTF import) to XYZ then converted the old
+// quaternion back over the new angle.
+func setRotation(path string, euler []float64) []bridge.Step {
+	return []bridge.Step{
+		bridge.Set(path, map[string]any{"rotation_mode": "XYZ"}),
+		bridge.Set(path, map[string]any{"rotation_euler": euler}),
+	}
 }
 
 func deg(v []float64) []float64 {

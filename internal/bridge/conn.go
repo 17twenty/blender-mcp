@@ -17,14 +17,16 @@ import (
 
 // Protocol is the wire version this binary speaks; the add-on reports its
 // own in the hello line. 2: the generic batch shim (tools moved to Go).
-const Protocol = 2
+// 3: token authentication before any command.
+const Protocol = 3
 
-// Hello is the add-on's first line on a new connection.
+// Hello is the add-on's first line on a new connection, plus the open file,
+// which the add-on reveals only after authentication.
 type Hello struct {
 	Protocol   int    `json:"protocol"`
 	Blender    string `json:"blender"`
 	Background bool   `json:"background"`
-	File       string `json:"file"`
+	File       string `json:"-"`
 }
 
 // Progress is one progress line for a request in flight.
@@ -76,15 +78,40 @@ type Conn struct {
 	done    chan struct{}
 }
 
-// Dial connects to an add-on and reads its hello line.
-func Dial(ctx context.Context, addr string) (*Conn, error) {
+// Dial connects to an add-on, reads its hello line and authenticates with
+// token. The add-on serves nothing until it has the token, so a connection
+// Dial returns is ready for calls.
+func Dial(ctx context.Context, addr, token string) (*Conn, error) {
 	var d net.Dialer
 	nc, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	return newConn(nc)
+	c, err := newConn(nc)
+	if err != nil {
+		return nil, err
+	}
+	actx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	raw, err := c.Call(actx, "auth", map[string]string{"token": token}, nil)
+	if err != nil {
+		c.Close()
+		var re *RemoteError
+		if errors.As(err, &re) {
+			return nil, fmt.Errorf("%s: %w", re.Message, ErrUnauthorised)
+		}
+		return nil, fmt.Errorf("authenticating: %w", err)
+	}
+	var info struct {
+		File string `json:"file"`
+	}
+	_ = json.Unmarshal(raw, &info)
+	c.Hello.File = info.File
+	return c, nil
 }
+
+// ErrUnauthorised is a Blender that refused the token.
+var ErrUnauthorised = errors.New("unauthorised")
 
 func newConn(nc net.Conn) (*Conn, error) {
 	r := bufio.NewReaderSize(nc, 64*1024)
@@ -155,6 +182,9 @@ func (c *Conn) readLoop(r *bufio.Reader) {
 // Done is closed when the connection has gone away.
 func (c *Conn) Done() <-chan struct{} { return c.done }
 
+// Addr is the add-on's address.
+func (c *Conn) Addr() string { return c.nc.RemoteAddr().String() }
+
 // Close closes the connection; pending calls fail with ErrClosed.
 func (c *Conn) Close() error { return c.nc.Close() }
 
@@ -200,6 +230,19 @@ func (c *Conn) Call(ctx context.Context, command string, params any, onProgress 
 				onProgress(p)
 			}
 		case m := <-cl.result:
+			// The add-on sends progress before the result, but select
+			// picks among ready cases at random: hand over what is
+			// buffered first, or the last progress lines are lost.
+			for drained := false; !drained; {
+				select {
+				case p := <-cl.progress:
+					if onProgress != nil {
+						onProgress(p)
+					}
+				default:
+					drained = true
+				}
+			}
 			if !m.OK {
 				return nil, &RemoteError{Message: m.Error, Traceback: m.Traceback}
 			}

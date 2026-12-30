@@ -3,12 +3,15 @@ package bridge
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -98,6 +101,11 @@ func (m *Manager) Conn(ctx context.Context) (*Conn, error) {
 			m.conn = c
 			return c, nil
 		}
+		// A Blender is there but refused us: starting a headless one instead
+		// would leave the user watching a GUI that never changes.
+		if errors.Is(err, ErrUnauthorised) {
+			return nil, fmt.Errorf("the Blender on 127.0.0.1:%d refused this server's token (%s): %w", m.cfg.Port, TokenPath(), err)
+		}
 		if m.cfg.Mode == ModeLive {
 			return nil, fmt.Errorf("no Blender add-on on 127.0.0.1:%d (%v): open Blender with the Blender MCP add-on enabled (`blender-mcp install`)", m.cfg.Port, err)
 		}
@@ -113,7 +121,31 @@ func (m *Manager) Conn(ctx context.Context) (*Conn, error) {
 func (m *Manager) dialLive(ctx context.Context) (*Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return Dial(ctx, net.JoinHostPort("127.0.0.1", strconv.Itoa(m.cfg.Port)))
+	token, err := GUIToken()
+	if err != nil {
+		return nil, err
+	}
+	return Dial(ctx, net.JoinHostPort("127.0.0.1", strconv.Itoa(m.cfg.Port)), token)
+}
+
+// TokenPath is the GUI add-on's token file. The add-on creates it the first
+// time it starts (readable by this user only); the add-on computes the same
+// directory as os.UserConfigDir.
+func TokenPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		dir = os.TempDir()
+	}
+	return filepath.Join(dir, "blender-mcp", "token")
+}
+
+// GUIToken reads the GUI add-on's token.
+func GUIToken() (string, error) {
+	b, err := os.ReadFile(TokenPath())
+	if err != nil {
+		return "", fmt.Errorf("no add-on token yet (%w): has Blender been started with the add-on enabled?", err)
+	}
+	return strings.TrimSpace(string(b)), nil
 }
 
 // Close drops the connection and stops a headless Blender this Manager
@@ -191,7 +223,14 @@ func (m *Manager) startHeadless(ctx context.Context) (*Conn, error) {
 	}
 	args = append(args, "--python", script)
 	cmd := exec.Command(exe, args...)
-	cmd.Env = append(os.Environ(), "BLENDER_MCP_PORT=0")
+	// A fresh token per launch, passed in the environment: it never touches
+	// disk, and only this process and Blender know it.
+	tok := make([]byte, 32)
+	if _, err := rand.Read(tok); err != nil {
+		return nil, err
+	}
+	token := hex.EncodeToString(tok)
+	cmd.Env = append(os.Environ(), "BLENDER_MCP_PORT=0", "BLENDER_MCP_TOKEN="+token)
 	// Blender exits when this pipe closes (the add-on watches stdin), so it
 	// does not outlive a blender-mcp that was killed without cleaning up.
 	// cmd keeps the write end (and closes it after Wait).
@@ -215,7 +254,7 @@ func (m *Manager) startHeadless(ctx context.Context) (*Conn, error) {
 		m.stopHeadless()
 		return nil, fmt.Errorf("headless Blender: %w", err)
 	}
-	c, err := Dial(ctx, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	c, err := Dial(ctx, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), token)
 	if err != nil {
 		m.stopHeadless()
 		return nil, fmt.Errorf("headless Blender on port %d: %w", port, err)

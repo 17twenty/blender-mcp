@@ -36,7 +36,7 @@ func TestHeadlessIntegration(t *testing.T) {
 	m := bridge.NewManager(bridge.Config{Mode: bridge.ModeHeadless, Log: testLog{t}})
 	defer m.Close()
 	ct, st := mcp.NewInMemoryTransports()
-	if _, err := New(m, "test").Connect(ctx, st, nil); err != nil {
+	if _, err := New(m, "test", Options{Python: true}).Connect(ctx, st, nil); err != nil {
 		t.Fatal(err)
 	}
 	var progress atomic.Int32

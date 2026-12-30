@@ -33,12 +33,27 @@ func fakeAddon(t *testing.T, hello string, handle func(w func(string), id int64,
 				w := func(s string) { fmt.Fprintln(nc, s) }
 				w(hello)
 				sc := bufio.NewScanner(nc)
+				authed := false
 				for sc.Scan() {
 					var req struct {
 						ID      int64  `json:"id"`
 						Command string `json:"command"`
+						Params  struct {
+							Token string `json:"token"`
+						} `json:"params"`
 					}
 					if json.Unmarshal(sc.Bytes(), &req) != nil {
+						continue
+					}
+					// As the real add-on: the first request must be auth
+					// with the right token, or the connection ends.
+					if !authed {
+						if req.Command != "auth" || req.Params.Token != testToken {
+							w(fmt.Sprintf(`{"id":%d,"type":"result","ok":false,"error":"unauthorised: wrong or missing token"}`, req.ID))
+							return
+						}
+						authed = true
+						w(fmt.Sprintf(`{"id":%d,"type":"result","ok":true,"result":{"file":"/tmp/x.blend"}}`, req.ID))
 						continue
 					}
 					if req.Command == "hangup" {
@@ -52,31 +67,38 @@ func fakeAddon(t *testing.T, hello string, handle func(w func(string), id int64,
 	return ln.Addr().String()
 }
 
-const goodHello = `{"type":"hello","protocol":2,"blender":"5.2.2","background":true,"file":""}`
+const testToken = "0123456789abcdef0123456789abcdef"
+
+const goodHello = `{"type":"hello","protocol":3,"blender":"5.2.2","background":true,"auth":"token"}`
 
 func TestDialHello(t *testing.T) {
 	for _, tc := range []struct {
-		name, hello, wantErr string
+		name, hello, token, wantErr string
 	}{
-		{"add-on", goodHello, ""},
-		{"not the add-on", `SSH-2.0-OpenSSH`, "not a blender-mcp add-on"},
-		{"older protocol", `{"type":"hello","protocol":1}`, "blender-mcp install"},
+		{"add-on", goodHello, testToken, ""},
+		{"not the add-on", `SSH-2.0-OpenSSH`, testToken, "not a blender-mcp add-on"},
+		{"older protocol", `{"type":"hello","protocol":2}`, testToken, "blender-mcp install"},
+		{"wrong token", goodHello, "nope", "unauthorised"},
+		{"no token", goodHello, "", "unauthorised"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			addr := fakeAddon(t, tc.hello, func(func(string), int64, string) {})
-			c, err := Dial(context.Background(), addr)
+			c, err := Dial(context.Background(), addr, tc.token)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer c.Close()
-				if c.Hello.Blender != "5.2.2" || !c.Hello.Background {
+				if c.Hello.Blender != "5.2.2" || !c.Hello.Background || c.Hello.File != "/tmp/x.blend" {
 					t.Errorf("hello = %+v", c.Hello)
 				}
 				return
 			}
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("err = %v, want it to mention %q", err, tc.wantErr)
+			}
+			if tc.wantErr == "unauthorised" && !errors.Is(err, ErrUnauthorised) {
+				t.Errorf("err = %v, want ErrUnauthorised so auto mode does not fall back to headless", err)
 			}
 		})
 	}
@@ -98,7 +120,7 @@ func TestCall(t *testing.T) {
 		case "never":
 		}
 	})
-	c, err := Dial(context.Background(), addr)
+	c, err := Dial(context.Background(), addr, testToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +180,7 @@ func TestCallsAreMultiplexed(t *testing.T) {
 		}
 		w(fmt.Sprintf(`{"id":%d,"type":"result","ok":true,"result":%q}`, id, command))
 	})
-	c, err := Dial(context.Background(), addr)
+	c, err := Dial(context.Background(), addr, testToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +215,7 @@ func TestCallsAreMultiplexed(t *testing.T) {
 // next one, so the Manager knows to reconnect.
 func TestPendingCallFailsWhenBlenderGoes(t *testing.T) {
 	addr := fakeAddon(t, goodHello, func(func(string), int64, string) {})
-	c, err := Dial(context.Background(), addr)
+	c, err := Dial(context.Background(), addr, testToken)
 	if err != nil {
 		t.Fatal(err)
 	}

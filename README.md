@@ -92,6 +92,8 @@ Workbench renders through the scene camera.
 | `BLENDER_MCP_PORT` | `9878`  | the GUI add-on's port (set it for both Blender and the server)       |
 | `BLENDER_PATH`     | found   | the Blender executable                                               |
 | `BLENDER_MCP_FILE` |         | a `.blend` a headless Blender opens                                  |
+| `BLENDER_MCP_PYTHON` | `on`  | `off`: no `execute_python`, plain data paths only (see Security)     |
+| `BLENDER_MCP_READ_ONLY` | `0` | `1`: only tools that do not change the scene or disk                 |
 
 ## Tools
 
@@ -122,6 +124,32 @@ Workbench renders through the scene camera.
   `execute_python`
 
 All tool names carry a `blender_` prefix.
+
+## Security
+
+Anything that can reach the add-on's socket can run Python in your Blender.
+For an MCP server that is the job, but "anything" has to mean *your agent*.
+
+- **Token.** The add-on serves nothing until a client presents a token. The
+  GUI add-on keeps it in `~/Library/Application Support/blender-mcp/token`
+  (`~/.config/blender-mcp/token` on Linux, `%APPDATA%\blender-mcp\token` on
+  Windows), readable only by you. A headless Blender gets a fresh random one
+  per launch, passed in its environment and never written to disk. Other
+  local processes and other users on the machine are refused before any
+  command runs. Before the token, the open file's path isn't revealed either.
+- **`BLENDER_MCP_PYTHON=off`** removes `blender_execute_python`, and limits
+  every path, property key and `$ref` a caller writes to plain data paths:
+  attributes and literal subscripts, with no calls, expressions or dunder
+  names. Removing the one tool isn't enough by itself: the generic
+  `get`/`set` tools hand their paths to Python, and Python sandboxes leak.
+- **`BLENDER_MCP_READ_ONLY=1`** registers only the tools that don't change the
+  scene or write files (plus the captures, which can switch viewport shading).
+- **Always blocked:** operators that run scripts, install add-ons or rewrite
+  Blender's preferences (`script.*`, `preferences.*`, `extensions.*`,
+  `wm.addon_install`, `wm.save_userpref`, `wm.url_open`, …).
+
+Opening a `.blend` with `blender_open_file` follows Blender's own *Auto Run
+Python Scripts* preference, which is off by default; leave it off.
 
 ## Development
 

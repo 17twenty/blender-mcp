@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -82,9 +83,25 @@ func serve() error {
 	m := bridge.NewManager(cfg)
 	defer m.Close()
 
+	opts := server.Options{Python: true}
+	switch strings.ToLower(os.Getenv("BLENDER_MCP_PYTHON")) {
+	case "", "on", "1", "true":
+	case "off", "0", "false":
+		opts.Python = false
+	default:
+		return fmt.Errorf("BLENDER_MCP_PYTHON=%q: want on or off", os.Getenv("BLENDER_MCP_PYTHON"))
+	}
+	switch strings.ToLower(os.Getenv("BLENDER_MCP_READ_ONLY")) {
+	case "", "0", "false", "off":
+	case "1", "true", "on":
+		opts.ReadOnly = true
+	default:
+		return fmt.Errorf("BLENDER_MCP_READ_ONLY=%q: want 1 or 0", os.Getenv("BLENDER_MCP_READ_ONLY"))
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return server.New(m, buildVersion()).Run(ctx, &mcp.StdioTransport{})
+	return server.New(m, buildVersion(), opts).Run(ctx, &mcp.StdioTransport{})
 }
 
 func buildVersion() string {

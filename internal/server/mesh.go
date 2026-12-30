@@ -83,6 +83,9 @@ func (s *Server) registerMesh() {
 			if !strings.HasPrefix(op.Operator, "mesh.") && !strings.HasPrefix(op.Operator, "uv.") {
 				return nil, fmt.Errorf("%q is not a mesh.* or uv.* operator; use blender_call_operator for others", op.Operator)
 			}
+			if err := s.opts.checkOperator(op.Operator); err != nil {
+				return nil, err
+			}
 			kw, _ := resolveRefs(orEmpty(op.Kwargs)).(map[string]any)
 			steps = append(steps, bridge.Op(op.Operator, kw).Ctx(sel).Mode("EDIT"))
 		}

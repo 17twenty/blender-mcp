@@ -18,7 +18,9 @@ import (
 // Protocol is the wire version this binary speaks; the add-on reports its
 // own in the hello line. 2: the generic batch shim (tools moved to Go).
 // 3: token authentication before any command.
-const Protocol = 3
+// 4: the bulk `array` step, and edit-mode operators refused on hidden
+// objects.
+const Protocol = 4
 
 // Hello is the add-on's first line on a new connection, plus the open file,
 // which the add-on reveals only after authentication.
@@ -134,7 +136,10 @@ func newConn(nc net.Conn) (*Conn, error) {
 	}
 	if h.Protocol != Protocol {
 		nc.Close()
-		return nil, fmt.Errorf("add-on speaks protocol %d, this binary %d: run `blender-mcp install` to update it", h.Protocol, Protocol)
+		// The GUI add-on is a copy installed into Blender, so it lags the
+		// binary until it is reinstalled; the headless one is embedded and
+		// always matches.
+		return nil, fmt.Errorf("the Blender add-on speaks protocol %d but this blender-mcp speaks %d: rerun `blender-mcp install`, then restart Blender", h.Protocol, Protocol)
 	}
 	c := &Conn{nc: nc, Hello: h.Hello, pending: map[int64]*call{}, done: make(chan struct{})}
 	go c.readLoop(r)

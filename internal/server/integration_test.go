@@ -400,7 +400,19 @@ func TestHeadlessIntegration(t *testing.T) {
 			}
 		}},
 		{tool: "blender_edit_mesh", args: map[string]any{"object": "HiddenEye", "operations": []map[string]any{{"operator": "mesh.delete", "kwargs": map[string]any{"type": "FACE"}}}}, wantErr: "is hidden"},
-		{tool: "blender_mesh_repair", args: map[string]any{"object": "HiddenCollection"}, wantErr: "excluded from the view layer"},
+		{tool: "blender_mesh_repair", args: map[string]any{"object": "HiddenCollection"}, wantErr: `collection "Stash", excluded from the view layer`},
+		// Hidden (the eye) is a different switch from excluded, inherited
+		// from a parent collection.
+		{tool: "blender_create_collection", args: map[string]any{"name": "Veil"}},
+		{tool: "blender_create_collection", args: map[string]any{"name": "VeilInner", "parent": "Veil"}},
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "Veiled", "location": []float64{-18, 0, 0}, "collection": "VeilInner"}},
+		{tool: "blender_set", args: map[string]any{"path": `bpy.context.view_layer.layer_collection.children["Veil"]`, "values": map[string]any{"hide_viewport": true}}},
+		{tool: "blender_mesh_repair", args: map[string]any{"object": "Veiled"}, wantErr: `collection "VeilInner" (inside "Veil"), hidden in the viewport`},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Veiled"}, check: func(t *testing.T, r result) {
+			if r.json["visible"] != false {
+				t.Errorf("the refused repair left Veiled unhidden: %s", r.text)
+			}
+		}},
 		{tool: "blender_mesh_check", args: map[string]any{"object": "HiddenEye"}, check: func(t *testing.T, r result) {
 			if r.json["clean"] != true || num(r.json["vertices"]) != 8 {
 				t.Errorf("the refused delete changed the mesh: %s", r.text)

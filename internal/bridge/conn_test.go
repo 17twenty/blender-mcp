@@ -7,10 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/17twenty/blender-mcp/internal/addon"
 )
 
 // fakeAddon is a scripted add-on: it sends hello, then hands every request
@@ -69,7 +73,20 @@ func fakeAddon(t *testing.T, hello string, handle func(w func(string), id int64,
 
 const testToken = "0123456789abcdef0123456789abcdef"
 
-const goodHello = `{"type":"hello","protocol":3,"blender":"5.2.2","background":true,"auth":"token"}`
+// TestProtocolMatchesShim: the Go constant and the embedded add-on's are
+// bumped by hand in two languages; a mismatch makes every headless launch
+// fail its own hello.
+func TestProtocolMatchesShim(t *testing.T) {
+	m := regexp.MustCompile(`(?m)^PROTOCOL = (\d+)$`).FindSubmatch(addon.Source)
+	if m == nil {
+		t.Fatal("no PROTOCOL = N line in the add-on")
+	}
+	if got, _ := strconv.Atoi(string(m[1])); got != Protocol {
+		t.Fatalf("add-on PROTOCOL = %d, bridge.Protocol = %d", got, Protocol)
+	}
+}
+
+const goodHello = `{"type":"hello","protocol":4,"blender":"5.2.2","background":true,"auth":"token"}`
 
 func TestDialHello(t *testing.T) {
 	for _, tc := range []struct {
@@ -77,7 +94,8 @@ func TestDialHello(t *testing.T) {
 	}{
 		{"add-on", goodHello, testToken, ""},
 		{"not the add-on", `SSH-2.0-OpenSSH`, testToken, "not a blender-mcp add-on"},
-		{"older protocol", `{"type":"hello","protocol":2}`, testToken, "blender-mcp install"},
+		{"older add-on", `{"type":"hello","protocol":3}`, testToken, "rerun `blender-mcp install`, then restart Blender"},
+		{"newer add-on", `{"type":"hello","protocol":5}`, testToken, "rerun `blender-mcp install`"},
 		{"wrong token", goodHello, "nope", "unauthorised"},
 		{"no token", goodHello, "", "unauthorised"},
 	} {

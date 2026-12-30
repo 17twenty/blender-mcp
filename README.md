@@ -1,11 +1,36 @@
 # blender-mcp
 
-An [MCP](https://modelcontextprotocol.io) server for Blender, written in Go:
-one static binary that gives an agent Blender's full toolkit (modelling,
-modifiers, shader nodes, cameras and lights, animation, rigging, import and
-export), and lets it **see** the result through viewport captures and renders.
+**Ask for a 3D scene, and watch your AI agent build it in Blender.**
 
-It's a rewrite of [ricky-yosh/blender-mcp](https://github.com/ricky-yosh/blender-mcp),
+<table>
+  <tr>
+    <td width="50%"><a href="https://cdn.jsdelivr.net/gh/17twenty/blender-mcp@media/lamp.mp4"><img src="docs/images/lamp.jpg" alt="Render of a green and brass desk lamp. Links to the video."></a></td>
+    <td width="50%"><a href="https://cdn.jsdelivr.net/gh/17twenty/blender-mcp@media/camera.mp4"><img src="docs/images/camera.jpg" alt="Render of a red vintage camera with its lens off, on a marble plinth. Links to the video."></a></td>
+  </tr>
+  <tr>
+    <td valign="top"><b>Built from nothing.</b> A desk lamp, modelled, given materials, rigged so its joints bend, lit and rendered. <a href="https://cdn.jsdelivr.net/gh/17twenty/blender-mcp@media/lamp.mp4">Watch (1:38)</a></td>
+    <td valign="top"><b>Built from an asset.</b> A <a href="https://polyhaven.com/a/Camera_01">Poly Haven camera</a>, repainted, its strap draped with cloth physics and its lens rigged to unscrew. <a href="https://cdn.jsdelivr.net/gh/17twenty/blender-mcp@media/camera.mp4">Watch (1:03)</a></td>
+  </tr>
+</table>
+
+Both were recorded live in Blender by an agent using this server, then cut and
+sped up in places.
+
+blender-mcp is an [MCP](https://modelcontextprotocol.io) server, so it works
+with Claude Code, Klaudia and other MCP clients. The agent can:
+
+- **Build:** modelling, modifiers, materials, cameras, lights, physics,
+  rigging and animation.
+- **Look:** it takes viewport captures and renders, sees what it made, and
+  fixes what's wrong.
+- **Hand over:** it checks meshes for problems and exports for Godot and other
+  engines.
+
+You can watch it work in your own Blender and undo any step with Ctrl-Z. It's
+one program with nothing else to install but Blender itself:
+**[get started](#install)**.
+
+It's a Go rewrite of [ricky-yosh/blender-mcp](https://github.com/ricky-yosh/blender-mcp),
 a Python server purpose-built for Blender → Godot game development. It keeps
 that focus (glTF export tuned for Godot, custom properties as Godot metadata)
 and fixes what made the original hard to live with. Thanks to the original

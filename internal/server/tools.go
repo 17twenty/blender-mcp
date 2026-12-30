@@ -67,6 +67,7 @@ var Groups = []struct {
 	{"physics", (*Server).registerPhysics},
 	{"shapes", (*Server).registerShapes},
 	{"checks", (*Server).registerChecks},
+	{"rigging", func(s *Server) { s.registerRigging(); s.registerSkinning() }},
 	{"generic", (*Server).registerGeneric},
 }
 

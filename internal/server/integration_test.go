@@ -423,6 +423,77 @@ func TestHeadlessIntegration(t *testing.T) {
 			}
 		}},
 
+		// Mechanical rig: a chest whose lid hinges at its back edge.
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "Chest", "location": []float64{12, 0, 0.5}, "size": 1}},
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "ChestLid", "location": []float64{12, 0, 1.1}, "size": 1, "scale": []float64{1, 1, 0.2}}},
+		{tool: "blender_rig_mechanical", args: map[string]any{"name": "ChestRig", "parts": []map[string]any{
+			{"object": "Chest", "pivot": "BASE"},
+			{"object": "ChestLid", "pivot": "BACK", "axis": "X", "parent": "Chest"},
+		}}, check: func(t *testing.T, r result) {
+			if r.json["armature"] != "ChestRig" || !strings.Contains(r.text, `"bone":"ChestLid"`) {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "ChestLid"}, check: func(t *testing.T, r result) {
+			// Rigging must not move anything.
+			if loc := vec(r.json["world_location"]); !near(loc[0], 12) || !near(loc[2], 1.1) || r.json["parent"] != "ChestRig" {
+				t.Errorf("rigging moved the lid or did not parent it: %s", r.text)
+			}
+		}},
+		{tool: "blender_pose_bone", args: map[string]any{"armature": "ChestRig", "bone": "ChestLid", "spin": -70, "frame": 1}, check: func(t *testing.T, r result) {
+			if rot := vec(r.json["rotation_degrees"]); !near(rot[1], -70) {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "ChestLid"}, check: func(t *testing.T, r result) {
+			// Swung 70° about the back edge, its centre is well off 1.1.
+			if loc := vec(r.json["world_location"]); math.Abs(loc[2]-1.1) < 0.3 {
+				t.Errorf("lid did not swing about its hinge: %v", loc)
+			}
+		}},
+		{tool: "blender_rig_mechanical", args: map[string]any{"parts": []map[string]any{{"object": "Chest", "parent": "Nope"}}}, wantErr: "not one of the parts"},
+
+		// Skinning: a two-bone limb, auto-weighted, then bent.
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "Limb", "location": []float64{15, 0, 2}, "size": 1, "scale": []float64{0.3, 0.3, 4}}},
+		{tool: "blender_apply_transform", args: map[string]any{"name": "Limb"}},
+		{tool: "blender_edit_mesh", args: map[string]any{"object": "Limb", "operations": []map[string]any{{"operator": "mesh.subdivide", "kwargs": map[string]any{"number_cuts": 8}}}}},
+		{tool: "blender_create_armature", args: map[string]any{"name": "LimbRig", "location": []float64{15, 0, 0}, "bones": []map[string]any{
+			{"name": "upper", "head": []float64{0, 0, 0}, "tail": []float64{0, 0, 2}},
+			{"name": "lower", "head": []float64{0, 0, 2}, "tail": []float64{0, 0, 4}, "parent": "upper", "connected": true},
+		}}},
+		{tool: "blender_auto_skin", args: map[string]any{"mesh": "Limb", "armature": "LimbRig"}, check: func(t *testing.T, r result) {
+			if num(r.json["unweighted"]) != 0 || r.json["armature"] != "LimbRig" || num(r.json["max_influences"]) > 4 {
+				t.Errorf("got %s", r.text)
+			}
+			if g := toStrings(r.json["groups"]); len(g) != 2 {
+				t.Errorf("groups = %v, want upper and lower", g)
+			}
+		}},
+		{tool: "blender_pose_bone", args: map[string]any{"armature": "LimbRig", "bone": "lower", "rotation": []float64{70, 0, 0}}},
+		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["Limb"]`, "props": []string{"=list(_o.evaluated_get(bpy.context.evaluated_depsgraph_get()).dimensions)"}}, check: func(t *testing.T, r result) {
+			// Straight, it is 0.3 deep in Y; bent 70° at the elbow, the
+			// forearm swings out well past that.
+			for _, v := range r.json {
+				if d := vec(v); len(d) == 3 && d[1] < 1 {
+					t.Errorf("mesh did not bend with the bone: dimensions %v", d)
+				}
+			}
+		}},
+		{tool: "blender_pose_bone", args: map[string]any{"armature": "LimbRig", "bone": "lower", "reset": true}},
+		// The same limb, split along every edge (each face its own piece,
+		// as imported meshes often are).
+		{tool: "blender_duplicate_object", args: map[string]any{"name": "Limb", "new_name": "LimbSplit"}},
+		{tool: "blender_call_operator", args: map[string]any{"operator": "object.parent_clear", "active_object": "LimbSplit", "kwargs": map[string]any{"type": "CLEAR_KEEP_TRANSFORM"}}},
+		{tool: "blender_execute_python", args: map[string]any{"code": "o = bpy.data.objects['LimbSplit']\nfor m in list(o.modifiers): o.modifiers.remove(m)\no.vertex_groups.clear()"}},
+		{tool: "blender_edit_mesh", args: map[string]any{"object": "LimbSplit", "operations": []map[string]any{{"operator": "mesh.edge_split", "kwargs": map[string]any{"type": "EDGE"}}}}},
+		{tool: "blender_auto_skin", args: map[string]any{"mesh": "LimbSplit", "armature": "LimbRig"}, check: func(t *testing.T, r result) {
+			t.Logf("split limb: retried=%v unweighted=%v", r.json["welded_and_retried"], r.json["unweighted"])
+			if num(r.json["unweighted"]) != 0 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_auto_skin", args: map[string]any{"mesh": "Limb", "armature": "LimbRig", "method": "VOODOO"}, wantErr: "want AUTOMATIC"},
+
 		// Collections, selection, visibility, generic access
 		{tool: "blender_create_collection", args: map[string]any{"name": "Lights"}},
 		{tool: "blender_move_to_collection", args: map[string]any{"objects": []string{"Key", "Sun"}, "collection": "Lights"}},

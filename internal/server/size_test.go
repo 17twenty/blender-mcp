@@ -45,7 +45,7 @@ func TestToolListSize(t *testing.T) {
 		opts   Options
 		budget int // bytes; a regression guard, not a target
 	}{
-		{"all", Options{Python: true}, 50_000},
+		{"all", Options{Python: true}, 54_000},
 		{"core", Options{Python: true, Groups: core}, 29_000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

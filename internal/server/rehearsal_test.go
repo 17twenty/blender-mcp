@@ -68,7 +68,6 @@ func TestRehearsal(t *testing.T) {
 		t.Logf("%-32s %6.2fs  %.160s", name, time.Since(start).Seconds(), s)
 		return s
 	}
-	_ = json.Valid
 
 	call("blender_new_file", map[string]any{"empty": true})
 	call("blender_import", map[string]any{"path": filepath.Join(demo, "camera", "Camera_01_2k.gltf")})

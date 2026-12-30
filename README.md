@@ -39,12 +39,85 @@ Python.
 
 ## Install
 
-Needs Go 1.25+ and Blender 4.2+ (tested on 5.2.2 LTS, macOS).
+You need the latest [Blender](https://www.blender.org/download/) (5.3 or later). Quit it
+before you start.
+
+**1. Download** the file for your computer:
+
+| computer | download |
+|---|---|
+| Mac, Apple silicon (M1 or later) | [`blender-mcp_darwin_arm64.tar.gz`](https://github.com/17twenty/blender-mcp/releases/latest/download/blender-mcp_darwin_arm64.tar.gz) |
+| Mac, Intel | [`blender-mcp_darwin_amd64.tar.gz`](https://github.com/17twenty/blender-mcp/releases/latest/download/blender-mcp_darwin_amd64.tar.gz) |
+| Linux, x86-64 | [`blender-mcp_linux_amd64.tar.gz`](https://github.com/17twenty/blender-mcp/releases/latest/download/blender-mcp_linux_amd64.tar.gz) |
+| Linux, ARM | [`blender-mcp_linux_arm64.tar.gz`](https://github.com/17twenty/blender-mcp/releases/latest/download/blender-mcp_linux_arm64.tar.gz) |
+| Windows | [`blender-mcp_windows_amd64.zip`](https://github.com/17twenty/blender-mcp/releases/latest/download/blender-mcp_windows_amd64.zip) |
+
+**2. Put** the `blender-mcp` program from it in `~/.local/bin` (Mac, Linux) or
+`%LOCALAPPDATA%\blender-mcp` (Windows).
+
+**3. Run** `blender-mcp install`. It writes the add-on into Blender and
+enables it.
+
+These commands do all three steps. On Mac and Linux, change `darwin_arm64` to
+match the table:
 
 ```sh
-go install github.com/17twenty/blender-mcp/cmd/blender-mcp@latest
-blender-mcp install      # writes the add-on into Blender and enables it
+mkdir -p ~/.local/bin
+curl -fL https://github.com/17twenty/blender-mcp/releases/latest/download/blender-mcp_darwin_arm64.tar.gz | tar -xz -C ~/.local/bin blender-mcp
+~/.local/bin/blender-mcp install
 ```
+
+On Windows, in PowerShell (change `BLENDER_PATH` if Blender is elsewhere):
+
+```powershell
+$dir = "$env:LOCALAPPDATA\blender-mcp"
+Invoke-WebRequest https://github.com/17twenty/blender-mcp/releases/latest/download/blender-mcp_windows_amd64.zip -OutFile "$env:TEMP\blender-mcp.zip"
+Expand-Archive "$env:TEMP\blender-mcp.zip" $dir -Force
+$env:BLENDER_PATH = "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"
+& "$dir\blender-mcp.exe" install
+```
+
+**4. Connect your agent.** For Claude Code on Mac or Linux:
+
+```sh
+claude mcp add --scope user blender -- ~/.local/bin/blender-mcp
+```
+
+On Windows:
+
+```powershell
+claude mcp add --scope user blender -- "$dir\blender-mcp.exe"
+```
+
+For [Klaudia](https://github.com/greenthread-ai/klaudia), add `blender` to
+`~/.klaudia/.mcp.json`, which covers every project (create the file if it
+isn't there; if it is, add the entry alongside your other servers). Use the
+full path, with your own user name:
+
+```json
+{
+  "mcpServers": {
+    "blender": { "command": "/Users/you/.local/bin/blender-mcp" }
+  }
+}
+```
+
+To have it in one project only, put the same thing in that project's
+`.klaudia/.mcp.json`. Then start Klaudia, or run `/mcp` in a session that is
+already open to reconnect. If a long render times out, set `"timeout"` (in
+seconds) on the `blender` entry.
+
+Other clients are under [Use it from an agent](#use-it-from-an-agent).
+
+**5. Check it.** Open Blender, start your agent, and ask it to call
+`blender_status`. It should report `"background": false`.
+
+- **macOS says it can't verify the program:** this happens when a browser
+  downloaded it. Run `xattr -d com.apple.quarantine ~/.local/bin/blender-mcp`.
+- **`Blender not found`:** set `BLENDER_PATH` to the Blender executable.
+
+With Go installed, `go install github.com/17twenty/blender-mcp/cmd/blender-mcp@latest`
+replaces steps 1 and 2.
 
 `install` finds Blender in its usual place (or `$BLENDER_PATH`), asks it where
 its add-ons go, writes the shim there and enables it in your preferences,
@@ -174,6 +247,10 @@ BLENDER_MCP_INTEGRATION=1 go test ./internal/server    # every tool against a re
 The integration test is one modelling session through all 78 tools, ending
 in a glTF export, an import round-trip and a save/reopen. It fails if a
 registered tool has no step in it.
+
+CI runs both on every pull request, the second against the latest Blender.
+To release, tag a commit on `main`: `git tag v0.1.0 && git push origin v0.1.0`.
+If CI passes on the tag, the binaries are published as a GitHub release.
 
 Layout: `cmd/blender-mcp` (entry point), `internal/server` (the tools),
 `internal/bridge` (the connection, and finding or starting Blender),

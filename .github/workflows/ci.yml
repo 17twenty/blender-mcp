@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call: # release.yml runs all of this before it publishes
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then echo "run gofmt on:"; echo "$out"; exit 1; fi
+      - run: go vet ./...
+      - run: go mod tidy -diff
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+
+  # Every tool against a real headless Blender: the latest release, which is
+  # what the README requires. Bump this when Blender releases.
+  blender:
+    name: blender ${{ matrix.blender }}
+    strategy:
+      fail-fast: false
+      matrix:
+        blender: ["5.3.1"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BLENDER_VERSION: ${{ matrix.blender }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install Blender's libraries (software OpenGL, no GPU here)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth \
+            libegl1 libgl1 libgl1-mesa-dri libice6 libsm6 libxfixes3 \
+            libxi6 libxkbcommon0 libxrender1 libxxf86vm1
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/blender
+          key: blender-${{ matrix.blender }}-linux-x64
+      - name: Download Blender
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          base="https://download.blender.org/release/Blender${BLENDER_VERSION%.*}"
+          file="blender-$BLENDER_VERSION-linux-x64.tar.xz"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -O "$base/$file" -O "$base/blender-$BLENDER_VERSION.sha256"
+          grep -F "$file" "blender-$BLENDER_VERSION.sha256" | sha256sum -c -
+          mkdir -p ~/blender
+          tar -xJf "$file" -C ~/blender --strip-components=1
+      - run: echo "BLENDER_PATH=$HOME/blender/blender" >> "$GITHUB_ENV"
+      - name: Integration tests
+        env:
+          BLENDER_MCP_INTEGRATION: "1"
+        run: xvfb-run -a go test -count=1 -v ./internal/bridge ./internal/server
+      - name: blender-mcp install
+        run: |
+          export BLENDER_USER_RESOURCES="$RUNNER_TEMP/blender-user"
+          mkdir -p "$BLENDER_USER_RESOURCES"
+          go run ./cmd/blender-mcp install | tee install.log
+          grep -q '^enabled: blender_mcp' install.log
+
+  # Builds every release archive without publishing, so a broken release
+  # config shows up in the pull request and not on the tag.
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: "~> v2"
+          args: release --snapshot --clean
+      - name: The packaged binary runs
+        run: |
+          mkdir "$RUNNER_TEMP/x"
+          tar -xzf dist/blender-mcp_linux_amd64.tar.gz -C "$RUNNER_TEMP/x"
+          "$RUNNER_TEMP/x/blender-mcp" version

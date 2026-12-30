@@ -46,21 +46,39 @@ var (
 
 func ptr[T any](v T) *T { return &v }
 
+// Groups are the units BLENDER_MCP_TOOLS selects. Every tool costs schema
+// tokens in every request whether or not the session models anything, so
+// a client that only renders or only exports can load just that (ahujasid
+// #347: their 20-odd tools already cost about 6.9k tokens).
+var Groups = []struct {
+	Name     string
+	register func(*Server)
+}{
+	{"scene", (*Server).registerScene},
+	{"objects", (*Server).registerObjects},
+	{"mesh", (*Server).registerMesh},
+	{"modifiers", (*Server).registerModifiers},
+	{"materials", (*Server).registerMaterials},
+	{"nodes", (*Server).registerNodes},
+	{"camera", func(s *Server) { s.registerCameraLight(); s.registerCameraExtras() }},
+	{"animation", (*Server).registerAnimation},
+	{"io", (*Server).registerIO},
+	{"capture", (*Server).registerCapture},
+	{"physics", (*Server).registerPhysics},
+	{"shapes", (*Server).registerShapes},
+	{"generic", (*Server).registerGeneric},
+}
+
+// CoreGroups is BLENDER_MCP_TOOLS=core: enough to build, light, look at
+// and export a scene, with the generic tools for the rest.
+var CoreGroups = []string{"scene", "objects", "materials", "camera", "io", "capture", "generic"}
+
 func (s *Server) register() {
-	s.registerScene()
-	s.registerObjects()
-	s.registerMesh()
-	s.registerModifiers()
-	s.registerMaterials()
-	s.registerNodes()
-	s.registerCameraLight()
-	s.registerAnimation()
-	s.registerIO()
-	s.registerCapture()
-	s.registerPhysics()
-	s.registerShapes()
-	s.registerCameraExtras()
-	s.registerGeneric()
+	for _, g := range Groups {
+		if s.opts.Groups == nil || s.opts.Groups[g.Name] {
+			g.register(s)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------

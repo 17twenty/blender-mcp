@@ -98,6 +98,9 @@ func serve() error {
 	default:
 		return fmt.Errorf("BLENDER_MCP_READ_ONLY=%q: want 1 or 0", os.Getenv("BLENDER_MCP_READ_ONLY"))
 	}
+	if opts.Groups, err = server.ParseGroups(os.Getenv("BLENDER_MCP_TOOLS")); err != nil {
+		return err
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

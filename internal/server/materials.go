@@ -1,0 +1,474 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/17twenty/blender-mcp/internal/bridge"
+)
+
+type pbr struct {
+	Color            []float64 `json:"color,omitempty" jsonschema:"base colour [r, g, b] or [r, g, b, a], 0-1 linear"`
+	Metallic         *float64  `json:"metallic,omitempty" jsonschema:"0-1"`
+	Roughness        *float64  `json:"roughness,omitempty" jsonschema:"0-1"`
+	Alpha            *float64  `json:"alpha,omitempty" jsonschema:"0-1; below 1 also switches the material to blended transparency"`
+	IOR              *float64  `json:"ior,omitempty"`
+	Emission         []float64 `json:"emission,omitempty" jsonschema:"emission colour [r, g, b]"`
+	EmissionStrength *float64  `json:"emission_strength,omitempty"`
+	Transmission     *float64  `json:"transmission,omitempty" jsonschema:"0-1, glass-like"`
+	Coat             *float64  `json:"coat,omitempty" jsonschema:"clear-coat weight 0-1"`
+	Subsurface       *float64  `json:"subsurface,omitempty" jsonschema:"subsurface weight 0-1 (skin, wax)"`
+	SpecularIOR      *float64  `json:"specular,omitempty" jsonschema:"specular IOR level 0-1 (default 0.5)"`
+}
+
+type createMaterialIn struct {
+	Name string `json:"name"`
+	pbr
+}
+
+type materialPBRIn struct {
+	Material string `json:"material"`
+	pbr
+}
+
+type materialColorIn struct {
+	Material string    `json:"material"`
+	Color    []float64 `json:"color" jsonschema:"[r, g, b] or [r, g, b, a], 0-1 linear"`
+}
+
+type assignMaterialIn struct {
+	Object   string `json:"object"`
+	Material string `json:"material"`
+	Slot     *int   `json:"slot,omitempty" jsonschema:"material slot to fill; default the first (replacing it), -1 to add a new slot"`
+}
+
+func matPath(name string) string { return bridge.Item("bpy.data.materials", name) }
+
+func rgba(c []float64) ([]float64, error) {
+	switch len(c) {
+	case 3:
+		return []float64{c[0], c[1], c[2], 1}, nil
+	case 4:
+		return c, nil
+	}
+	return nil, fmt.Errorf("colour: want [r, g, b] or [r, g, b, a], got %d numbers", len(c))
+}
+
+// principled finds a material's Principled BSDF by type: a material
+// imported or renamed by hand need not call it "Principled BSDF".
+func (s *Server) principled(ctx context.Context, req *mcp.CallToolRequest, material string) (string, error) {
+	res, err := s.batch(ctx, req, "", bridge.Get(matPath(material)).Props(map[string]string{
+		"node": "=next((n.name for n in _o.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None) if _o.node_tree else None",
+	}))
+	if err != nil {
+		return "", err
+	}
+	got, err := decode[struct {
+		Node *string `json:"node"`
+	}](res[0])
+	if err != nil {
+		return "", err
+	}
+	if got.Node == nil {
+		return "", fmt.Errorf("material %q has no Principled BSDF node; edit its nodes with blender_add_node / blender_link_nodes", material)
+	}
+	return bridge.Item(matPath(material)+".node_tree.nodes", *got.Node), nil
+}
+
+// applyPBR sets whichever pbr fields are present on the Principled BSDF.
+func (s *Server) applyPBR(ctx context.Context, req *mcp.CallToolRequest, material string, p pbr) (map[string]any, error) {
+	node, err := s.principled(ctx, req, material)
+	if err != nil {
+		return nil, err
+	}
+	vals := map[string]any{}
+	updated := map[string]any{}
+	in := func(socket string, v any, key string) {
+		vals["inputs["+bridge.Py(socket)+"].default_value"] = v
+		updated[key] = v
+	}
+	if p.Color != nil {
+		c, err := rgba(p.Color)
+		if err != nil {
+			return nil, err
+		}
+		in("Base Color", c, "color")
+	}
+	for _, f := range []struct {
+		v      *float64
+		socket string
+		key    string
+	}{
+		{p.Metallic, "Metallic", "metallic"},
+		{p.Roughness, "Roughness", "roughness"},
+		{p.Alpha, "Alpha", "alpha"},
+		{p.IOR, "IOR", "ior"},
+		{p.EmissionStrength, "Emission Strength", "emission_strength"},
+		{p.Transmission, "Transmission Weight", "transmission"},
+		{p.Coat, "Coat Weight", "coat"},
+		{p.Subsurface, "Subsurface Weight", "subsurface"},
+		{p.SpecularIOR, "Specular IOR Level", "specular"},
+	} {
+		if f.v != nil {
+			in(f.socket, *f.v, f.key)
+		}
+	}
+	if p.Emission != nil {
+		c, err := rgba(p.Emission)
+		if err != nil {
+			return nil, err
+		}
+		in("Emission Color", c, "emission")
+		if p.EmissionStrength == nil {
+			in("Emission Strength", 1.0, "emission_strength")
+		}
+	}
+	steps := []bridge.Step{bridge.Set(node, vals)}
+	if p.Alpha != nil && *p.Alpha < 1 {
+		// Without blending the alpha socket does nothing in EEVEE, and the
+		// glTF exporter writes alphaMode OPAQUE, so Godot ignores it too.
+		steps = append(steps, bridge.Set(matPath(material), map[string]any{"surface_render_method": "BLENDED"}))
+	}
+	if _, err := s.batch(ctx, req, "material "+material, steps...); err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func (s *Server) registerMaterials() {
+	add(s, &mcp.Tool{
+		Name:        "blender_list_materials",
+		Description: "Every material, with how many objects use it.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, _ empty) (any, error) {
+		res, err := s.batch(ctx, req, "", bridge.List("bpy.data.materials").Props(map[string]string{"name": "name", "users": "users"}))
+		if err != nil {
+			return nil, err
+		}
+		return json.RawMessage(res[0]), nil
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_create_material",
+		Description: "Create a node-based PBR material (Principled BSDF), optionally setting colour, metallic, roughness and the rest in the same call. These map straight onto Godot's StandardMaterial3D on glTF export.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in createMaterialIn) (any, error) {
+		res, err := s.batch(ctx, req, "create material",
+			bridge.Call("bpy.data.materials.new", in.Name),
+			bridge.Get("$0", "name"))
+		if err != nil {
+			return nil, err
+		}
+		name, err := nameOf(res[1])
+		if err != nil {
+			return nil, err
+		}
+		updated, err := s.applyPBR(ctx, req, name, in.pbr)
+		return map[string]any{"created": name, "set": updated}, err
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_assign_material",
+		Description: "Put a material on an object (replacing the first slot by default).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in assignMaterialIn) (any, error) {
+		obj := bridge.Obj(in.Object)
+		res, err := s.batch(ctx, req, "", bridge.Get(obj).Props(map[string]string{"slots": "=len(_o.material_slots)", "has_data": "=_o.data is not None and hasattr(_o.data, 'materials')"}))
+		if err != nil {
+			return nil, err
+		}
+		got, err := decode[struct {
+			Slots   int  `json:"slots"`
+			HasData bool `json:"has_data"`
+		}](res[0])
+		if err != nil {
+			return nil, err
+		}
+		if !got.HasData {
+			return nil, fmt.Errorf("%q cannot hold materials (it is not a mesh, curve or text)", in.Object)
+		}
+		slot := 0
+		if in.Slot != nil {
+			slot = *in.Slot
+		}
+		var step bridge.Step
+		switch {
+		case slot < 0 || slot >= got.Slots:
+			step = bridge.Call(obj+".data.materials.append", bridge.Ref(matPath(in.Material)))
+			slot = got.Slots
+		default:
+			step = bridge.Set(obj+".material_slots["+strconv.Itoa(slot)+"]", map[string]any{"material": bridge.Ref(matPath(in.Material))})
+		}
+		_, err = s.batch(ctx, req, "assign material", step)
+		return map[string]any{"object": in.Object, "material": in.Material, "slot": slot}, err
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_set_material_color",
+		Description: "Set a material's base colour.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in materialColorIn) (any, error) {
+		updated, err := s.applyPBR(ctx, req, in.Material, pbr{Color: in.Color})
+		return map[string]any{"material": in.Material, "set": updated}, err
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_set_material_pbr",
+		Description: "Set a material's PBR properties: colour, metallic, roughness, alpha, IOR, emission, transmission, coat, subsurface, specular.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in materialPBRIn) (any, error) {
+		updated, err := s.applyPBR(ctx, req, in.Material, in.pbr)
+		return map[string]any{"material": in.Material, "set": updated}, err
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Node trees: materials, the world, and geometry-node groups
+// ---------------------------------------------------------------------------
+
+type treeRef struct {
+	Material  string `json:"material,omitempty" jsonschema:"edit this material's nodes"`
+	World     bool   `json:"world,omitempty" jsonschema:"edit the scene world's nodes instead"`
+	NodeGroup string `json:"node_group,omitempty" jsonschema:"edit this node group (e.g. a geometry-nodes modifier's) instead"`
+}
+
+func (t treeRef) path() (string, error) {
+	switch {
+	case t.Material != "" && !t.World && t.NodeGroup == "":
+		return matPath(t.Material) + ".node_tree", nil
+	case t.World && t.Material == "" && t.NodeGroup == "":
+		return "bpy.context.scene.world.node_tree", nil
+	case t.NodeGroup != "" && t.Material == "" && !t.World:
+		return bridge.Item("bpy.data.node_groups", t.NodeGroup), nil
+	}
+	return "", fmt.Errorf("give exactly one of material, world or node_group")
+}
+
+type addNodeIn struct {
+	treeRef
+	Type       string         `json:"type" jsonschema:"node bl_idname, e.g. ShaderNodeTexImage, ShaderNodeTexNoise, ShaderNodeMixRGB, ShaderNodeBump, ShaderNodeNormalMap, ShaderNodeValToRGB (color ramp), ShaderNodeMapping, ShaderNodeTexCoord, GeometryNodeMeshGrid, ..."`
+	Name       string         `json:"name,omitempty"`
+	Location   []float64      `json:"location,omitempty" jsonschema:"[x, y] in the node editor"`
+	Inputs     map[string]any `json:"inputs,omitempty" jsonschema:"input socket name → default value, e.g. {\"Scale\": 5.0}"`
+	Properties map[string]any `json:"properties,omitempty" jsonschema:"node properties, e.g. {\"image\": {\"$image\": \"/path/tex.png\"}} for an image texture, {\"blend_type\": \"MULTIPLY\"} for a mix"`
+}
+
+type nodeIn struct {
+	treeRef
+	Node string `json:"node"`
+}
+
+type setNodeIn struct {
+	treeRef
+	Node       string         `json:"node"`
+	Inputs     map[string]any `json:"inputs,omitempty" jsonschema:"input socket name → default value"`
+	Properties map[string]any `json:"properties,omitempty"`
+}
+
+type linkIn struct {
+	treeRef
+	FromNode   string `json:"from_node"`
+	FromSocket string `json:"from_socket" jsonschema:"output socket name (e.g. Color, BSDF, Fac) or index"`
+	ToNode     string `json:"to_node"`
+	ToSocket   string `json:"to_socket" jsonschema:"input socket name (e.g. Base Color, Normal) or index"`
+}
+
+type textureIn struct {
+	Material string `json:"material"`
+	Image    string `json:"image" jsonschema:"path to the image file"`
+	Input    string `json:"input,omitempty" jsonschema:"Principled BSDF input to drive: Base Color (default), Roughness, Metallic, Normal, Alpha, Emission Color"`
+}
+
+func socket(node, kind, s string) string {
+	if _, err := strconv.Atoi(s); err == nil {
+		return node + "." + kind + "[" + s + "]"
+	}
+	return bridge.Item(node+"."+kind, s)
+}
+
+func nodeValues(inputs, props map[string]any) map[string]any {
+	vals := map[string]any{}
+	for k, v := range props {
+		vals[k] = resolveRefs(v)
+	}
+	for k, v := range inputs {
+		vals["inputs["+bridge.Py(k)+"].default_value"] = resolveRefs(v)
+	}
+	return vals
+}
+
+func (s *Server) registerNodes() {
+	add(s, &mcp.Tool{
+		Name:        "blender_list_nodes",
+		Description: "The nodes and links of a material, the world, or a node group.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in treeRef) (any, error) {
+		tree, err := in.path()
+		if err != nil {
+			return nil, err
+		}
+		res, err := s.batch(ctx, req, "",
+			bridge.List(tree+".nodes").Props(map[string]string{"name": "name", "type": "bl_idname", "label": "label", "location": "location"}),
+			bridge.List(tree+".links").Props(map[string]string{
+				"from_node": "from_node.name", "from_socket": "from_socket.name",
+				"to_node": "to_node.name", "to_socket": "to_socket.name",
+			}))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"nodes": json.RawMessage(res[0]), "links": json.RawMessage(res[1])}, nil
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_get_node",
+		Description: "One node's inputs (with values and whether they are linked), outputs and properties.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in nodeIn) (any, error) {
+		tree, err := in.path()
+		if err != nil {
+			return nil, err
+		}
+		node := bridge.Item(tree+".nodes", in.Node)
+		res, err := s.batch(ctx, req, "",
+			bridge.Get(node).Props(map[string]string{"name": "name", "type": "bl_idname"}),
+			bridge.List(node+".inputs").Props(map[string]string{
+				"name": "name", "type": "type", "linked": "is_linked",
+				"value": "=getattr(_o, 'default_value', None)",
+			}).Depth(2),
+			bridge.List(node+".outputs").Props(map[string]string{"name": "name", "type": "type", "linked": "is_linked"}),
+			bridge.Get(node).Props(map[string]string{
+				"properties": "=dict((p.identifier, getattr(_o, p.identifier)) for p in _o.bl_rna.properties if p.identifier not in bpy.types.Node.bl_rna.properties.keys())",
+			}).Depth(2),
+		)
+		if err != nil {
+			return nil, err
+		}
+		info, err := decode[map[string]any](res[0])
+		if err != nil {
+			return nil, err
+		}
+		props, _ := decode[map[string]any](res[3])
+		info["inputs"] = json.RawMessage(res[1])
+		info["outputs"] = json.RawMessage(res[2])
+		info["properties"] = props["properties"]
+		return info, nil
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_add_node",
+		Description: "Add a node to a material, the world or a node group, set its inputs and properties. Wire it up with blender_link_nodes." + refsHelp,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in addNodeIn) (any, error) {
+		tree, err := in.path()
+		if err != nil {
+			return nil, err
+		}
+		vals := nodeValues(in.Inputs, in.Properties)
+		if in.Name != "" {
+			vals["name"] = in.Name
+			vals["label"] = in.Name
+		}
+		if in.Location != nil {
+			vals["location"] = in.Location
+		}
+		res, err := s.batch(ctx, req, "add node",
+			bridge.Call(tree+".nodes.new", in.Type),
+			bridge.Set("$0", vals),
+			bridge.Get("$0", "name"))
+		if err != nil {
+			return nil, err
+		}
+		name, err := nameOf(res[2])
+		return map[string]any{"node": name, "type": in.Type}, err
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_set_node",
+		Description: "Set a node's input values and properties." + refsHelp,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in setNodeIn) (any, error) {
+		tree, err := in.path()
+		if err != nil {
+			return nil, err
+		}
+		_, err = s.batch(ctx, req, "set node", bridge.Set(bridge.Item(tree+".nodes", in.Node), nodeValues(in.Inputs, in.Properties)))
+		return map[string]any{"node": in.Node, "inputs": in.Inputs, "properties": in.Properties}, err
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_link_nodes",
+		Description: "Connect an output socket of one node to an input socket of another (replacing whatever drove that input).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in linkIn) (any, error) {
+		tree, err := in.path()
+		if err != nil {
+			return nil, err
+		}
+		from := socket(bridge.Item(tree+".nodes", in.FromNode), "outputs", in.FromSocket)
+		to := socket(bridge.Item(tree+".nodes", in.ToNode), "inputs", in.ToSocket)
+		_, err = s.batch(ctx, req, "link nodes", bridge.Call(tree+".links.new", bridge.Ref(from), bridge.Ref(to)))
+		return map[string]any{"linked": in.FromNode + "." + in.FromSocket + " → " + in.ToNode + "." + in.ToSocket}, err
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_remove_node",
+		Description: "Delete a node (and its links).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in nodeIn) (any, error) {
+		tree, err := in.path()
+		if err != nil {
+			return nil, err
+		}
+		_, err = s.batch(ctx, req, "remove node", bridge.Call(tree+".nodes.remove", bridge.Ref(bridge.Item(tree+".nodes", in.Node))))
+		return map[string]any{"removed": in.Node}, err
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_add_texture",
+		Description: "Load an image and wire it into a material's Principled BSDF (base colour by default; normal maps get a Normal Map node and non-colour data). The object needs UVs: see blender_uv_unwrap.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in textureIn) (any, error) {
+		node, err := s.principled(ctx, req, in.Material)
+		if err != nil {
+			return nil, err
+		}
+		input := in.Input
+		if input == "" {
+			input = "Base Color"
+		}
+		nodes := matPath(in.Material) + ".node_tree.nodes"
+		links := matPath(in.Material) + ".node_tree.links"
+		colour := input == "Base Color" || input == "Emission Color"
+		steps := []bridge.Step{
+			bridge.Call(nodes+".new", "ShaderNodeTexImage"),
+			bridge.Set("$0", map[string]any{
+				"image":    bridge.Ref("bpy.data.images.load(" + bridge.Py(absPath(in.Image)) + ", check_existing=True)"),
+				"location": bridge.Ref("(" + node + ".location.x - 400, " + node + ".location.y)"),
+				"label":    input,
+			}),
+		}
+		if !colour {
+			// Roughness, metal and normal maps are data, not colour: sRGB
+			// decoding would skew every value.
+			steps = append(steps, bridge.Set("$0.image", map[string]any{"colorspace_settings.name": "Non-Color"}))
+		}
+		if strings.EqualFold(input, "Normal") {
+			n := len(steps)
+			steps = append(steps,
+				bridge.Call(nodes+".new", "ShaderNodeNormalMap"),
+				bridge.Set(fmt.Sprintf("$%d", n), map[string]any{"location": bridge.Ref("(" + node + ".location.x - 200, " + node + ".location.y - 300)")}),
+				bridge.Call(links+".new", bridge.Ref(`$0.outputs["Color"]`), bridge.Ref(fmt.Sprintf(`$%d.inputs["Color"]`, n))),
+				bridge.Call(links+".new", bridge.Ref(fmt.Sprintf(`$%d.outputs["Normal"]`, n)), bridge.Ref(node+`.inputs["Normal"]`)),
+			)
+		} else {
+			out := "Color"
+			if input == "Alpha" {
+				out = "Alpha"
+			}
+			steps = append(steps, bridge.Call(links+".new", bridge.Ref(`$0.outputs[`+bridge.Py(out)+`]`), bridge.Ref(node+".inputs["+bridge.Py(input)+"]")))
+		}
+		steps = append(steps, bridge.Get("$0", "name"))
+		res, err := s.batch(ctx, req, "add texture", steps...)
+		if err != nil {
+			return nil, err
+		}
+		name, err := nameOf(res[len(res)-1])
+		return map[string]any{"material": in.Material, "node": name, "drives": input}, err
+	})
+}

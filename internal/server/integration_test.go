@@ -1,0 +1,431 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/17twenty/blender-mcp/internal/bridge"
+)
+
+// TestHeadlessIntegration drives a real headless Blender through every tool
+// as one modelling session, each step building on the last. It needs
+// Blender, so it runs only with BLENDER_MCP_INTEGRATION=1 (and BLENDER_PATH
+// if Blender is not in the usual place).
+func TestHeadlessIntegration(t *testing.T) {
+	if os.Getenv("BLENDER_MCP_INTEGRATION") == "" {
+		t.Skip("set BLENDER_MCP_INTEGRATION=1 to run against a real Blender")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	dir := t.TempDir()
+	texture := filepath.Join(dir, "checker.png")
+	writeChecker(t, texture)
+
+	m := bridge.NewManager(bridge.Config{Mode: bridge.ModeHeadless, Log: testLog{t}})
+	defer m.Close()
+	ct, st := mcp.NewInMemoryTransports()
+	if _, err := New(m, "test").Connect(ctx, st, nil); err != nil {
+		t.Fatal(err)
+	}
+	var progress atomic.Int32
+	client := mcp.NewClient(&mcp.Implementation{Name: "test"}, &mcp.ClientOptions{
+		ProgressNotificationHandler: func(context.Context, *mcp.ProgressNotificationClientRequest) { progress.Add(1) },
+	})
+	cs, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	type result struct {
+		text  string
+		json  map[string]any
+		list  []any
+		image *mcp.ImageContent
+	}
+	call := func(t *testing.T, name string, args map[string]any) (result, bool) {
+		t.Helper()
+		params := &mcp.CallToolParams{Name: name, Arguments: args}
+		params.SetProgressToken(name)
+		res, err := cs.CallTool(ctx, params)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var r result
+		for _, c := range res.Content {
+			switch c := c.(type) {
+			case *mcp.TextContent:
+				r.text += c.Text
+			case *mcp.ImageContent:
+				r.image = c
+			}
+		}
+		_ = json.Unmarshal([]byte(r.text), &r.json)
+		_ = json.Unmarshal([]byte(r.text), &r.list)
+		return r, res.IsError
+	}
+
+	num := func(v any) float64 { f, _ := v.(float64); return f }
+	vec := func(v any) []float64 {
+		a, _ := v.([]any)
+		out := make([]float64, len(a))
+		for i, x := range a {
+			out[i] = num(x)
+		}
+		return out
+	}
+	near := func(a, b float64) bool { return math.Abs(a-b) < 1e-3 }
+
+	steps := []struct {
+		tool    string
+		args    map[string]any
+		wantErr string // substring of a tool error; "" means it must succeed
+		check   func(t *testing.T, r result)
+	}{
+		{tool: "blender_status", check: func(t *testing.T, r result) {
+			if r.json["background"] != true {
+				t.Errorf("want a background Blender, got %s", r.text)
+			}
+		}},
+		{tool: "blender_new_file", args: map[string]any{"empty": true}},
+		{tool: "blender_list_objects", check: func(t *testing.T, r result) {
+			if len(r.list) != 0 {
+				t.Errorf("empty file has objects: %s", r.text)
+			}
+		}},
+
+		// Objects
+		{tool: "blender_create_object", args: map[string]any{"type": "cube", "name": "Crate", "location": []float64{0, 0, 1}, "size": 2}, check: func(t *testing.T, r result) {
+			if r.json["name"] != "Crate" || num(r.json["vertex_count"]) != 8 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_create_object", args: map[string]any{"type": "dodecahedron"}, wantErr: "want one of"},
+		{tool: "blender_create_object", args: map[string]any{"type": "uv_sphere", "name": "Ball", "location": []float64{3, 0, 1}, "options": map[string]any{"segments": 16, "ring_count": 8}, "collection": "Props"}, check: func(t *testing.T, r result) {
+			if cols := r.json["collections"].([]any); len(cols) != 1 || cols[0] != "Props" {
+				t.Errorf("collections = %v, want [Props]", cols)
+			}
+		}},
+		{tool: "blender_create_mesh", args: map[string]any{
+			"name": "Pyramid", "location": []float64{-3, 0, 0},
+			"vertices": [][]float64{{-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}, {0, 0, 1.5}},
+			"faces":    [][]int{{3, 2, 1, 0}, {0, 1, 4}, {1, 2, 4}, {2, 3, 4}, {3, 0, 4}},
+		}, check: func(t *testing.T, r result) {
+			if num(r.json["vertex_count"]) != 5 || num(r.json["polygon_count"]) != 5 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_set_transform", args: map[string]any{"name": "Pyramid", "rotation": []float64{0, 0, 45}, "scale": []float64{1, 1, 2}}, check: func(t *testing.T, r result) {
+			if rot := vec(r.json["rotation"]); !near(rot[2], 45) {
+				t.Errorf("rotation = %v, want z 45°", rot)
+			}
+		}},
+		{tool: "blender_set_origin", args: map[string]any{"name": "Crate", "to": "BOTTOM"}, check: func(t *testing.T, r result) {
+			// The crate spans z 0..2, so its base is at z 0.
+			if loc := vec(r.json["location"]); !near(loc[2], 0) {
+				t.Errorf("location = %v, want z 0", loc)
+			}
+		}},
+		{tool: "blender_duplicate_object", args: map[string]any{"name": "Crate", "new_name": "Crate2", "location": []float64{0, 3, 0}}, check: func(t *testing.T, r result) {
+			if r.json["name"] != "Crate2" || r.json["data"] == "Crate" {
+				t.Errorf("want an unlinked copy named Crate2, got %s", r.text)
+			}
+		}},
+		{tool: "blender_set_name", args: map[string]any{"name": "Crate2", "new_name": "Crate.Small"}},
+		{tool: "blender_set_parent", args: map[string]any{"child": "Crate.Small", "parent": "Crate"}, check: func(t *testing.T, r result) {}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Crate.Small"}, check: func(t *testing.T, r result) {
+			if r.json["parent"] != "Crate" || !near(vec(r.json["world_location"])[1], 3) {
+				t.Errorf("want parented and still at y 3: %s", r.text)
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Nope"}, wantErr: "not found"},
+
+		// Mesh editing and modifiers
+		{tool: "blender_edit_mesh", args: map[string]any{"object": "Crate", "operations": []map[string]any{{"operator": "mesh.subdivide", "kwargs": map[string]any{"number_cuts": 1}}}}, check: func(t *testing.T, r result) {
+			if num(r.json["vertex_count"]) <= 8 {
+				t.Errorf("subdivide did not add vertices: %v", r.json["vertex_count"])
+			}
+		}},
+		{tool: "blender_edit_mesh", args: map[string]any{"object": "Crate", "operations": []map[string]any{{"operator": "object.delete"}}}, wantErr: "not a mesh.* or uv.*"},
+		{tool: "blender_add_modifier", args: map[string]any{"object": "Pyramid", "type": "BEVEL", "settings": map[string]any{"width": 0.1, "segments": 3}}, check: func(t *testing.T, r result) {
+			if r.json["segments"] != 3.0 || !near(num(r.json["width"]), 0.1) {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_set_modifier", args: map[string]any{"object": "Pyramid", "modifier": "Bevel", "settings": map[string]any{"segments": 2}}, check: func(t *testing.T, r result) {
+			if r.json["segments"] != 2.0 {
+				t.Errorf("segments = %v", r.json["segments"])
+			}
+		}},
+		{tool: "blender_apply_modifier", args: map[string]any{"object": "Pyramid", "modifier": "Bevel"}, check: func(t *testing.T, r result) {
+			if num(r.json["vertex_count"]) <= 5 || len(r.json["modifiers"].([]any)) != 0 {
+				t.Errorf("bevel not applied: %s", r.text)
+			}
+		}},
+		{tool: "blender_add_modifier", args: map[string]any{"object": "Ball", "type": "SUBSURF", "settings": map[string]any{"levels": 1}}},
+		{tool: "blender_get_modifier", args: map[string]any{"object": "Ball", "modifier": "Subsurf"}, check: func(t *testing.T, r result) {
+			if r.json["levels"] != 1.0 || r.json["type"] != "SUBSURF" {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_remove_modifier", args: map[string]any{"object": "Ball", "modifier": "Subsurf"}},
+		{tool: "blender_create_object", args: map[string]any{"type": "cylinder", "name": "Drill", "location": []float64{0, 0, 2}, "size": 0.4, "options": map[string]any{"depth": 3}}},
+		{tool: "blender_boolean", args: map[string]any{"object": "Crate", "cutter": "Drill", "delete_cutter": true}, check: func(t *testing.T, r result) {
+			if len(r.json["modifiers"].([]any)) != 0 {
+				t.Errorf("boolean not applied: %s", r.text)
+			}
+		}},
+		{tool: "blender_uv_unwrap", args: map[string]any{"object": "Crate"}},
+		{tool: "blender_shade", args: map[string]any{"names": []string{"Ball"}, "mode": "auto", "angle": 40}},
+
+		// Materials and nodes
+		{tool: "blender_create_material", args: map[string]any{"name": "Wood", "color": []float64{0.6, 0.35, 0.15}, "roughness": 0.7}, check: func(t *testing.T, r result) {
+			if r.json["created"] != "Wood" {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_assign_material", args: map[string]any{"object": "Crate", "material": "Wood"}},
+		{tool: "blender_set_material_pbr", args: map[string]any{"material": "Wood", "metallic": 0.1, "emission": []float64{1, 0.5, 0}, "emission_strength": 0.2}},
+		{tool: "blender_set_material_color", args: map[string]any{"material": "Wood", "color": []float64{0.5, 0.3, 0.1, 1}}},
+		{tool: "blender_add_texture", args: map[string]any{"material": "Wood", "image": texture}},
+		{tool: "blender_add_node", args: map[string]any{"material": "Wood", "type": "ShaderNodeTexNoise", "name": "Grain", "inputs": map[string]any{"Scale": 12.0}}},
+		{tool: "blender_link_nodes", args: map[string]any{"material": "Wood", "from_node": "Grain", "from_socket": "Fac", "to_node": "Principled BSDF", "to_socket": "Roughness"}},
+		{tool: "blender_set_node", args: map[string]any{"material": "Wood", "node": "Grain", "inputs": map[string]any{"Scale": 20.0, "Detail": 4.0}}},
+		{tool: "blender_add_node", args: map[string]any{"material": "Wood", "type": "ShaderNodeBump", "name": "Spare"}},
+		{tool: "blender_remove_node", args: map[string]any{"material": "Wood", "node": "Spare"}},
+		{tool: "blender_list_nodes", args: map[string]any{"material": "Wood"}, check: func(t *testing.T, r result) {
+			if !strings.Contains(r.text, `"from_node":"Grain"`) || !strings.Contains(r.text, "ShaderNodeTexImage") {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_get_node", args: map[string]any{"material": "Wood", "node": "Grain"}, check: func(t *testing.T, r result) {
+			if !strings.Contains(r.text, `"name":"Scale","type":"VALUE","value":20`) || strings.Contains(r.text, "Spare") {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_list_nodes", args: map[string]any{}, wantErr: "exactly one of"},
+		{tool: "blender_list_materials", check: func(t *testing.T, r result) {
+			if !strings.Contains(r.text, `"name":"Wood"`) {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+
+		// Camera, lights, world
+		{tool: "blender_create_camera", args: map[string]any{"name": "Cam", "location": []float64{0, -12, 4}, "look_at_object": "Crate", "lens": 40}, check: func(t *testing.T, r result) {
+			// Aiming from straight in front: no yaw, pitched up from -Z.
+			rot := vec(r.json["rotation_degrees"])
+			if !near(rot[2], 0) || rot[0] < 60 || rot[0] > 90 {
+				t.Errorf("rotation = %v", rot)
+			}
+		}},
+		{tool: "blender_create_light", args: map[string]any{"type": "area", "name": "Key", "location": []float64{4, -4, 6}, "look_at": []float64{0, 0, 1}, "energy": 800, "size": 3}},
+		{tool: "blender_create_light", args: map[string]any{"type": "sun", "name": "Sun", "energy": 3, "rotation": []float64{40, 0, 30}}},
+		{tool: "blender_look_at", args: map[string]any{"object": "Key", "look_at_object": "Ball"}},
+		{tool: "blender_set_world", args: map[string]any{"color": []float64{0.05, 0.06, 0.08}, "strength": 0.5}},
+		{tool: "blender_set_render_settings", args: map[string]any{"engine": "BLENDER_EEVEE", "resolution_x": 640, "resolution_y": 360, "samples": 4}, check: func(t *testing.T, r result) {
+			if r.json["resolution_x"] != 640.0 || r.json["samples"] != 4.0 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+
+		// Animation and rigging
+		{tool: "blender_animate", args: map[string]any{"object": "Ball", "data_path": "location", "interpolation": "LINEAR", "keyframes": []map[string]any{
+			{"frame": 1, "value": []float64{3, 0, 1}}, {"frame": 24, "value": []float64{3, 0, 3}},
+		}}},
+		{tool: "blender_set_keyframe", args: map[string]any{"object": "Crate", "frame": 10, "data_path": "rotation_euler", "value": []float64{0, 0, 1}}},
+		{tool: "blender_list_actions", check: func(t *testing.T, r result) {
+			if len(r.list) < 2 {
+				t.Errorf("want two actions, got %s", r.text)
+			}
+		}},
+		{tool: "blender_set_frame", args: map[string]any{"current": 24}, check: func(t *testing.T, r result) {
+			if r.json["frame_current"] != 24.0 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["Ball"]`, "props": []string{"location"}}, check: func(t *testing.T, r result) {
+			if loc := vec(r.json["location"]); !near(loc[2], 3) {
+				t.Errorf("at frame 24 the ball should be at z 3: %v", loc)
+			}
+		}},
+		{tool: "blender_create_armature", args: map[string]any{"name": "Rig", "bones": []map[string]any{
+			{"name": "root", "head": []float64{0, 0, 0}, "tail": []float64{0, 0, 1}},
+			{"name": "spine", "head": []float64{0, 0, 1}, "tail": []float64{0, 0, 2}, "parent": "root", "connected": true},
+		}}, check: func(t *testing.T, r result) {
+			if !strings.Contains(r.text, `"name":"spine","parent":"root"`) {
+				t.Errorf("got %v", r.json["bones"])
+			}
+		}},
+		{tool: "blender_add_bones", args: map[string]any{"armature": "Rig", "bones": []map[string]any{
+			{"name": "head", "head": []float64{0, 0, 2}, "tail": []float64{0, 0, 2.5}, "parent": "spine"},
+		}}, check: func(t *testing.T, r result) {
+			if bones, _ := r.json["bones"].([]any); len(bones) != 3 {
+				t.Errorf("want 3 bones, got %v", r.json["bones"])
+			}
+		}},
+
+		// Collections, selection, visibility, generic access
+		{tool: "blender_create_collection", args: map[string]any{"name": "Lights"}},
+		{tool: "blender_move_to_collection", args: map[string]any{"objects": []string{"Key", "Sun"}, "collection": "Lights"}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Key"}, check: func(t *testing.T, r result) {
+			if cols := r.json["collections"].([]any); len(cols) != 1 || cols[0] != "Lights" {
+				t.Errorf("collections = %v", cols)
+			}
+		}},
+		{tool: "blender_set_visibility", args: map[string]any{"name": "Rig", "hidden": true, "hide_render": true}, check: func(t *testing.T, r result) {
+			if r.json["hidden"] != true || r.json["hide_render"] != true {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_select_objects", args: map[string]any{"names": []string{"Crate", "Crate.Small"}}},
+		{tool: "blender_set", args: map[string]any{"path": `bpy.data.objects["Ball"]`, "values": map[string]any{"color": []float64{1, 0, 0, 1}}}},
+		{tool: "blender_call_operator", args: map[string]any{"operator": "object.shade_flat", "active_object": "Pyramid"}},
+		{tool: "blender_set_godot_custom_properties", args: map[string]any{"object": "Crate", "properties": map[string]any{"godot_group": "pickups", "weight": 2.5}}},
+		{tool: "blender_execute_python", args: map[string]any{"code": "print('hi')\n_result = 6*7"}, check: func(t *testing.T, r result) {
+			if r.json["stdout"] != "hi\n" || r.json["result"] != 42.0 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_execute_python", args: map[string]any{"code": "1/0"}, wantErr: "ZeroDivisionError"},
+		{tool: "blender_get_scene_info", check: func(t *testing.T, r result) {
+			if r.json["camera"] != "Cam" || num(r.json["object_count"]) < 7 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+
+		// Capture
+		{tool: "blender_viewport_capture", check: func(t *testing.T, r result) {
+			if r.image == nil || r.image.MIMEType != "image/png" {
+				t.Fatalf("no image: %s", r.text)
+			}
+		}},
+		{tool: "blender_render", args: map[string]any{"resolution_percentage": 50, "path": filepath.Join(dir, "render.png")}, check: func(t *testing.T, r result) {
+			if r.image == nil {
+				t.Fatalf("no image: %s", r.text)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "render.png")); err != nil {
+				t.Errorf("full-size render not kept: %v", err)
+			}
+		}},
+
+		// Export, import, save
+		{tool: "blender_export_gltf", args: map[string]any{"path": filepath.Join(dir, "out", "scene.glb")}, check: func(t *testing.T, r result) {
+			if num(r.json["bytes"]) < 1000 {
+				t.Errorf("got %s", r.text)
+			}
+			data, _ := os.ReadFile(filepath.Join(dir, "out", "scene.glb"))
+			// Custom properties reach Godot only as glTF extras.
+			if !strings.Contains(string(data), `"godot_group":"pickups"`) {
+				t.Errorf("custom property not in the glTF extras")
+			}
+		}},
+		{tool: "blender_export_selected_gltf", args: map[string]any{"path": filepath.Join(dir, "ball.glb"), "objects": []string{"Ball"}}},
+		{tool: "blender_export", args: map[string]any{"path": filepath.Join(dir, "scene.obj")}},
+		{tool: "blender_export", args: map[string]any{"path": filepath.Join(dir, "scene.xyz")}, wantErr: "no exporter"},
+		{tool: "blender_import", args: map[string]any{"path": filepath.Join(dir, "ball.glb")}, check: func(t *testing.T, r result) {
+			if objs, _ := r.json["objects"].([]any); len(objs) != 1 {
+				t.Errorf("want one new object, got %s", r.text)
+			}
+		}},
+		{tool: "blender_join_objects", args: map[string]any{"objects": []string{"Crate.Small"}, "into": "Crate"}},
+		{tool: "blender_apply_transform", args: map[string]any{"name": "Pyramid"}, check: func(t *testing.T, r result) {
+			if s := vec(r.json["scale"]); !near(s[2], 1) {
+				t.Errorf("scale = %v, want 1", s)
+			}
+		}},
+		{tool: "blender_delete_object", args: map[string]any{"names": []string{"Ball.001"}}},
+		{tool: "blender_save_file", args: map[string]any{"path": filepath.Join(dir, "scene.blend")}, check: func(t *testing.T, r result) {
+			if !strings.HasSuffix(r.json["file"].(string), "scene.blend") {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_new_file", args: map[string]any{"empty": true}},
+		{tool: "blender_open_file", args: map[string]any{"path": filepath.Join(dir, "scene.blend")}},
+		{tool: "blender_list_objects", args: map[string]any{"type": "light"}, check: func(t *testing.T, r result) {
+			if len(r.list) != 2 {
+				t.Errorf("reopened file: want 2 lights, got %s", r.text)
+			}
+		}},
+	}
+
+	for i, st := range steps {
+		ok := t.Run(st.tool, func(t *testing.T) {
+			r, isErr := call(t, st.tool, st.args)
+			if st.wantErr != "" {
+				if !isErr || !strings.Contains(r.text, st.wantErr) {
+					t.Fatalf("want a tool error containing %q, got IsError=%v %s", st.wantErr, isErr, r.text)
+				}
+				return
+			}
+			if isErr {
+				t.Fatalf("tool error: %s", r.text)
+			}
+			if st.check != nil {
+				st.check(t, r)
+			}
+		})
+		if !ok {
+			t.Fatalf("step %d (%s) failed; the rest build on it", i, st.tool)
+		}
+	}
+	if progress.Load() == 0 {
+		t.Error("renders sent no progress notifications")
+	}
+
+	// Every registered tool should have been exercised above.
+	tools, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	used := map[string]bool{}
+	for _, st := range steps {
+		used[st.tool] = true
+	}
+	for _, tool := range tools.Tools {
+		if !used[tool.Name] {
+			t.Errorf("tool %s has no integration step", tool.Name)
+		}
+	}
+	t.Logf("%d tools, %d steps", len(tools.Tools), len(steps))
+}
+
+func writeChecker(t *testing.T, path string) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	for y := range 64 {
+		for x := range 64 {
+			c := color.RGBA{230, 230, 230, 255}
+			if (x/8+y/8)%2 == 0 {
+				c = color.RGBA{40, 40, 40, 255}
+			}
+			img.SetRGBA(x, y, c)
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := png.Encode(f, img); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type testLog struct{ t *testing.T }
+
+func (l testLog) Write(p []byte) (int, error) {
+	l.t.Log(strings.TrimRight(string(p), "\n"))
+	return len(p), nil
+}

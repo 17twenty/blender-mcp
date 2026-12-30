@@ -1,0 +1,120 @@
+// Command blender-mcp is an MCP server for Blender.
+//
+//	blender-mcp            serve MCP over stdio (what an MCP client runs)
+//	blender-mcp install    install and enable the add-on in Blender
+//	blender-mcp version
+//
+// Environment: BLENDER_MCP_MODE (auto|live|headless), BLENDER_MCP_PORT (the
+// GUI add-on's port, default 9878), BLENDER_PATH (the Blender executable),
+// BLENDER_MCP_FILE (a .blend a headless Blender opens).
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"strconv"
+	"syscall"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/17twenty/blender-mcp/internal/bridge"
+	"github.com/17twenty/blender-mcp/internal/install"
+	"github.com/17twenty/blender-mcp/internal/server"
+)
+
+// version is set by -ldflags at release; otherwise the module version or
+// VCS revision the binary was built from.
+var version = ""
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "blender-mcp:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	cmd := "serve"
+	if len(args) > 0 {
+		cmd = args[0]
+	}
+	switch cmd {
+	case "serve":
+		return serve()
+	case "install":
+		return install.Run(context.Background(), os.Getenv("BLENDER_PATH"), os.Stdout)
+	case "version", "--version", "-v":
+		fmt.Println("blender-mcp", buildVersion())
+		return nil
+	case "help", "--help", "-h":
+		fmt.Print(usage)
+		return nil
+	default:
+		return fmt.Errorf("unknown command %q\n\n%s", cmd, usage)
+	}
+}
+
+const usage = `usage:
+  blender-mcp            serve MCP over stdio
+  blender-mcp install    install and enable the add-on in Blender
+  blender-mcp version
+`
+
+func serve() error {
+	mode, err := bridge.ParseMode(os.Getenv("BLENDER_MCP_MODE"))
+	if err != nil {
+		return err
+	}
+	cfg := bridge.Config{
+		Mode:    mode,
+		Blender: os.Getenv("BLENDER_PATH"),
+		File:    os.Getenv("BLENDER_MCP_FILE"),
+		Log:     os.Stderr,
+	}
+	if p := os.Getenv("BLENDER_MCP_PORT"); p != "" {
+		if cfg.Port, err = strconv.Atoi(p); err != nil {
+			return fmt.Errorf("BLENDER_MCP_PORT=%q: %w", p, err)
+		}
+	}
+	m := bridge.NewManager(cfg)
+	defer m.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return server.New(m, buildVersion()).Run(ctx, &mcp.StdioTransport{})
+}
+
+func buildVersion() string {
+	if version != "" {
+		return version
+	}
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "dev"
+	}
+	if v := bi.Main.Version; v != "" && v != "(devel)" {
+		return v
+	}
+	rev, dirty := "", false
+	for _, s := range bi.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	if len(rev) > 7 {
+		rev = rev[:7]
+	}
+	if rev == "" {
+		return "dev"
+	}
+	if dirty {
+		rev += "-dirty"
+	}
+	return "dev-" + rev
+}

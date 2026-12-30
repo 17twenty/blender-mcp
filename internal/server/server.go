@@ -1,0 +1,184 @@
+// Package server is the MCP server: tool definitions over a bridge.Manager.
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/17twenty/blender-mcp/internal/bridge"
+	"github.com/17twenty/blender-mcp/internal/imagecap"
+)
+
+// Server holds the bridge the tools call through.
+type Server struct {
+	blender *bridge.Manager
+	ms      *mcp.Server
+}
+
+// New builds the MCP server with every tool registered.
+func New(m *bridge.Manager, version string) *mcp.Server {
+	ms := mcp.NewServer(&mcp.Implementation{Name: "blender-mcp", Version: version}, &mcp.ServerOptions{
+		Instructions: instructions,
+	})
+	s := &Server{blender: m, ms: ms}
+	s.register()
+	return ms
+}
+
+const instructions = `Drives Blender. Uses a running Blender that has the Blender MCP add-on enabled, or starts a headless one when none is open.
+Call blender_status first to see which you have. In headless mode there is no viewport: blender_viewport_capture falls back to a quick Workbench render through the scene camera.
+Look at your work often with blender_viewport_capture or blender_render; captures come back as images no larger than 2000 px on a side.
+Rotations in tool inputs are degrees unless the field says radians. Blender is Z-up; glTF export converts to Godot's Y-up.
+In the GUI, each tool call is one undo step, so the user can Ctrl-Z anything you did.
+blender_get / blender_set / blender_call_operator reach any data or operator the dedicated tools do not cover; blender_execute_python runs arbitrary bpy code and is the last resort.`
+
+// call runs one add-on command and decodes its result into out (nil to
+// discard). Progress lines from the add-on are forwarded as MCP progress
+// notifications when the client asked for them, which is what keeps a long
+// render from looking hung.
+func (s *Server) call(ctx context.Context, req *mcp.CallToolRequest, command string, params, out any) error {
+	conn, err := s.blender.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	var onProgress func(bridge.Progress)
+	if req != nil && req.Params != nil && req.Session != nil {
+		if token := req.Params.GetProgressToken(); token != nil {
+			n := 0.0
+			onProgress = func(p bridge.Progress) {
+				// MCP requires progress to increase with every notification;
+				// the add-on's figure may repeat (render stats carry none).
+				n = max(n+1, p.Progress)
+				_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+					ProgressToken: token,
+					Progress:      n,
+					Total:         p.Total,
+					Message:       p.Message,
+				})
+			}
+		}
+	}
+	raw, err := conn.Call(ctx, command, params, onProgress)
+	if err != nil {
+		var re *bridge.RemoteError
+		if errors.As(err, &re) && re.Traceback != "" {
+			return fmt.Errorf("%s\n\n%s", re.Message, strings.TrimSpace(re.Traceback))
+		}
+		return err
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(raw, out)
+}
+
+// batch runs steps in one main-thread hop and returns each step's result.
+// undo names the GUI undo step, so one Ctrl-Z reverts one tool call; ""
+// for read-only batches.
+func (s *Server) batch(ctx context.Context, req *mcp.CallToolRequest, undo string, steps ...bridge.Step) ([]json.RawMessage, error) {
+	return s.call2(ctx, req, undo, 0, steps...)
+}
+
+// datablockRefs maps the reference forms a tool input may use for Blender
+// data to the bpy expression each stands for. Models do not write bpy
+// paths reliably; {"$object": "Cutter"} they do.
+var datablockRefs = map[string]func(string) string{
+	"$object":     bridge.Obj,
+	"$material":   func(n string) string { return bridge.Item("bpy.data.materials", n) },
+	"$collection": func(n string) string { return bridge.Item("bpy.data.collections", n) },
+	"$node_group": func(n string) string { return bridge.Item("bpy.data.node_groups", n) },
+	"$image": func(p string) string {
+		return "bpy.data.images.load(" + bridge.Py(absPath(p)) + ", check_existing=True)"
+	},
+}
+
+// resolveRefs rewrites {"$object": name} and friends, anywhere in v, into
+// {"$ref": path} for the shim.
+func resolveRefs(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		if len(t) == 1 {
+			for k, x := range t {
+				if f, ok := datablockRefs[k]; ok {
+					if name, ok := x.(string); ok {
+						return bridge.Ref(f(name))
+					}
+				}
+			}
+		}
+		out := make(map[string]any, len(t))
+		for k, x := range t {
+			out[k] = resolveRefs(x)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, x := range t {
+			out[i] = resolveRefs(x)
+		}
+		return out
+	}
+	return v
+}
+
+const refsHelp = ` To point at Blender data, use {"$object": "Name"}, {"$material": "Name"}, {"$collection": "Name"}, {"$node_group": "Name"} or {"$image": "/path/to/file.png"} (loaded on first use).`
+
+// absPath makes a path absolute against this process's working directory.
+// Blender's own working directory is wherever it was launched from, which
+// for a GUI Blender is rarely the agent's project.
+func absPath(p string) string {
+	if p == "" || strings.HasPrefix(p, "//") {
+		return p // "//" is Blender's own relative-to-the-.blend form
+	}
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	if a, err := filepath.Abs(p); err == nil {
+		return a
+	}
+	return p
+}
+
+// decode unmarshals one batch result.
+func decode[T any](raw json.RawMessage) (T, error) {
+	var v T
+	err := json.Unmarshal(raw, &v)
+	return v, err
+}
+
+// imageResult reads a PNG the add-on wrote, fits it, and deletes it unless
+// the caller asked for it to be kept at that path.
+func imageResult(path string, keep bool, caption string) (*mcp.CallToolResult, error) {
+	data, err := os.ReadFile(path)
+	if !keep {
+		defer os.Remove(path)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading capture: %w", err)
+	}
+	img, err := imagecap.Fit(data)
+	if err != nil {
+		return nil, err
+	}
+	text := fmt.Sprintf("%s (%dx%d", caption, img.Width, img.Height)
+	if img.Scaled() {
+		text += fmt.Sprintf(", scaled from %dx%d", img.SrcW, img.SrcH)
+	}
+	text += ")"
+	if keep {
+		text += "; full-size file at " + path
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{
+		&mcp.TextContent{Text: text},
+		&mcp.ImageContent{Data: img.Data, MIMEType: img.MIMEType},
+	}}, nil
+}

@@ -1,0 +1,241 @@
+// Package bridge is the Go end of the add-on's socket: one persistent,
+// multiplexed connection per Blender, and the logic that finds or starts a
+// Blender to connect to.
+package bridge
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Protocol is the wire version this binary speaks; the add-on reports its
+// own in the hello line. 2: the generic batch shim (tools moved to Go).
+const Protocol = 2
+
+// Hello is the add-on's first line on a new connection.
+type Hello struct {
+	Protocol   int    `json:"protocol"`
+	Blender    string `json:"blender"`
+	Background bool   `json:"background"`
+	File       string `json:"file"`
+}
+
+// Progress is one progress line for a request in flight.
+type Progress struct {
+	Progress float64 `json:"progress"`
+	Total    float64 `json:"total"`
+	Message  string  `json:"message"`
+}
+
+// RemoteError is a command that ran and raised inside Blender.
+type RemoteError struct {
+	Message   string
+	Traceback string
+}
+
+func (e *RemoteError) Error() string { return e.Message }
+
+// ErrClosed is returned for calls on, or pending on, a connection that has
+// gone away (Blender quit, or the headless process died).
+var ErrClosed = errors.New("blender connection closed")
+
+type message struct {
+	ID        *int64          `json:"id"`
+	Type      string          `json:"type"`
+	OK        bool            `json:"ok"`
+	Result    json.RawMessage `json:"result"`
+	Error     string          `json:"error"`
+	Traceback string          `json:"traceback"`
+	Progress
+}
+
+type call struct {
+	result   chan message
+	progress chan Progress
+}
+
+// Conn is one connection to the add-on. Calls may be made concurrently; the
+// add-on runs them one at a time on Blender's main thread, in arrival order.
+type Conn struct {
+	nc    net.Conn
+	Hello Hello
+
+	wmu    sync.Mutex
+	nextID atomic.Int64
+
+	mu      sync.Mutex
+	pending map[int64]*call
+	err     error
+	done    chan struct{}
+}
+
+// Dial connects to an add-on and reads its hello line.
+func Dial(ctx context.Context, addr string) (*Conn, error) {
+	var d net.Dialer
+	nc, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return newConn(nc)
+}
+
+func newConn(nc net.Conn) (*Conn, error) {
+	r := bufio.NewReaderSize(nc, 64*1024)
+	// A listener that is not the add-on (or an add-on wedged before its
+	// first line) must not hang the MCP call that triggered the dial.
+	_ = nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	line, err := r.ReadBytes('\n')
+	if err != nil {
+		nc.Close()
+		return nil, fmt.Errorf("reading hello: %w", err)
+	}
+	_ = nc.SetReadDeadline(time.Time{})
+	var h struct {
+		Type string `json:"type"`
+		Hello
+	}
+	if err := json.Unmarshal(line, &h); err != nil || h.Type != "hello" {
+		nc.Close()
+		return nil, fmt.Errorf("not a blender-mcp add-on (first line %q)", truncate(line, 80))
+	}
+	if h.Protocol != Protocol {
+		nc.Close()
+		return nil, fmt.Errorf("add-on speaks protocol %d, this binary %d: run `blender-mcp install` to update it", h.Protocol, Protocol)
+	}
+	c := &Conn{nc: nc, Hello: h.Hello, pending: map[int64]*call{}, done: make(chan struct{})}
+	go c.readLoop(r)
+	return c, nil
+}
+
+func (c *Conn) readLoop(r *bufio.Reader) {
+	var err error
+	for {
+		var line []byte
+		line, err = r.ReadBytes('\n')
+		if err != nil {
+			break
+		}
+		var m message
+		if json.Unmarshal(line, &m) != nil || m.ID == nil {
+			continue
+		}
+		c.mu.Lock()
+		cl := c.pending[*m.ID]
+		if m.Type == "result" {
+			delete(c.pending, *m.ID)
+		}
+		c.mu.Unlock()
+		if cl == nil {
+			continue // the caller gave up (context cancelled)
+		}
+		switch m.Type {
+		case "progress":
+			select {
+			case cl.progress <- m.Progress:
+			default: // a slow consumer loses progress lines, never the result
+			}
+		case "result":
+			cl.result <- m
+		}
+	}
+	c.mu.Lock()
+	c.err = fmt.Errorf("%w: %v", ErrClosed, err)
+	c.pending = nil
+	c.mu.Unlock()
+	close(c.done)
+}
+
+// Done is closed when the connection has gone away.
+func (c *Conn) Done() <-chan struct{} { return c.done }
+
+// Close closes the connection; pending calls fail with ErrClosed.
+func (c *Conn) Close() error { return c.nc.Close() }
+
+// Call runs one command. There is deliberately no timeout of its own: a
+// render can take minutes, and the old bridge's fixed 30s wait failed every
+// one of them. The caller's context bounds it, and onProgress (may be nil)
+// sees the add-on's progress lines while it runs.
+func (c *Conn) Call(ctx context.Context, command string, params any, onProgress func(Progress)) (json.RawMessage, error) {
+	if params == nil {
+		params = struct{}{}
+	}
+	id := c.nextID.Add(1)
+	payload, err := json.Marshal(struct {
+		ID      int64  `json:"id"`
+		Command string `json:"command"`
+		Params  any    `json:"params"`
+	}{id, command, params})
+	if err != nil {
+		return nil, err
+	}
+	cl := &call{result: make(chan message, 1), progress: make(chan Progress, 16)}
+	c.mu.Lock()
+	if c.pending == nil {
+		err := c.err
+		c.mu.Unlock()
+		return nil, err
+	}
+	c.pending[id] = cl
+	c.mu.Unlock()
+
+	c.wmu.Lock()
+	_, err = c.nc.Write(append(payload, '\n'))
+	c.wmu.Unlock()
+	if err != nil {
+		c.forget(id)
+		return nil, fmt.Errorf("%w: %v", ErrClosed, err)
+	}
+
+	for {
+		select {
+		case p := <-cl.progress:
+			if onProgress != nil {
+				onProgress(p)
+			}
+		case m := <-cl.result:
+			if !m.OK {
+				return nil, &RemoteError{Message: m.Error, Traceback: m.Traceback}
+			}
+			return m.Result, nil
+		case <-c.done:
+			// The result may have landed just before the close.
+			select {
+			case m := <-cl.result:
+				if !m.OK {
+					return nil, &RemoteError{Message: m.Error, Traceback: m.Traceback}
+				}
+				return m.Result, nil
+			default:
+			}
+			c.mu.Lock()
+			err := c.err
+			c.mu.Unlock()
+			return nil, err
+		case <-ctx.Done():
+			c.forget(id)
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (c *Conn) forget(id int64) {
+	c.mu.Lock()
+	if c.pending != nil {
+		delete(c.pending, id)
+	}
+	c.mu.Unlock()
+}
+
+func truncate(b []byte, n int) string {
+	if len(b) > n {
+		return string(b[:n]) + "…"
+	}
+	return string(b)
+}

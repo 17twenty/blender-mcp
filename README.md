@@ -1,0 +1,140 @@
+# blender-mcp
+
+An [MCP](https://modelcontextprotocol.io) server for Blender, written in Go:
+one static binary that gives an agent Blender's full toolkit (modelling,
+modifiers, shader nodes, cameras and lights, animation, rigging, import and
+export), and lets it **see** the result through viewport captures and renders.
+
+It's a rewrite of [ricky-yosh/blender-mcp](https://github.com/ricky-yosh/blender-mcp),
+a Python server purpose-built for Blender → Godot game development. It keeps
+that focus (glTF export tuned for Godot, custom properties as Godot metadata)
+and fixes what made the original hard to live with. Thanks to the original
+for the idea and the Godot angle.
+
+## What's different
+
+|                         | original (Python)                   | this (Go)                                                |
+|-------------------------|-------------------------------------|----------------------------------------------------------|
+| server                  | FastMCP in a pipx venv              | one static binary, no runtime                            |
+| Blender side            | add-on holding every tool's code    | a small fixed shim; every tool is Go                     |
+| connection              | new TCP connection per call         | one persistent, multiplexed connection                   |
+| long renders/exports    | fail at a fixed 30 s timeout        | no timeout; progress notifications                       |
+| several agent sessions  | —                                   | any number of clients at once                            |
+| no Blender open         | fails                               | starts a headless Blender itself                         |
+| seeing the scene        | —                                   | viewport capture and renders as images (≤ 2000 px)       |
+| tools                   | 20                                  | 64                                                       |
+| undo                    | —                                   | each tool call is one Ctrl-Z in the GUI                  |
+| install                 | copy a file, enable by hand         | `blender-mcp install`                                    |
+
+### Why there is still some Python
+
+Blender's API (`bpy`) exists only inside Blender's embedded Python
+interpreter; Blender has no C or Go API for add-ons. So one Python file has
+to run inside Blender. Here it is a **generic shim**
+(`internal/addon/blender_mcp.py`, embedded in the binary): a socket, a queue
+onto Blender's main thread, and six data-level step kinds (get, list, set,
+call, operator, exec). It doesn't know what a tool is. Every tool is
+written in Go as a batch of those steps, so adding a tool never touches the
+Python.
+
+## Install
+
+Needs Go 1.25+ and Blender 4.2+ (tested on 5.2.2 LTS, macOS).
+
+```sh
+go install github.com/17twenty/blender-mcp/cmd/blender-mcp@latest
+blender-mcp install      # writes the add-on into Blender and enables it
+```
+
+`install` finds Blender in its usual place (or `$BLENDER_PATH`), asks it where
+its add-ons go, writes the shim there and enables it in your preferences,
+keeping the rest of your preferences intact.
+
+## Use it from an agent
+
+Add it to your MCP client. For Klaudia (`~/.klaudia/.mcp.json`) or
+Claude Code (`.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "blender": { "command": "blender-mcp" }
+  }
+}
+```
+
+Use the absolute path (e.g. `~/go/bin/blender-mcp`) if your client does not
+inherit a `PATH` that includes it.
+
+### Live modelling run
+
+1. **Open Blender** normally. With the add-on enabled, it starts listening
+   on `127.0.0.1:9878` straight away. The **MCP** tab in the 3D view's sidebar
+   (`N`) shows it, with a Start/Stop button.
+2. **Start your agent** (or reconnect the server, e.g. `/mcp` in Klaudia).
+3. Ask it to call `blender_status`. It should report `"background": false`.
+   That means it is driving the Blender in front of you, and everything it
+   does appears live.
+4. Ask for something: *"Model a low-poly treasure chest, give it wood and
+   brass materials, light it, and show me a render."* The agent looks at
+   its work with `blender_viewport_capture` as it goes.
+5. Anything it did can be undone with Ctrl-Z, one tool call at a time.
+
+With no Blender open, the server starts a headless one in the background
+on first use. The modelling tools work the same; captures become quick
+Workbench renders through the scene camera.
+
+### Configuration
+
+| variable           | default | meaning                                                              |
+|--------------------|---------|----------------------------------------------------------------------|
+| `BLENDER_MCP_MODE` | `auto`  | `auto`: a running Blender, else headless. `live`: never start one. `headless`: always start its own. |
+| `BLENDER_MCP_PORT` | `9878`  | the GUI add-on's port (set it for both Blender and the server)       |
+| `BLENDER_PATH`     | found   | the Blender executable                                               |
+| `BLENDER_MCP_FILE` |         | a `.blend` a headless Blender opens                                  |
+
+## Tools
+
+- **Scene & file**: `status`, `get_scene_info`, `list_objects`, `new_file`, `open_file`,
+  `save_file`, `set_frame`, `set_render_settings`
+- **Objects**: `create_object` (14 primitives, empties, text, curves),
+  `create_mesh` (from vertices/faces), `get_object_info`, `delete_object`,
+  `duplicate_object`, `set_transform`, `set_name`, `set_parent`, `select_objects`,
+  `join_objects`, `apply_transform`, `set_origin`, `shade`, `set_visibility`,
+  `create_collection`, `move_to_collection`
+- **Mesh**: `edit_mesh` (any `mesh.*` operator in edit mode), `uv_unwrap`, `boolean`
+- **Modifiers**: `add_modifier`, `set_modifier`, `get_modifier`, `apply_modifier`, `remove_modifier`
+- **Materials**: `create_material`, `assign_material`, `set_material_color`,
+  `set_material_pbr`, `list_materials`, `add_texture`
+- **Nodes** (materials, world, geometry nodes): `list_nodes`, `get_node`,
+  `add_node`, `set_node`, `link_nodes`, `remove_node`
+- **Camera, light, world**: `create_camera`, `create_light`, `look_at`, `set_world` (colour or HDRI)
+- **Animation & rigging**: `animate`, `set_keyframe`, `list_actions`,
+  `create_armature`, `add_bones`
+- **Godot & I/O**: `export_gltf`, `export_selected_gltf`, `set_godot_custom_properties`,
+  `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import`
+- **See it**: `viewport_capture` (with shading and view angle), `render`
+- **Escape hatches**: `get`, `set`, `call_operator` (any data path or operator),
+  `execute_python`
+
+All tool names carry a `blender_` prefix.
+
+## Development
+
+```sh
+go test ./...                                          # unit tests
+BLENDER_MCP_INTEGRATION=1 go test ./internal/server    # every tool against a real headless Blender
+```
+
+The integration test is one modelling session through all 64 tools, ending
+in a glTF export, an import round-trip and a save/reopen. It fails if a
+registered tool has no step in it.
+
+Layout: `cmd/blender-mcp` (entry point), `internal/server` (the tools),
+`internal/bridge` (the connection, and finding or starting Blender),
+`internal/addon` (the shim, embedded), `internal/imagecap` (fitting captures
+to the 2000 px limit), `internal/install`.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The original's copyright is kept there.

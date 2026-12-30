@@ -91,9 +91,13 @@ func (s *Server) registerPhysics() {
 		typ := strings.ToUpper(in.Type)
 		var steps []bridge.Step
 		if in.Weld && (typ == "CLOTH" || typ == "SOFT_BODY") {
-			steps = append(steps,
+			// Its own batch: welding renumbers vertices, and the pin below
+			// reads them afterwards.
+			if _, err := s.batch(ctx, req, "weld",
 				bridge.Op("mesh.select_all", map[string]any{"action": "SELECT"}).Ctx(sel).Mode("EDIT"),
-				bridge.Op("mesh.remove_doubles", map[string]any{"threshold": 0.0002}).Ctx(sel).Mode("EDIT"))
+				bridge.Op("mesh.remove_doubles", map[string]any{"threshold": 0.0002}).Ctx(sel).Mode("EDIT")); err != nil {
+				return nil, err
+			}
 		}
 		settings := map[string]any{}
 		switch typ {
@@ -116,15 +120,14 @@ func (s *Server) registerPhysics() {
 			// real-world scale sinks into what it lands on.
 			settings["collision_settings.distance_min"] = 0.008
 			if in.PinNear != "" {
-				// The pin test runs where the mesh lives: the vertex list is
-				// too long to ship to Go and back.
-				expr := fmt.Sprintf(`[v.index for v in _o.data.vertices if (lambda p, b: all(b[0][i] - %[2]g <= p[i] <= b[1][i] + %[2]g for i in range(3)))(_o.matrix_world @ v.co, (lambda w: ([min(c[i] for c in w) for i in range(3)], [max(c[i] for c in w) for i in range(3)]))([%[1]s.matrix_world @ mathutils.Vector(c) for c in %[1]s.bound_box]))]`,
-					bridge.Obj(in.PinNear), in.PinMargin)
-				g := len(steps) + 1
+				idx, err := s.verticesInside(ctx, req, in.Object, in.PinNear, in.PinMargin)
+				if err != nil {
+					return nil, err
+				}
+				g := len(steps)
 				steps = append(steps,
-					bridge.Get(obj).Props(map[string]string{"indices": "=" + expr}),
 					bridge.Call(obj+".vertex_groups.new").KW(map[string]any{"name": "pin"}),
-					bridge.Call(fmt.Sprintf("$%d.add", g), bridge.Ref(fmt.Sprintf("$%d['indices']", g-1)), 1.0, "REPLACE"),
+					bridge.Call(fmt.Sprintf("$%d.add", g), idx, 1.0, "REPLACE"),
 				)
 				settings["settings.vertex_group_mass"] = "pin"
 			}
@@ -258,6 +261,52 @@ func (s *Server) registerPhysics() {
 		}
 		return map[string]any{"simulated": []int{start, in.FrameEnd}, "frozen": frozen}, nil
 	})
+}
+
+// verticesInside returns the indices of object's vertices that lie, in
+// world space, inside other's bounding box grown by margin.
+func (s *Server) verticesInside(ctx context.Context, req *mcp.CallToolRequest, object, other string, margin float64) ([]int, error) {
+	lo, hi, err := s.worldBounds(ctx, req, []string{other})
+	if err != nil {
+		return nil, err
+	}
+	obj := bridge.Obj(object)
+	res, err := s.batch(ctx, req, "",
+		bridge.Get(obj, "matrix_world").Depth(3),
+		bridge.Array(obj+".data.vertices", "co", 3, "float"))
+	if err != nil {
+		return nil, err
+	}
+	mw, err := decode[struct {
+		M [][]float64 `json:"matrix_world"`
+	}](res[0])
+	if err != nil || len(mw.M) != 4 {
+		return nil, fmt.Errorf("reading %s's matrix: %v", object, err)
+	}
+	arr, err := decode[bridge.PackedArray](res[1])
+	if err != nil {
+		return nil, err
+	}
+	co, err := arr.Floats()
+	if err != nil {
+		return nil, err
+	}
+	idx := []int{}
+	for i := 0; i+2 < len(co); i += 3 {
+		local := [4]float64{float64(co[i]), float64(co[i+1]), float64(co[i+2]), 1}
+		inside := true
+		for r := 0; r < 3 && inside; r++ {
+			w := 0.0
+			for c := range 4 {
+				w += mw.M[r][c] * local[c]
+			}
+			inside = w >= lo[r]-margin && w <= hi[r]+margin
+		}
+		if inside {
+			idx = append(idx, i/3)
+		}
+	}
+	return idx, nil
 }
 
 // freeze bakes an object's simulated state into it and removes its physics.

@@ -117,6 +117,14 @@ func TestModes(t *testing.T) {
 	if !full["blender_execute_python"] || !full["blender_delete_object"] {
 		t.Fatal("default mode is missing tools")
 	}
+	// Third-party services are opt-in: not in the default, there on request.
+	if full["blender_polyhaven_search"] {
+		t.Error("the default tool set reaches Poly Haven; it must be opt-in")
+	}
+	withAssets, _ := ParseGroups("all,assets")
+	if got := names(t, connect(t, Options{Python: true, Groups: withAssets})); !got["blender_polyhaven_search"] || len(got) != len(full)+2 {
+		t.Errorf("all,assets: want everything plus the 2 Poly Haven tools, got %d vs %d", len(got), len(full))
+	}
 
 	t.Run("python off", func(t *testing.T) {
 		cs := connect(t, Options{Python: false})

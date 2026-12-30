@@ -2,7 +2,11 @@ package bridge
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"math"
 	"strings"
 )
 
@@ -42,6 +46,64 @@ func Op(name string, kwargs map[string]any) Step { return Step{"op": name, "kwar
 
 // Exec runs Python. Only the escape-hatch tool uses it.
 func Exec(code string) Step { return Step{"exec": code} }
+
+// Array bulk-reads attr of every item in the collection at coll
+// (foreach_get), width values per item, as typ "float", "int" or "bool".
+// Decode the result with Floats or Ints.
+func Array(coll, attr string, width int, typ string) Step {
+	return Step{"array": coll, "attr": attr, "width": width, "type": typ}
+}
+
+// PackedArray is an Array step's result.
+type PackedArray struct {
+	Data  string `json:"$array"` // base64, little-endian
+	Type  string `json:"type"`
+	Width int    `json:"width"`
+	Count int    `json:"count"`
+}
+
+func (p PackedArray) raw(size int) ([]byte, error) {
+	b, err := base64.StdEncoding.DecodeString(p.Data)
+	if err != nil {
+		return nil, err
+	}
+	if want := p.Count * max(p.Width, 1) * size; len(b) != want {
+		return nil, fmt.Errorf("array: %d bytes, want %d", len(b), want)
+	}
+	return b, nil
+}
+
+// Floats decodes a float array.
+func (p PackedArray) Floats() ([]float32, error) {
+	if p.Type != "float" {
+		return nil, fmt.Errorf("array is %s, not float", p.Type)
+	}
+	b, err := p.raw(4)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]float32, len(b)/4)
+	for i := range out {
+		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+	}
+	return out, nil
+}
+
+// Ints decodes an int array.
+func (p PackedArray) Ints() ([]int32, error) {
+	if p.Type != "int" {
+		return nil, fmt.Errorf("array is %s, not int", p.Type)
+	}
+	b, err := p.raw(4)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]int32, len(b)/4)
+	for i := range out {
+		out[i] = int32(binary.LittleEndian.Uint32(b[i*4:]))
+	}
+	return out, nil
+}
 
 // With sets one more field and returns the step, for chaining.
 func (s Step) With(key string, v any) Step { s[key] = v; return s }

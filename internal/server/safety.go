@@ -37,6 +37,12 @@ func ParseGroups(s string) (map[string]bool, error) {
 	for _, name := range strings.Split(s, ",") {
 		name = strings.TrimSpace(name)
 		switch {
+		case name == "all":
+			for _, g := range Groups {
+				if !g.OptIn {
+					out[g.Name] = true
+				}
+			}
 		case name == "core":
 			for _, g := range CoreGroups {
 				out[g] = true

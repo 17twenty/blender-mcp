@@ -423,52 +423,54 @@ func (s *Server) registerNodes() {
 	add(s, &mcp.Tool{
 		Name:        "blender_add_texture",
 		Description: "Load an image and wire it into a material's Principled BSDF (base colour by default; normal maps get a Normal Map node and non-colour data). The object needs UVs: see blender_uv_unwrap.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in textureIn) (any, error) {
-		node, err := s.principled(ctx, req, in.Material)
-		if err != nil {
-			return nil, err
+	}, s.addTexture)
+}
+
+func (s *Server) addTexture(ctx context.Context, req *mcp.CallToolRequest, in textureIn) (any, error) {
+	node, err := s.principled(ctx, req, in.Material)
+	if err != nil {
+		return nil, err
+	}
+	input := in.Input
+	if input == "" {
+		input = "Base Color"
+	}
+	nodes := matPath(in.Material) + ".node_tree.nodes"
+	links := matPath(in.Material) + ".node_tree.links"
+	colour := input == "Base Color" || input == "Emission Color"
+	steps := []bridge.Step{
+		bridge.Call(nodes+".new", "ShaderNodeTexImage"),
+		bridge.Set("$0", map[string]any{
+			"image":    bridge.Ref("bpy.data.images.load(" + bridge.Py(absPath(in.Image)) + ", check_existing=True)"),
+			"location": bridge.Ref("(" + node + ".location.x - 400, " + node + ".location.y)"),
+			"label":    input,
+		}),
+	}
+	if !colour {
+		// Roughness, metal and normal maps are data, not colour: sRGB
+		// decoding would skew every value.
+		steps = append(steps, bridge.Set("$0.image", map[string]any{"colorspace_settings.name": "Non-Color"}))
+	}
+	if strings.EqualFold(input, "Normal") {
+		n := len(steps)
+		steps = append(steps,
+			bridge.Call(nodes+".new", "ShaderNodeNormalMap"),
+			bridge.Set(fmt.Sprintf("$%d", n), map[string]any{"location": bridge.Ref("(" + node + ".location.x - 200, " + node + ".location.y - 300)")}),
+			bridge.Call(links+".new", bridge.Ref(`$0.outputs["Color"]`), bridge.Ref(fmt.Sprintf(`$%d.inputs["Color"]`, n))),
+			bridge.Call(links+".new", bridge.Ref(fmt.Sprintf(`$%d.outputs["Normal"]`, n)), bridge.Ref(node+`.inputs["Normal"]`)),
+		)
+	} else {
+		out := "Color"
+		if input == "Alpha" {
+			out = "Alpha"
 		}
-		input := in.Input
-		if input == "" {
-			input = "Base Color"
-		}
-		nodes := matPath(in.Material) + ".node_tree.nodes"
-		links := matPath(in.Material) + ".node_tree.links"
-		colour := input == "Base Color" || input == "Emission Color"
-		steps := []bridge.Step{
-			bridge.Call(nodes+".new", "ShaderNodeTexImage"),
-			bridge.Set("$0", map[string]any{
-				"image":    bridge.Ref("bpy.data.images.load(" + bridge.Py(absPath(in.Image)) + ", check_existing=True)"),
-				"location": bridge.Ref("(" + node + ".location.x - 400, " + node + ".location.y)"),
-				"label":    input,
-			}),
-		}
-		if !colour {
-			// Roughness, metal and normal maps are data, not colour: sRGB
-			// decoding would skew every value.
-			steps = append(steps, bridge.Set("$0.image", map[string]any{"colorspace_settings.name": "Non-Color"}))
-		}
-		if strings.EqualFold(input, "Normal") {
-			n := len(steps)
-			steps = append(steps,
-				bridge.Call(nodes+".new", "ShaderNodeNormalMap"),
-				bridge.Set(fmt.Sprintf("$%d", n), map[string]any{"location": bridge.Ref("(" + node + ".location.x - 200, " + node + ".location.y - 300)")}),
-				bridge.Call(links+".new", bridge.Ref(`$0.outputs["Color"]`), bridge.Ref(fmt.Sprintf(`$%d.inputs["Color"]`, n))),
-				bridge.Call(links+".new", bridge.Ref(fmt.Sprintf(`$%d.outputs["Normal"]`, n)), bridge.Ref(node+`.inputs["Normal"]`)),
-			)
-		} else {
-			out := "Color"
-			if input == "Alpha" {
-				out = "Alpha"
-			}
-			steps = append(steps, bridge.Call(links+".new", bridge.Ref(`$0.outputs[`+bridge.Py(out)+`]`), bridge.Ref(node+".inputs["+bridge.Py(input)+"]")))
-		}
-		steps = append(steps, bridge.Get("$0", "name"))
-		res, err := s.batch(ctx, req, "add texture", steps...)
-		if err != nil {
-			return nil, err
-		}
-		name, err := nameOf(res[len(res)-1])
-		return map[string]any{"material": in.Material, "node": name, "drives": input}, err
-	})
+		steps = append(steps, bridge.Call(links+".new", bridge.Ref(`$0.outputs[`+bridge.Py(out)+`]`), bridge.Ref(node+".inputs["+bridge.Py(input)+"]")))
+	}
+	steps = append(steps, bridge.Get("$0", "name"))
+	res, err := s.batch(ctx, req, "add texture", steps...)
+	if err != nil {
+		return nil, err
+	}
+	name, err := nameOf(res[len(res)-1])
+	return map[string]any{"material": in.Material, "node": name, "drives": input}, err
 }

@@ -167,7 +167,7 @@ Workbench renders through the scene camera.
 | `BLENDER_MCP_FILE` |         | a `.blend` a headless Blender opens                                  |
 | `BLENDER_MCP_PYTHON` | `on`  | `off`: no `execute_python`, plain data paths only (see Security)     |
 | `BLENDER_MCP_READ_ONLY` | `0` | `1`: only tools that do not change the scene or disk                 |
-| `BLENDER_MCP_TOOLS` | `all` | `core`, or a comma list of groups: `scene`, `objects`, `mesh`, `modifiers`, `materials`, `nodes`, `camera`, `animation`, `io`, `capture`, `physics`, `shapes`, `checks`, `generic` (and later `rigging`, `assets`) |
+| `BLENDER_MCP_TOOLS` | `all` | `core`, or a comma list of groups: `scene`, `objects`, `mesh`, `modifiers`, `materials`, `nodes`, `camera`, `animation`, `io`, `capture`, `physics`, `shapes`, `checks`, `rigging`, `generic`; `assets` (Poly Haven) only when named |
 
 Every tool's schema is sent with every request. All tools come to about
 45 KB (roughly 11k tokens); `core` (scene, objects, materials, camera, io,
@@ -208,6 +208,10 @@ Klaudia's tool search, pay neither up front.
   front/right/top/three-quarter views in one image; works headless)
 - **Escape hatches**: `get`, `set`, `call_operator` (any data path or operator),
   `execute_python`
+- **Assets** (opt-in: `BLENDER_MCP_TOOLS=all,assets`): `polyhaven_search`, `polyhaven_import`.
+  CC0 HDRIs become the world lighting, textures become PBR materials, models are imported, each
+  tagged with its source and licence. Downloads are cached and MD5-checked. Powered by
+  [Poly Haven](https://polyhaven.com).
 
 All tool names carry a `blender_` prefix.
 

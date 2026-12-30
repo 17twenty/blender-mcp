@@ -53,22 +53,26 @@ func ptr[T any](v T) *T { return &v }
 var Groups = []struct {
 	Name     string
 	register func(*Server)
+	// OptIn groups are left out of "all": they reach third-party services,
+	// which a user should choose rather than discover (ahujasid #111).
+	OptIn bool
 }{
-	{"scene", (*Server).registerScene},
-	{"objects", (*Server).registerObjects},
-	{"mesh", (*Server).registerMesh},
-	{"modifiers", (*Server).registerModifiers},
-	{"materials", (*Server).registerMaterials},
-	{"nodes", (*Server).registerNodes},
-	{"camera", func(s *Server) { s.registerCameraLight(); s.registerCameraExtras() }},
-	{"animation", (*Server).registerAnimation},
-	{"io", (*Server).registerIO},
-	{"capture", func(s *Server) { s.registerCapture(); s.registerSheet() }},
-	{"physics", (*Server).registerPhysics},
-	{"shapes", (*Server).registerShapes},
-	{"checks", (*Server).registerChecks},
-	{"rigging", func(s *Server) { s.registerRigging(); s.registerSkinning() }},
-	{"generic", (*Server).registerGeneric},
+	{"scene", (*Server).registerScene, false},
+	{"objects", (*Server).registerObjects, false},
+	{"mesh", (*Server).registerMesh, false},
+	{"modifiers", (*Server).registerModifiers, false},
+	{"materials", (*Server).registerMaterials, false},
+	{"nodes", (*Server).registerNodes, false},
+	{"camera", func(s *Server) { s.registerCameraLight(); s.registerCameraExtras() }, false},
+	{"animation", (*Server).registerAnimation, false},
+	{"io", (*Server).registerIO, false},
+	{"capture", func(s *Server) { s.registerCapture(); s.registerSheet() }, false},
+	{"physics", (*Server).registerPhysics, false},
+	{"shapes", (*Server).registerShapes, false},
+	{"checks", (*Server).registerChecks, false},
+	{"rigging", func(s *Server) { s.registerRigging(); s.registerSkinning() }, false},
+	{"generic", (*Server).registerGeneric, false},
+	{"assets", (*Server).registerAssets, true},
 }
 
 // CoreGroups is BLENDER_MCP_TOOLS=core: enough to build, light, look at
@@ -77,7 +81,7 @@ var CoreGroups = []string{"scene", "objects", "materials", "camera", "io", "capt
 
 func (s *Server) register() {
 	for _, g := range Groups {
-		if s.opts.Groups == nil || s.opts.Groups[g.Name] {
+		if s.opts.Groups == nil && !g.OptIn || s.opts.Groups[g.Name] {
 			g.register(s)
 		}
 	}

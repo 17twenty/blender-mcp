@@ -54,6 +54,8 @@ bl_info = {
     "category": "Interface",
 }
 
+import array
+import base64
 import contextlib
 import hmac
 import io
@@ -434,6 +436,14 @@ def _run_op(step, results):
         bpy.context.view_layer.objects.active = active
         override.setdefault("object", active)
     mode = step.get("mode")
+    if mode and active is not None and not active.visible_get():
+        # A hidden object cannot enter edit mode, so its operators would act
+        # on whatever selection the mesh last had: a "delete selected" after
+        # a select that silently did nothing deletes the wrong geometry.
+        raise RuntimeError(
+            f"{active.name!r} is hidden (or in an excluded collection); "
+            f"bpy.ops.{step['op']} needs it visible. Unhide it with blender_set_visibility first"
+        )
     # No override when there is nothing to override: loading a file inside
     # temp_override frees the window and screen it points at, and every
     # later op then sees a context with no edit_object.
@@ -497,9 +507,26 @@ def _run_step(step, results):
         return fn(*_from_json(step.get("args") or [], results), **_from_json(step.get("kwargs") or {}, results))
     if "op" in step:
         return _run_op(step, results)
+    if "array" in step:
+        return _array(step, results)
     if "exec" in step:
         return _exec(step["exec"], results)
     raise ValueError(f"unknown step {sorted(step)}")
+
+
+def _array(step, results):
+    """Bulk-read one attribute of every item in a collection with
+    foreach_get, as packed little-endian binary: vertex positions, loop
+    indices, polygon sizes. It is how geometry reaches Go, where the logic
+    that reads it lives, without a JSON number per float (or the list cap)."""
+    coll = _resolve(step["array"], results)
+    width = int(step.get("width", 1))
+    code = {"float": "f", "int": "i", "bool": "b"}[step.get("type", "float")]
+    buf = array.array(code, bytes(array.array(code, [0]).itemsize * len(coll) * width))
+    coll.foreach_get(step["attr"], buf)
+    if sys.byteorder != "little":
+        buf.byteswap()
+    return {"$array": base64.b64encode(buf.tobytes()).decode("ascii"), "type": step.get("type", "float"), "width": width, "count": len(coll)}
 
 
 class StepError(Exception):
@@ -528,9 +555,9 @@ def cmd_batch(params, job):
             # one returned (leaving edit mode frees every EditBone), and
             # reading a freed struct returns garbage or crashes Blender.
             out.append(_to_json(r, depth))
-            stale = not ("get" in step or "list" in step)
+            stale = not ("get" in step or "list" in step or "array" in step)
         except Exception as e:
-            kind = next((k for k in ("get", "list", "set", "call", "op", "exec") if k in step), "?")
+            kind = next((k for k in ("get", "list", "set", "call", "op", "array", "exec") if k in step), "?")
             what = "code" if kind == "exec" else step.get(kind)
             raise StepError(f"step {i} ({kind} {what}): {type(e).__name__}: {e}") from e
     if params.get("undo") and not bpy.app.background:

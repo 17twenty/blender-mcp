@@ -78,6 +78,7 @@ func TestParseGroups(t *testing.T) {
 		{in: "core,physics", want: append(append([]string{}, CoreGroups...), "physics")},
 		{in: " Capture , IO ", want: []string{"capture", "io"}},
 		{in: "capture,lasers", wantErr: true},
+		{in: "core,assets", want: append(append([]string{}, CoreGroups...), "assets")},
 	} {
 		got, err := ParseGroups(tc.in)
 		if (err != nil) != tc.wantErr {

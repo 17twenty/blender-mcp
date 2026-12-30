@@ -337,37 +337,46 @@ func (s *Server) registerIO() {
 		Description: "Import a model (glTF/GLB, FBX, OBJ, STL, PLY, USD, Alembic, SVG). Returns the objects it added.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in importIn) (any, error) {
 		path := absPath(in.Path)
-		ext := strings.ToLower(filepath.Ext(path))
-		op, ok := importers[ext]
-		if !ok {
-			return nil, fmt.Errorf("no importer for %q: want one of %s", ext, strings.Join(sortedKeys(importers), ", "))
-		}
-		if _, err := os.Stat(path); err != nil {
-			return nil, err
-		}
-		names := bridge.Get("bpy.data").Props(map[string]string{"objects": "=[o.name for o in _o.objects]"})
-		res, err := s.batch(ctx, req, "import "+filepath.Base(path), names, bridge.Op(op, map[string]any{"filepath": path}), names)
+		added, err := s.importFile(ctx, req, path)
 		if err != nil {
 			return nil, err
-		}
-		before, err := decode[struct{ Objects []string }](res[0])
-		if err != nil {
-			return nil, err
-		}
-		after, err := decode[struct{ Objects []string }](res[2])
-		if err != nil {
-			return nil, err
-		}
-		had := map[string]bool{}
-		for _, n := range before.Objects {
-			had[n] = true
-		}
-		added := []string{}
-		for _, n := range after.Objects {
-			if !had[n] {
-				added = append(added, n)
-			}
 		}
 		return map[string]any{"imported": path, "objects": added}, nil
 	})
+}
+
+// importFile imports a model and returns the objects it added.
+func (s *Server) importFile(ctx context.Context, req *mcp.CallToolRequest, path string) ([]string, error) {
+	ext := strings.ToLower(filepath.Ext(path))
+	op, ok := importers[ext]
+	if !ok {
+		return nil, fmt.Errorf("no importer for %q: want one of %s", ext, strings.Join(sortedKeys(importers), ", "))
+	}
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	names := bridge.Get("bpy.data").Props(map[string]string{"objects": "=[o.name for o in _o.objects]"})
+	res, err := s.batch(ctx, req, "import "+filepath.Base(path), names, bridge.Op(op, map[string]any{"filepath": path}), names)
+	if err != nil {
+		return nil, err
+	}
+	before, err := decode[struct{ Objects []string }](res[0])
+	if err != nil {
+		return nil, err
+	}
+	after, err := decode[struct{ Objects []string }](res[2])
+	if err != nil {
+		return nil, err
+	}
+	had := map[string]bool{}
+	for _, n := range before.Objects {
+		had[n] = true
+	}
+	added := []string{}
+	for _, n := range after.Objects {
+		if !had[n] {
+			added = append(added, n)
+		}
+	}
+	return added, nil
 }

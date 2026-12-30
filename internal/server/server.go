@@ -21,6 +21,7 @@ type Server struct {
 	blender  *bridge.Manager
 	ms       *mcp.Server
 	opts     Options
+	version  string
 	mutating []string // tools that change the scene or the disk
 }
 
@@ -29,7 +30,7 @@ func New(m *bridge.Manager, version string, opts Options) *mcp.Server {
 	ms := mcp.NewServer(&mcp.Implementation{Name: "blender-mcp", Version: version}, &mcp.ServerOptions{
 		Instructions: instructions,
 	})
-	s := &Server{blender: m, ms: ms, opts: opts}
+	s := &Server{blender: m, ms: ms, opts: opts, version: version}
 	s.register()
 	if !opts.Python {
 		ms.RemoveTools("blender_execute_python")

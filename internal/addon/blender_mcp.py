@@ -55,11 +55,13 @@ bl_info = {
 }
 
 import contextlib
+import hmac
 import io
 import json
 import os
 import queue
 import re
+import secrets
 import socket
 import sys
 import tempfile
@@ -69,7 +71,7 @@ import traceback
 import bpy
 import mathutils
 
-PROTOCOL = 2
+PROTOCOL = 3
 DEFAULT_PORT = 9878
 READY_PREFIX = "BLENDER_MCP_READY"
 
@@ -111,6 +113,7 @@ class Client:
         self.conn = conn
         self.lock = threading.Lock()
         self.alive = True
+        self.authed = False
 
     def send(self, msg):
         data = (json.dumps(msg, default=_jsonable) + "\n").encode("utf-8")
@@ -123,13 +126,15 @@ class Client:
                 self.alive = False
 
     def serve(self):
+        # Nothing about the open file goes out before the client proves it
+        # holds the token: the hello says only what is needed to speak.
         self.send(
             {
                 "type": "hello",
                 "protocol": PROTOCOL,
                 "blender": bpy.app.version_string,
                 "background": bpy.app.background,
-                "file": bpy.data.filepath,
+                "auth": "token",
             }
         )
         buf = b""
@@ -157,6 +162,19 @@ class Client:
             self.send({"type": "result", "ok": False, "error": f"bad JSON: {e}"})
             return
         req_id = req.get("id")
+        if not self.authed:
+            # The first request must carry the token. Without this, any
+            # local process (another user's, a compromised package's) that
+            # can reach 127.0.0.1 could run Python in the user's Blender.
+            if req.get("command") == "auth" and hmac.compare_digest(str((req.get("params") or {}).get("token", "")), self.server.token):
+                self.authed = True
+                self.send({"id": req_id, "type": "result", "ok": True, "result": {"file": bpy.data.filepath}})
+            else:
+                self.send({"id": req_id, "type": "result", "ok": False, "error": "unauthorised: wrong or missing token (see blender-mcp's README, Security)"})
+                self.alive = False
+                with contextlib.suppress(OSError):
+                    self.conn.shutdown(socket.SHUT_RDWR)
+            return
         # ping is answered here, off the main thread, so the Go side can tell
         # "Blender is busy rendering" from "Blender is gone".
         if req.get("command") == "ping":
@@ -165,8 +183,41 @@ class Client:
         self.server.work.put((self, req_id, req.get("command", ""), req.get("params") or {}))
 
 
+def config_dir():
+    """Where the GUI token lives. The same directory the Go binary reads:
+    Go's os.UserConfigDir() plus "blender-mcp"."""
+    if sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    elif sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "blender-mcp")
+
+
+def gui_token():
+    """The GUI add-on's token: read from the token file, or created there,
+    readable by this user only. Stable across restarts, so a running agent
+    reconnects after Blender is reopened."""
+    path = os.path.join(config_dir(), "token")
+    with contextlib.suppress(OSError):
+        with open(path) as f:
+            tok = f.read().strip()
+        if len(tok) >= 32:
+            return tok
+    os.makedirs(config_dir(), mode=0o700, exist_ok=True)
+    tok = secrets.token_hex(32)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(tok)
+    return tok
+
+
 class Server:
-    def __init__(self, port):
+    def __init__(self, port, token):
+        if not token:
+            raise ValueError("refusing to listen without a token")
+        self.token = token
         self.work = queue.Queue()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -587,8 +638,8 @@ def _start():
     if _server is not None:
         return None
     try:
-        _server = Server(_port())
-    except OSError as e:
+        _server = Server(_port(), gui_token())
+    except (OSError, ValueError) as e:
         print(f"[blender-mcp] cannot listen on 127.0.0.1:{_port()}: {e}")
         return None
     bpy.app.timers.register(_server.pump, persistent=True)
@@ -669,7 +720,9 @@ def _watch_stdin():
 
 
 def run_headless():
-    server = Server(int(os.environ.get("BLENDER_MCP_PORT", "0")))
+    # The launching Go process picks the token and passes it here; it never
+    # touches disk, so each headless Blender has its own.
+    server = Server(int(os.environ.get("BLENDER_MCP_PORT", "0")), os.environ.get("BLENDER_MCP_TOKEN", ""))
     threading.Thread(target=_watch_stdin, daemon=True, name="blender-mcp-stdin").start()
     print(f"{READY_PREFIX} port={server.port}", flush=True)
     while True:

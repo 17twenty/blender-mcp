@@ -17,7 +17,20 @@ type empty struct{}
 type handler[In any] func(ctx context.Context, req *mcp.CallToolRequest, in In) (any, error)
 
 func add[In any](s *Server, t *mcp.Tool, fn handler[In]) {
+	if t.Annotations == nil || !t.Annotations.ReadOnlyHint {
+		s.mutating = append(s.mutating, t.Name)
+	}
 	mcp.AddTool(s.ms, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+		// Checked on the arguments as sent, not the typed struct, so a
+		// map-valued field is seen with its caller's keys.
+		if req != nil && req.Params != nil && len(req.Params.Arguments) > 0 {
+			var raw any
+			if err := json.Unmarshal(req.Params.Arguments, &raw); err == nil {
+				if err := s.opts.checkInput(raw); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
 		out, err := fn(ctx, req, in)
 		if err != nil {
 			return nil, nil, err
@@ -378,6 +391,14 @@ func (s *Server) registerGeneric() {
 		Description: "Read any Blender data by bpy path. Structs come back as {\"$ref\": path}, which can be read further. Use when no dedicated tool covers it.",
 		Annotations: readOnly,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in getIn) (any, error) {
+		if err := s.opts.checkPath(in.Path); err != nil {
+			return nil, err
+		}
+		for _, p := range in.Props {
+			if err := s.opts.checkProp(p); err != nil {
+				return nil, err
+			}
+		}
 		step := bridge.Get(in.Path, in.Props...)
 		res, err := s.call2(ctx, req, "", in.Depth, step)
 		if err != nil {
@@ -390,6 +411,9 @@ func (s *Server) registerGeneric() {
 		Name:        "blender_set",
 		Description: "Set any Blender properties by bpy path. Use when no dedicated tool covers it." + refsHelp,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in setIn) (any, error) {
+		if err := s.opts.checkPath(in.Path); err != nil {
+			return nil, err
+		}
 		vals, _ := resolveRefs(in.Values).(map[string]any)
 		_, err := s.batch(ctx, req, "set "+in.Path, bridge.Set(in.Path, vals))
 		return map[string]any{"set": in.Path, "values": in.Values}, err
@@ -399,6 +423,9 @@ func (s *Server) registerGeneric() {
 		Name:        "blender_call_operator",
 		Description: "Run any bpy.ops operator, with the objects it should act on and the mode it needs (e.g. mesh.* operators need mode EDIT). Use when no dedicated tool covers it." + refsHelp,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in callOpIn) (any, error) {
+		if err := s.opts.checkOperator(in.Operator); err != nil {
+			return nil, err
+		}
 		kwargs, _ := resolveRefs(orEmpty(in.Kwargs)).(map[string]any)
 		step := bridge.Op(in.Operator, kwargs).Ctx(selection(in.ActiveObject, in.SelectedObjects))
 		if in.Mode != "" {

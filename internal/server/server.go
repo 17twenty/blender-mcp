@@ -18,17 +18,25 @@ import (
 
 // Server holds the bridge the tools call through.
 type Server struct {
-	blender *bridge.Manager
-	ms      *mcp.Server
+	blender  *bridge.Manager
+	ms       *mcp.Server
+	opts     Options
+	mutating []string // tools that change the scene or the disk
 }
 
-// New builds the MCP server with every tool registered.
-func New(m *bridge.Manager, version string) *mcp.Server {
+// New builds the MCP server with the tools opts allows.
+func New(m *bridge.Manager, version string, opts Options) *mcp.Server {
 	ms := mcp.NewServer(&mcp.Implementation{Name: "blender-mcp", Version: version}, &mcp.ServerOptions{
 		Instructions: instructions,
 	})
-	s := &Server{blender: m, ms: ms}
+	s := &Server{blender: m, ms: ms, opts: opts}
 	s.register()
+	if !opts.Python {
+		ms.RemoveTools("blender_execute_python")
+	}
+	if opts.ReadOnly {
+		ms.RemoveTools(s.mutating...)
+	}
 	return ms
 }
 

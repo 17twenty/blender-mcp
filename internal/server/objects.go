@@ -290,27 +290,27 @@ func (s *Server) registerObjects() {
 		Description: "Set an object's location, rotation and/or scale.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in transformIn) (any, error) {
 		vals := map[string]any{}
+		var steps []bridge.Step
 		if in.Location != nil {
 			vals["location"] = in.Location
 		}
 		if in.Rotation != nil {
-			vals["rotation_mode"] = "XYZ"
-			vals["rotation_euler"] = deg(in.Rotation)
+			steps = setRotation(bridge.Obj(in.Name), deg(in.Rotation))
 		} else if in.RotationEuler != nil {
-			vals["rotation_mode"] = "XYZ"
-			vals["rotation_euler"] = in.RotationEuler
+			steps = setRotation(bridge.Obj(in.Name), in.RotationEuler)
 		}
 		if in.Scale != nil {
 			vals["scale"] = in.Scale
 		}
-		res, err := s.batch(ctx, req, "transform "+in.Name,
+		steps = append(steps,
 			bridge.Set(bridge.Obj(in.Name), vals),
 			bridge.Get(bridge.Obj(in.Name)).Props(transformProps),
 		)
+		res, err := s.batch(ctx, req, "transform "+in.Name, steps...)
 		if err != nil {
 			return nil, err
 		}
-		return json.RawMessage(res[1]), nil
+		return json.RawMessage(res[len(res)-1]), nil
 	})
 
 	add(s, &mcp.Tool{

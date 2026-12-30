@@ -1,0 +1,461 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/17twenty/blender-mcp/internal/bridge"
+)
+
+type empty struct{}
+
+// handler is a tool body returning JSON-able output.
+type handler[In any] func(ctx context.Context, req *mcp.CallToolRequest, in In) (any, error)
+
+func add[In any](s *Server, t *mcp.Tool, fn handler[In]) {
+	mcp.AddTool(s.ms, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+		out, err := fn(ctx, req, in)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, out, nil
+	})
+}
+
+var (
+	readOnly    = &mcp.ToolAnnotations{ReadOnlyHint: true}
+	destructive = &mcp.ToolAnnotations{DestructiveHint: ptr(true)}
+)
+
+func ptr[T any](v T) *T { return &v }
+
+func (s *Server) register() {
+	s.registerScene()
+	s.registerObjects()
+	s.registerMesh()
+	s.registerModifiers()
+	s.registerMaterials()
+	s.registerNodes()
+	s.registerCameraLight()
+	s.registerAnimation()
+	s.registerIO()
+	s.registerCapture()
+	s.registerGeneric()
+}
+
+// ---------------------------------------------------------------------------
+// Scene and file
+// ---------------------------------------------------------------------------
+
+type fileIn struct {
+	Path string `json:"path" jsonschema:"path to a .blend file"`
+}
+
+type saveIn struct {
+	Path string `json:"path,omitempty" jsonschema:"save as this .blend; omit to save the open file in place"`
+}
+
+type newFileIn struct {
+	Empty bool `json:"empty,omitempty" jsonschema:"start with nothing in the scene, instead of the default cube, camera and light"`
+}
+
+type listObjectsIn struct {
+	Type string `json:"type,omitempty" jsonschema:"only objects of this type: MESH, CAMERA, LIGHT, EMPTY, ARMATURE, CURVE, ..."`
+}
+
+type frameIn struct {
+	Current *int `json:"current,omitempty" jsonschema:"go to this frame"`
+	Start   *int `json:"start,omitempty"`
+	End     *int `json:"end,omitempty"`
+	FPS     *int `json:"fps,omitempty"`
+}
+
+type renderSettingsIn struct {
+	Engine               string `json:"engine,omitempty" jsonschema:"BLENDER_EEVEE, CYCLES or BLENDER_WORKBENCH"`
+	ResolutionX          int    `json:"resolution_x,omitempty"`
+	ResolutionY          int    `json:"resolution_y,omitempty"`
+	ResolutionPercentage int    `json:"resolution_percentage,omitempty"`
+	FPS                  int    `json:"fps,omitempty"`
+	Samples              int    `json:"samples,omitempty" jsonschema:"render samples for the engine in use (Cycles samples or EEVEE TAA samples)"`
+	FilmTransparent      *bool  `json:"film_transparent,omitempty" jsonschema:"render the background transparent"`
+}
+
+const scenePath = "bpy.context.scene"
+
+var objectSummary = map[string]string{
+	"name":           "name",
+	"type":           "type",
+	"location":       "location",
+	"rotation_euler": "rotation_euler",
+	"scale":          "scale",
+	"visible":        "=_o.visible_get()",
+	"parent":         "=_o.parent.name if _o.parent else None",
+}
+
+func (s *Server) registerScene() {
+	add(s, &mcp.Tool{
+		Name:        "blender_status",
+		Description: "Which Blender is connected (version, GUI or headless, open file, unsaved changes, mode). Starts a headless Blender if none is running.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, _ empty) (any, error) {
+		var out map[string]any
+		err := s.call(ctx, req, "status", nil, &out)
+		return out, err
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_get_scene_info",
+		Description: "The current scene: frame range, fps, render engine and resolution, active camera, collections, and every object's type, transform, visibility and parent.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, _ empty) (any, error) {
+		res, err := s.batch(ctx, req, "",
+			bridge.Get(scenePath).Props(map[string]string{
+				"scene_name":    "name",
+				"file":          "=bpy.data.filepath",
+				"frame_current": "frame_current",
+				"frame_start":   "frame_start",
+				"frame_end":     "frame_end",
+				"fps":           "render.fps",
+				"engine":        "render.engine",
+				"resolution":    "=[_o.render.resolution_x, _o.render.resolution_y]",
+				"camera":        "=_o.camera.name if _o.camera else None",
+				"collections":   "=[c.name for c in bpy.data.collections]",
+			}),
+			bridge.List(scenePath+".objects").Props(objectSummary),
+		)
+		if err != nil {
+			return nil, err
+		}
+		info, err := decode[map[string]any](res[0])
+		if err != nil {
+			return nil, err
+		}
+		objs, err := decode[[]map[string]any](res[1])
+		info["object_count"] = len(objs)
+		info["objects"] = objs
+		return info, err
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_list_objects",
+		Description: "Names and types of the scene's objects, optionally of one type.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in listObjectsIn) (any, error) {
+		res, err := s.batch(ctx, req, "", bridge.List(scenePath+".objects", "name", "type"))
+		if err != nil {
+			return nil, err
+		}
+		objs, err := decode[[]map[string]any](res[0])
+		if err != nil || in.Type == "" {
+			return objs, err
+		}
+		kept := []map[string]any{}
+		for _, o := range objs {
+			if strings.EqualFold(fmt.Sprint(o["type"]), in.Type) {
+				kept = append(kept, o)
+			}
+		}
+		return kept, nil
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_new_file",
+		Description: "Start a new file, discarding unsaved changes in the current one.",
+		Annotations: destructive,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in newFileIn) (any, error) {
+		_, err := s.batch(ctx, req, "", bridge.Op("wm.read_homefile", map[string]any{"use_empty": in.Empty}))
+		return map[string]any{"new_file": true, "empty": in.Empty}, err
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_open_file",
+		Description: "Open a .blend file, discarding unsaved changes in the current one.",
+		Annotations: destructive,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in fileIn) (any, error) {
+		_, err := s.batch(ctx, req, "", bridge.Op("wm.open_mainfile", map[string]any{"filepath": absPath(in.Path)}))
+		return map[string]any{"file": absPath(in.Path)}, err
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_save_file",
+		Description: "Save the open .blend, or save it under a new path.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in saveIn) (any, error) {
+		step := bridge.Op("wm.save_mainfile", map[string]any{})
+		if in.Path != "" {
+			step = bridge.Op("wm.save_as_mainfile", map[string]any{"filepath": absPath(in.Path)})
+		}
+		res, err := s.batch(ctx, req, "", step, bridge.Get("bpy.data.filepath"))
+		if err != nil {
+			if in.Path == "" {
+				err = fmt.Errorf("%w (a file that has never been saved needs a path)", err)
+			}
+			return nil, err
+		}
+		return map[string]any{"file": json.RawMessage(res[1])}, nil
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_set_frame",
+		Description: "Set the current frame, the frame range, or the frame rate.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in frameIn) (any, error) {
+		vals := map[string]any{}
+		steps := []bridge.Step{}
+		if in.Start != nil {
+			vals["frame_start"] = *in.Start
+		}
+		if in.End != nil {
+			vals["frame_end"] = *in.End
+		}
+		if in.FPS != nil {
+			vals["render.fps"] = *in.FPS
+		}
+		if len(vals) > 0 {
+			steps = append(steps, bridge.Set(scenePath, vals))
+		}
+		if in.Current != nil {
+			// frame_set, not frame_current: it re-evaluates animation.
+			steps = append(steps, bridge.Call(scenePath+".frame_set", *in.Current))
+		}
+		steps = append(steps, bridge.Get(scenePath, "frame_current", "frame_start", "frame_end", "render.fps"))
+		res, err := s.batch(ctx, req, "set frame", steps...)
+		if err != nil {
+			return nil, err
+		}
+		return json.RawMessage(res[len(res)-1]), nil
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_set_render_settings",
+		Description: "Render engine, resolution, frame rate, samples and transparent background.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in renderSettingsIn) (any, error) {
+		vals := map[string]any{}
+		if in.Engine != "" {
+			vals["render.engine"] = strings.ToUpper(in.Engine)
+		}
+		if in.ResolutionX > 0 {
+			vals["render.resolution_x"] = in.ResolutionX
+		}
+		if in.ResolutionY > 0 {
+			vals["render.resolution_y"] = in.ResolutionY
+		}
+		if in.ResolutionPercentage > 0 {
+			vals["render.resolution_percentage"] = in.ResolutionPercentage
+		}
+		if in.FPS > 0 {
+			vals["render.fps"] = in.FPS
+		}
+		if in.FilmTransparent != nil {
+			vals["render.film_transparent"] = *in.FilmTransparent
+		}
+		summary := bridge.Get(scenePath).Props(map[string]string{
+			"engine":                "render.engine",
+			"resolution_x":          "render.resolution_x",
+			"resolution_y":          "render.resolution_y",
+			"resolution_percentage": "render.resolution_percentage",
+			"fps":                   "render.fps",
+			"film_transparent":      "render.film_transparent",
+		})
+		res, err := s.batch(ctx, req, "render settings", bridge.Set(scenePath, vals), summary)
+		if err != nil || in.Samples <= 0 {
+			if err != nil {
+				return nil, err
+			}
+			return json.RawMessage(res[1]), nil
+		}
+		// Samples live on the engine's own settings, so which property
+		// depends on the engine this call may just have set.
+		got, err := decode[map[string]any](res[1])
+		if err != nil {
+			return nil, err
+		}
+		prop := "eevee.taa_render_samples"
+		if got["engine"] == "CYCLES" {
+			prop = "cycles.samples"
+		}
+		if _, err := s.batch(ctx, req, "render samples", bridge.Set(scenePath, map[string]any{prop: in.Samples})); err != nil {
+			return nil, err
+		}
+		got["samples"] = in.Samples
+		return got, nil
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Capture
+// ---------------------------------------------------------------------------
+
+type renderIn struct {
+	Camera               string `json:"camera,omitempty" jsonschema:"camera object to render from; default the scene camera"`
+	Engine               string `json:"engine,omitempty" jsonschema:"BLENDER_EEVEE, CYCLES or BLENDER_WORKBENCH; default the scene's"`
+	ResolutionPercentage int    `json:"resolution_percentage,omitempty" jsonschema:"percentage of the scene resolution, 1-100; lower is faster"`
+	Path                 string `json:"path,omitempty" jsonschema:"also keep the full-size PNG at this path"`
+}
+
+type viewportIn struct {
+	Shading string `json:"shading,omitempty" jsonschema:"WIREFRAME, SOLID, MATERIAL or RENDERED (GUI only; stays set)"`
+	View    string `json:"view,omitempty" jsonschema:"CAMERA, FRONT, BACK, LEFT, RIGHT, TOP, BOTTOM, ALL (frame everything) or SELECTED (GUI only)"`
+}
+
+type captureOut struct {
+	Path string `json:"path"`
+}
+
+func (s *Server) registerCapture() {
+	mcp.AddTool(s.ms, &mcp.Tool{
+		Name:        "blender_render",
+		Description: "Render the scene through a camera and return the image (at most 2000 px a side). Long renders report progress rather than timing out.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in renderIn) (*mcp.CallToolResult, any, error) {
+		in.Path = absPath(in.Path)
+		var out captureOut
+		if err := s.call(ctx, req, "render", in, &out); err != nil {
+			return nil, nil, err
+		}
+		res, err := imageResult(out.Path, in.Path != "", "render")
+		return res, nil, err
+	})
+
+	mcp.AddTool(s.ms, &mcp.Tool{
+		Name:        "blender_viewport_capture",
+		Description: "Screenshot the 3D viewport, to see the scene as the user does; optionally switch shading or view angle first. Headless Blender has no viewport, so there it is a fast Workbench render through the scene camera.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in viewportIn) (*mcp.CallToolResult, any, error) {
+		conn, err := s.blender.Conn(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		var out captureOut
+		caption := "viewport"
+		if conn.Hello.Background {
+			caption = "workbench render (headless: no viewport)"
+			err = s.call(ctx, req, "render", renderIn{Engine: "BLENDER_WORKBENCH", ResolutionPercentage: 50}, &out)
+		} else {
+			err = s.call(ctx, req, "screenshot", in, &out)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := imageResult(out.Path, false, caption)
+		return res, nil, err
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Generic access: for what the dedicated tools do not cover
+// ---------------------------------------------------------------------------
+
+type getIn struct {
+	Path  string   `json:"path" jsonschema:"a bpy expression, e.g. bpy.data.objects[\"Cube\"].modifiers[\"Bevel\"] or bpy.context.scene.render"`
+	Props []string `json:"props,omitempty" jsonschema:"properties to read, e.g. [\"width\", \"segments\"]; omit for the value itself"`
+	Depth int      `json:"depth,omitempty" jsonschema:"how deep nested structs and collections are expanded (default 2)"`
+}
+
+type setIn struct {
+	Path   string         `json:"path" jsonschema:"a bpy expression for the struct to change"`
+	Values map[string]any `json:"values" jsonschema:"property → value; nested paths allowed (\"inputs['Scale'].default_value\")"`
+}
+
+type callOpIn struct {
+	Operator        string         `json:"operator" jsonschema:"bpy.ops name without the prefix, e.g. object.shade_smooth or mesh.subdivide"`
+	Kwargs          map[string]any `json:"kwargs,omitempty"`
+	ActiveObject    string         `json:"active_object,omitempty" jsonschema:"object the operator acts on"`
+	SelectedObjects []string       `json:"selected_objects,omitempty" jsonschema:"objects treated as selected for the operator"`
+	Mode            string         `json:"mode,omitempty" jsonschema:"run in this mode (EDIT, POSE, SCULPT, ...) and switch back after"`
+}
+
+type executePythonIn struct {
+	Code string `json:"code" jsonschema:"Python run inside Blender with bpy and mathutils imported. Printed output is returned; so is the value of a variable named _result."`
+}
+
+func (s *Server) registerGeneric() {
+	add(s, &mcp.Tool{
+		Name:        "blender_get",
+		Description: "Read any Blender data by bpy path. Structs come back as {\"$ref\": path}, which can be read further. Use when no dedicated tool covers it.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in getIn) (any, error) {
+		step := bridge.Get(in.Path, in.Props...)
+		res, err := s.call2(ctx, req, "", in.Depth, step)
+		if err != nil {
+			return nil, err
+		}
+		return json.RawMessage(res[0]), nil
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_set",
+		Description: "Set any Blender properties by bpy path. Use when no dedicated tool covers it." + refsHelp,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in setIn) (any, error) {
+		vals, _ := resolveRefs(in.Values).(map[string]any)
+		_, err := s.batch(ctx, req, "set "+in.Path, bridge.Set(in.Path, vals))
+		return map[string]any{"set": in.Path, "values": in.Values}, err
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_call_operator",
+		Description: "Run any bpy.ops operator, with the objects it should act on and the mode it needs (e.g. mesh.* operators need mode EDIT). Use when no dedicated tool covers it." + refsHelp,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in callOpIn) (any, error) {
+		kwargs, _ := resolveRefs(orEmpty(in.Kwargs)).(map[string]any)
+		step := bridge.Op(in.Operator, kwargs).Ctx(selection(in.ActiveObject, in.SelectedObjects))
+		if in.Mode != "" {
+			step = step.Mode(strings.ToUpper(in.Mode))
+		}
+		res, err := s.batch(ctx, req, in.Operator, step)
+		if err != nil {
+			return nil, err
+		}
+		return json.RawMessage(res[0]), nil
+	})
+
+	add(s, &mcp.Tool{
+		Name:        "blender_execute_python",
+		Description: "Run arbitrary Python (bpy) inside Blender: the escape hatch for anything no other tool covers. It can change or destroy the scene, so save first.",
+		Annotations: destructive,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in executePythonIn) (any, error) {
+		res, err := s.batch(ctx, req, "execute python", bridge.Exec(in.Code))
+		if err != nil {
+			return nil, err
+		}
+		return json.RawMessage(res[0]), nil
+	})
+}
+
+// call2 is batch with a result depth.
+func (s *Server) call2(ctx context.Context, req *mcp.CallToolRequest, undo string, depth int, steps ...bridge.Step) ([]json.RawMessage, error) {
+	params := map[string]any{"steps": steps, "undo": undo}
+	if depth > 0 {
+		params["depth"] = depth
+	}
+	var out []json.RawMessage
+	err := s.call(ctx, req, "batch", params, &out)
+	return out, err
+}
+
+// selection is an operator context override acting on active (and, if
+// given, the selected objects; else just active).
+func selection(active string, selected []string) map[string]any {
+	ctx := map[string]any{}
+	if active != "" {
+		ctx["active_object"] = bridge.Ref(bridge.Obj(active))
+	}
+	if len(selected) == 0 && active != "" {
+		selected = []string{active}
+	}
+	if len(selected) > 0 {
+		refs := make([]any, len(selected))
+		for i, n := range selected {
+			refs[i] = bridge.Ref(bridge.Obj(n))
+		}
+		ctx["selected_objects"] = refs
+		ctx["selected_editable_objects"] = refs
+	}
+	return ctx
+}
+
+func orEmpty(m map[string]any) map[string]any {
+	if m == nil {
+		return map[string]any{}
+	}
+	return m
+}

@@ -361,15 +361,13 @@ func (c *Client) fetch(ctx context.Context, f File, dst string) error {
 // within joins rel under dir and refuses anything that escapes it: the
 // include map's keys come from the network and become file paths.
 func within(dir, rel string) (string, error) {
-	if rel == "" || filepath.IsAbs(rel) || strings.Contains(rel, `\`) {
+	// IsLocal knows each OS's rules: on Windows "/x" and "C:x" aren't absolute,
+	// but aren't local either.
+	p := filepath.FromSlash(rel)
+	if strings.Contains(rel, `\`) || !filepath.IsLocal(p) {
 		return "", fmt.Errorf("unsafe path %q", rel)
 	}
-	p := filepath.Join(dir, filepath.FromSlash(rel))
-	r, err := filepath.Rel(dir, p)
-	if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("unsafe path %q", rel)
-	}
-	return p, nil
+	return filepath.Join(dir, p), nil
 }
 
 func safeName(s string) string {

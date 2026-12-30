@@ -89,6 +89,24 @@ On Windows:
 claude mcp add --scope user blender -- "$dir\blender-mcp.exe"
 ```
 
+For [Klaudia](https://github.com/greenthread-ai/klaudia), add `blender` to
+`~/.klaudia/.mcp.json`, which covers every project (create the file if it
+isn't there; if it is, add the entry alongside your other servers). Use the
+full path, with your own user name:
+
+```json
+{
+  "mcpServers": {
+    "blender": { "command": "/Users/you/.local/bin/blender-mcp" }
+  }
+}
+```
+
+To have it in one project only, put the same thing in that project's
+`.klaudia/.mcp.json`. Then start Klaudia, or run `/mcp` in a session that is
+already open to reconnect. If a long render times out, set `"timeout"` (in
+seconds) on the `blender` entry.
+
 Other clients are under [Use it from an agent](#use-it-from-an-agent).
 
 **5. Check it.** Open Blender, start your agent, and ask it to call

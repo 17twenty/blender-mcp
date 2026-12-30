@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"image"
@@ -452,6 +453,23 @@ func TestHeadlessIntegration(t *testing.T) {
 		}},
 
 		// Capture
+		{tool: "blender_contact_sheet", args: map[string]any{"objects": []string{"Crate", "Pyramid"}, "size": 256}, check: func(t *testing.T, r result) {
+			if r.image == nil || !strings.Contains(r.text, "FRONT, RIGHT, TOP, ISO") {
+				t.Fatalf("no sheet: %s", r.text)
+			}
+			cfg, _, err := image.DecodeConfig(bytes.NewReader(r.image.Data))
+			// 2x2 tiles of 256 plus gaps and label bars.
+			if err != nil || cfg.Width < 512 || cfg.Height < 512 {
+				t.Errorf("sheet is %dx%d (%v)", cfg.Width, cfg.Height, err)
+			}
+		}},
+		{tool: "blender_get_scene_info", check: func(t *testing.T, r result) {
+			// The sheet's temporary camera is gone and the scene camera is back.
+			if r.json["camera"] != "Cam" || strings.Contains(r.text, "Contact Sheet") {
+				t.Errorf("contact sheet left the scene changed: %s", r.text)
+			}
+		}},
+		{tool: "blender_contact_sheet", args: map[string]any{"views": []string{"SIDEWAYS"}}, wantErr: "want FRONT"},
 		{tool: "blender_viewport_capture", check: func(t *testing.T, r result) {
 			if r.image == nil || r.image.MIMEType != "image/png" {
 				t.Fatalf("no image: %s", r.text)

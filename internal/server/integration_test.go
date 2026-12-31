@@ -275,6 +275,34 @@ func TestHeadlessIntegration(t *testing.T) {
 			}
 		}},
 		{tool: "blender_list_nodes", args: map[string]any{}, wantErr: "exactly one of"},
+		// ShaderNodeMix has float, vector and colour sockets all named A
+		// and B; in RGBA mode a name means the colour one, the only enabled.
+		{tool: "blender_add_node", args: map[string]any{"material": "Wood", "type": "ShaderNodeMix", "name": "Tint", "properties": map[string]any{"data_type": "RGBA"},
+			"inputs": map[string]any{"A": []float64{0.25, 0.5, 0.75, 1}, "Factor": 0.3}}},
+		{tool: "blender_link_nodes", args: map[string]any{"material": "Wood", "from_node": "Grain", "from_socket": "Color", "to_node": "Tint", "to_socket": "B"}},
+		{tool: "blender_link_nodes", args: map[string]any{"material": "Wood", "from_node": "Tint", "from_socket": "Result", "to_node": "Principled BSDF", "to_socket": "Base Color"}},
+		{tool: "blender_get_node", args: map[string]any{"material": "Wood", "node": "Tint"}, check: func(t *testing.T, r result) {
+			ins, _ := r.json["inputs"].([]any)
+			var gotA, gotB, gotF bool
+			for _, x := range ins {
+				m := x.(map[string]any)
+				switch {
+				case m["name"] == "A" && m["type"] == "RGBA":
+					v, _ := m["value"].([]any)
+					gotA = len(v) == 4 && near(num(v[0]), 0.25) && near(num(v[2]), 0.75)
+				case m["name"] == "B" && m["type"] == "RGBA":
+					gotB = m["linked"] == true
+				case m["name"] == "Factor" && m["type"] == "VALUE":
+					gotF = near(num(m["value"]), 0.3)
+				}
+			}
+			if !gotA || !gotB || !gotF {
+				t.Errorf("colour A set %v, colour B linked %v, factor %v: %s", gotA, gotB, gotF, r.text)
+			}
+		}},
+		{tool: "blender_set_node", args: map[string]any{"material": "Wood", "node": "Tint", "inputs": map[string]any{"A_Color": []float64{1, 0, 0, 1}, "7": []float64{0, 1, 0, 1}}}},
+		{tool: "blender_set_node", args: map[string]any{"material": "Wood", "node": "Tint", "inputs": map[string]any{"Colour": 1.0}}, wantErr: "no input socket \"Colour\""},
+		{tool: "blender_set_node", args: map[string]any{"material": "Wood", "node": "Tint", "inputs": map[string]any{"99": 1.0}}, wantErr: "out of range"},
 		{tool: "blender_list_materials", check: func(t *testing.T, r result) {
 			if !strings.Contains(r.text, `"name":"Wood"`) {
 				t.Errorf("got %s", r.text)

@@ -47,7 +47,7 @@ Thanks to the original for the idea.
 | several agent sessions  | -                                   | any number of clients at once                            |
 | no Blender open         | fails                               | starts a headless Blender itself                         |
 | seeing the scene        | -                                   | viewport capture and renders as images (≤ 2000 px)       |
-| tools                   | 21                                  | 85, in groups you can switch on and off                  |
+| tools                   | 21                                  | 85, in groups you can switch on and off, plus 2 opt-in Poly Haven tools |
 | undo                    | -                                   | each tool call is one Ctrl-Z in the GUI                  |
 | install                 | copy a file, enable by hand         | `blender-mcp install`                                    |
 | glTF export on Blender 4.2+ | fails (`export_colors` was removed) | works                                                |
@@ -268,7 +268,7 @@ Workbench renders through the scene camera.
 | `BLENDER_MCP_TOOLS` | `all` | `core`, or a comma list of groups: `scene`, `objects`, `mesh`, `modifiers`, `materials`, `nodes`, `camera`, `animation`, `io`, `capture`, `physics`, `shapes`, `checks`, `rigging`, `reference`, `generic`; `assets` (Poly Haven) only when named |
 
 Clients that send every tool's schema with every request pay for all of
-them: about 58 KB (roughly 14k tokens) for all tools, and about 28 KB for
+them: about 62 KB (roughly 15k tokens) for all tools, and about 30 KB for
 `core` (scene, objects, materials, camera, io, capture, generic). Clients that load tools on demand, such as
 Klaudia's tool search, pay neither up front.
 
@@ -359,9 +359,12 @@ go test ./...                                          # unit tests
 BLENDER_MCP_INTEGRATION=1 go test ./internal/server    # every tool against a real headless Blender
 ```
 
-The integration test is one modelling session through all 78 tools, ending
+The integration test is one modelling session through every tool, ending
 in a glTF export, an import round-trip and a save/reopen. It fails if a
-registered tool has no step in it.
+registered tool has no step in it. Alongside it, `TestParityWithOriginal`
+replays the original server's 21 tools in its call shape, and focused
+sessions cover raw Python, textures (with pixel checks), truncation, the
+reference tools and crash recovery.
 
 CI runs both on every pull request, the second against the latest Blender.
 To release, tag a commit on `main`: `git tag v0.1.0 && git push origin v0.1.0`.

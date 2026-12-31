@@ -700,6 +700,30 @@ func TestHeadlessIntegration(t *testing.T) {
 			}
 		}},
 		{tool: "blender_pose_bone", args: map[string]any{"armature": "LimbRig", "bone": "lower", "reset": true}},
+		// A bone constraint aims the bone (eyes at a gaze target): the tip,
+		// 2.2 along "lower" from its head at z 2, swings round to face the
+		// goal straight out along -Y, and comes back when it is removed.
+		{tool: "blender_create_object", args: map[string]any{"type": "EMPTY", "name": "Goal", "location": []float64{15, -5, 2}}},
+		{tool: "blender_add_constraint", args: map[string]any{"object": "LimbRig", "bone": "lower", "type": "DAMPED_TRACK", "target": "Goal", "name": "Aim"}, check: func(t *testing.T, r result) {
+			if r.json["bone"] != "lower" || r.json["type"] != "DAMPED_TRACK" {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Tip"}, check: func(t *testing.T, r result) {
+			if w := vec(r.json["world_location"]); !near(w[0], 15) || math.Abs(w[1]+2.2) > 0.01 || !near(w[2], 2) {
+				t.Errorf("tip should face the goal at (15, -2.2, 2): %v", w)
+			}
+		}},
+		{tool: "blender_remove_constraint", args: map[string]any{"object": "LimbRig", "bone": "lower", "constraint": "Aim"}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Tip"}, check: func(t *testing.T, r result) {
+			if w := vec(r.json["world_location"]); !near(w[1], 0) || !near(w[2], 4.2) {
+				t.Errorf("tip should be back at rest: %v", w)
+			}
+		}},
+		{tool: "blender_add_constraint", args: map[string]any{"object": "LimbRig", "bone": "nope", "type": "DAMPED_TRACK", "target": "Goal"}, wantErr: "nope"},
+		{tool: "blender_add_constraint", args: map[string]any{"object": "LimbRig", "bone": "lower", "type": "COPY_ROTATION", "target": "LimbRig", "subtarget": "nope"}, wantErr: "nope"},
+		{tool: "blender_add_constraint", args: map[string]any{"object": "LimbRig", "bone": "lower", "type": "COPY_ROTATION", "subtarget": "upper"}, wantErr: "subtarget needs target"},
+		{tool: "blender_delete_object", args: map[string]any{"name": "Goal"}},
 		{tool: "blender_set_parent", args: map[string]any{"child": "Tip", "parent": "LimbRig", "bone": "nope"}, wantErr: "nope"},
 		{tool: "blender_set_parent", args: map[string]any{"child": "Tip", "bone": "lower"}, wantErr: "bone needs parent"},
 		{tool: "blender_delete_object", args: map[string]any{"name": "Tip"}},

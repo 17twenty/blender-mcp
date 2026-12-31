@@ -679,6 +679,30 @@ func TestHeadlessIntegration(t *testing.T) {
 			}
 		}},
 		{tool: "blender_pose_bone", args: map[string]any{"armature": "LimbRig", "bone": "lower", "reset": true}},
+		// A rigid part (an eye, a prop in the hand) follows one bone: parked
+		// at the limb's tip, it stays put at rest and swings with the bone.
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "Tip", "location": []float64{15, 0, 4.2}, "size": 0.1}},
+		{tool: "blender_set_parent", args: map[string]any{"child": "Tip", "parent": "LimbRig", "bone": "lower"}, check: func(t *testing.T, r result) {
+			if r.json["bone"] != "lower" {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Tip"}, check: func(t *testing.T, r result) {
+			if w := vec(r.json["world_location"]); r.json["parent_bone"] != "lower" || !near(w[0], 15) || !near(w[2], 4.2) {
+				t.Errorf("want bone-parented and still at (15, 0, 4.2): %s", r.text)
+			}
+		}},
+		{tool: "blender_pose_bone", args: map[string]any{"armature": "LimbRig", "bone": "lower", "rotation": []float64{90, 0, 0}}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Tip"}, check: func(t *testing.T, r result) {
+			// The lower bone pivots at z 2; bent 90° the tip lies 2.2 out along ±Y.
+			if w := vec(r.json["world_location"]); math.Abs(math.Abs(w[1])-2.2) > 0.01 || !near(w[2], 2) {
+				t.Errorf("tip did not follow the bone: %v", w)
+			}
+		}},
+		{tool: "blender_pose_bone", args: map[string]any{"armature": "LimbRig", "bone": "lower", "reset": true}},
+		{tool: "blender_set_parent", args: map[string]any{"child": "Tip", "parent": "LimbRig", "bone": "nope"}, wantErr: "nope"},
+		{tool: "blender_set_parent", args: map[string]any{"child": "Tip", "bone": "lower"}, wantErr: "bone needs parent"},
+		{tool: "blender_delete_object", args: map[string]any{"name": "Tip"}},
 		// The same limb, split along every edge (each face its own piece,
 		// as imported meshes often are).
 		{tool: "blender_duplicate_object", args: map[string]any{"name": "Limb", "new_name": "LimbSplit"}},

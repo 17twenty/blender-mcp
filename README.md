@@ -91,7 +91,8 @@ What it has, and where this server stands:
 | | ahujasid | this |
 |---|---|---|
 | Raw Python | prints only | prints, `_result` as JSON, traceback on error |
-| Seeing the scene | `look` | `viewport_capture`, `render`, `contact_sheet` |
+| Seeing the scene | `look` (views, frames) | `viewport_capture`, `render`, `contact_sheet` (views, frames) |
+| API lookup | – | `api_docs`, from the running Blender |
 | Poly Haven search and import | yes | yes (opt-in `assets` group) |
 | Sketchfab, Poly Pizza | yes | no |
 | Texture onto an object | replaces all its material slots; needs existing UVs | `polyhaven_import apply_to` replaces one slot and unwraps if needed |
@@ -305,7 +306,8 @@ Klaudia's tool search, pay neither up front.
   `export_selected_gltf`, `set_godot_custom_properties`,
   `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import` (`target_size` scales an asset to metres)
 - **See it**: `viewport_capture` (with shading and view angle), `render`, `contact_sheet` (labelled
-  front/right/top/three-quarter views in one image; works headless)
+  front/right/top/three-quarter views in one image, and `frames` to see an animation or turntable
+  as one sheet; works headless)
 - **Reference**: `compare_to_reference` (render from a camera and score it against a region of a
   reference image: outline overlap, colour error, which way to move, and a red/blue difference
   image) for iterating a model towards a turnaround sheet; `project_texture` (paint a material
@@ -314,7 +316,8 @@ Klaudia's tool search, pay neither up front.
   orthographic cameras, outline width at given heights); `inflate_silhouette` (a rounded,
   closed solid from an outline polygon or an image region, for hands, ears and leaves)
 - **Escape hatches**: `get`, `set`, `call_operator` (any data path or operator),
-  `execute_python`
+  `execute_python`, and `api_docs` to look up a type, property, enum value or operator argument
+  in the running Blender's own API (exact for its version, offline) before guessing one
 - **Assets** (opt-in: `BLENDER_MCP_TOOLS=all,assets`): `polyhaven_search`, `polyhaven_import`.
   CC0 HDRIs become the world lighting, textures become PBR materials (`apply_to` puts one on an
   object, replacing a single slot and keeping the rest, and unwraps it if it has no UVs), models

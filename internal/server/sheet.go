@@ -16,10 +16,14 @@ import (
 
 type sheetIn struct {
 	Objects []string `json:"objects,omitempty" jsonschema:"what to frame; default every visible mesh"`
-	Views   []string `json:"views,omitempty" jsonschema:"FRONT, BACK, LEFT, RIGHT, TOP, BOTTOM (orthographic) and ISO (three-quarter perspective); default FRONT, RIGHT, TOP, ISO"`
+	Views   []string `json:"views,omitempty" jsonschema:"FRONT, BACK, LEFT, RIGHT, TOP, BOTTOM (orthographic) and ISO (three-quarter perspective); default FRONT, RIGHT, TOP, ISO, or just ISO with frames"`
+	Frames  []int    `json:"frames,omitempty" jsonschema:"animation frames to show, each in every view, e.g. [1, 12, 24, 36] for a walk cycle or a turntable; the framing covers the subject at all of them"`
 	Size    int      `json:"size,omitempty" jsonschema:"pixels per view (default 512)"`
 	Engine  string   `json:"engine,omitempty" jsonschema:"BLENDER_WORKBENCH (default: fast, solid colours) or BLENDER_EEVEE (lit materials, slower)"`
 }
+
+// maxSheetTiles bounds views x frames: each tile is a render.
+const maxSheetTiles = 36
 
 // sheetViews: the direction from the target to the camera, and the two
 // world axes the view's picture spans (for orthographic framing).
@@ -38,6 +42,51 @@ var sheetViews = map[string]struct {
 
 const sheetCam = "MCP Contact Sheet Camera"
 
+// sheetTile renders one view of the sheet with its camera.
+func (s *Server) sheetTile(ctx context.Context, req *mcp.CallToolRequest, cam, v string, center, ext vec3, radius float64, engine string) (imagecap.Tile, error) {
+	sv := sheetViews[v]
+	dir := sv.dir.unit()
+	data := map[string]any{"clip_start": radius * 0.01}
+	var dist float64
+	if v == "ISO" {
+		// 50 mm on a 36 mm sensor: a 39.6° field of view.
+		fov := 2 * math.Atan(18.0/50.0)
+		dist = radius / math.Sin(fov/2) * 1.1
+		data["type"], data["lens"] = "PERSP", 50.0
+	} else {
+		dist = radius * 3
+		data["type"] = "ORTHO"
+		data["ortho_scale"] = math.Max(math.Max(ext[sv.axes[0]], ext[sv.axes[1]])*1.15, 0.01)
+	}
+	data["clip_end"] = dist + radius*4
+	pos := center.add(dir.scale(dist))
+	rot, err := lookAtEuler(pos, center)
+	if err != nil {
+		return imagecap.Tile{}, err
+	}
+	steps := append([]bridge.Step{
+		bridge.Set(cam+".data", data),
+		bridge.Set(cam, map[string]any{"location": pos[:]}),
+	}, setRotation(cam, rot[:])...)
+	if _, err := s.batch(ctx, req, "", steps...); err != nil {
+		return imagecap.Tile{}, err
+	}
+	var out captureOut
+	if err := s.call(ctx, req, "render", renderIn{Camera: sheetCam, Engine: engine, ResolutionPercentage: 100}, &out); err != nil {
+		return imagecap.Tile{}, err
+	}
+	png, err := os.ReadFile(out.Path)
+	os.Remove(out.Path)
+	if err != nil {
+		return imagecap.Tile{}, err
+	}
+	label := strings.ToLower(v) + " (ortho)"
+	if v == "ISO" {
+		label = "three-quarter"
+	}
+	return imagecap.Tile{Label: label, PNG: png}, nil
+}
+
 func (s *Server) registerSheet() {
 	mcp.AddTool(s.ms, &mcp.Tool{
 		Name:        "blender_contact_sheet",
@@ -53,6 +102,9 @@ func (s *Server) contactSheet(ctx context.Context, req *mcp.CallToolRequest, in 
 	views := in.Views
 	if len(views) == 0 {
 		views = []string{"FRONT", "RIGHT", "TOP", "ISO"}
+		if len(in.Frames) > 0 {
+			views = []string{"ISO"}
+		}
 	}
 	for i, v := range views {
 		views[i] = strings.ToUpper(v)
@@ -60,20 +112,18 @@ func (s *Server) contactSheet(ctx context.Context, req *mcp.CallToolRequest, in 
 			return nil, fmt.Errorf("view %q: want FRONT, BACK, LEFT, RIGHT, TOP, BOTTOM or ISO", v)
 		}
 	}
+	if n := len(views) * max(len(in.Frames), 1); n > maxSheetTiles {
+		return nil, fmt.Errorf("%d views x %d frames is %d renders; at most %d in one sheet", len(views), len(in.Frames), n, maxSheetTiles)
+	}
 	size := in.Size
 	if size == 0 {
 		size = 512
+		if len(in.Frames) > 0 {
+			size = 320 // more tiles: keep the sheet a readable size
+		}
 	}
 	size = min(max(size, 64), 1024)
 	engine := strings.ToUpper(or(in.Engine, "BLENDER_WORKBENCH"))
-
-	lo, hi, err := s.worldBounds(ctx, req, in.Objects)
-	if err != nil {
-		return nil, err
-	}
-	center := lo.add(hi).scale(0.5)
-	ext := hi.sub(lo)
-	radius := math.Max(ext.len()/2, 0.01)
 
 	// Save what the renders change; put it back however this ends.
 	res, err := s.batch(ctx, req, "", bridge.Get(scenePath).Props(map[string]string{
@@ -81,6 +131,7 @@ func (s *Server) contactSheet(ctx context.Context, req *mcp.CallToolRequest, in 
 		"rx":     "render.resolution_x",
 		"ry":     "render.resolution_y",
 		"color":  "display.shading.color_type",
+		"frame":  "frame_current",
 	}))
 	if err != nil {
 		return nil, err
@@ -90,13 +141,43 @@ func (s *Server) contactSheet(ctx context.Context, req *mcp.CallToolRequest, in 
 		RX     int     `json:"rx"`
 		RY     int     `json:"ry"`
 		Color  string  `json:"color"`
+		Frame  int     `json:"frame"`
 	}](res[0])
 	if err != nil {
 		return nil, err
 	}
+	frames := in.Frames
+	if len(frames) == 0 {
+		frames = []int{saved.Frame}
+	}
+	// Frame the subject wherever it goes: bounds at one frame cut off a
+	// walk cycle's stride or a door's swing.
+	var lo, hi vec3
+	for i, f := range frames {
+		if len(in.Frames) > 0 {
+			if _, err := s.batch(ctx, req, "", bridge.Call(scenePath+".frame_set", f)); err != nil {
+				return nil, err
+			}
+		}
+		l, h, err := s.worldBounds(ctx, req, in.Objects)
+		if err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			lo, hi = l, h
+		}
+		for k := 0; k < 3; k++ {
+			lo[k], hi[k] = math.Min(lo[k], l[k]), math.Max(hi[k], h[k])
+		}
+	}
+	center := lo.add(hi).scale(0.5)
+	ext := hi.sub(lo)
+	radius := math.Max(ext.len()/2, 0.01)
+
 	defer func() {
 		restore := []bridge.Step{
 			bridge.Set(scenePath, map[string]any{"render.resolution_x": saved.RX, "render.resolution_y": saved.RY, "display.shading.color_type": saved.Color}),
+			bridge.Call(scenePath+".frame_set", saved.Frame),
 		}
 		if saved.Camera != nil {
 			restore = append(restore, bridge.Set(scenePath, map[string]any{"camera": bridge.Ref(bridge.Obj(*saved.Camera))}))
@@ -132,51 +213,24 @@ func (s *Server) contactSheet(ctx context.Context, req *mcp.CallToolRequest, in 
 	}
 
 	var tiles []imagecap.Tile
-	for i, v := range views {
-		sv := sheetViews[v]
-		dir := sv.dir.unit()
-		data := map[string]any{"clip_start": radius * 0.01}
-		var dist float64
-		if v == "ISO" {
-			// 50 mm on a 36 mm sensor: a 39.6° field of view.
-			fov := 2 * math.Atan(18.0/50.0)
-			dist = radius / math.Sin(fov/2) * 1.1
-			data["type"], data["lens"] = "PERSP", 50.0
-		} else {
-			dist = radius * 3
-			data["type"] = "ORTHO"
-			data["ortho_scale"] = math.Max(math.Max(ext[sv.axes[0]], ext[sv.axes[1]])*1.15, 0.01)
+	total := len(views) * len(frames)
+	for fi, f := range frames {
+		if len(in.Frames) > 0 {
+			if _, err := s.batch(ctx, req, "", bridge.Call(scenePath+".frame_set", f)); err != nil {
+				return nil, err
+			}
 		}
-		data["clip_end"] = dist + radius*4
-		pos := center.add(dir.scale(dist))
-		rot, err := lookAtEuler(pos, center)
-		if err != nil {
-			return nil, err
+		for vi, v := range views {
+			tile, err := s.sheetTile(ctx, req, cam, v, center, ext, radius, engine)
+			if err != nil {
+				return nil, err
+			}
+			if len(in.Frames) > 0 {
+				tile.Label += fmt.Sprintf(", frame %d", f)
+			}
+			tiles = append(tiles, tile)
+			s.progress(ctx, req, float64(fi*len(views)+vi+1), float64(total), tile.Label)
 		}
-		steps := append([]bridge.Step{
-			bridge.Set(cam+".data", data),
-			bridge.Set(cam, map[string]any{"location": pos[:]}),
-		}, setRotation(cam, rot[:])...)
-		if _, err := s.batch(ctx, req, "", steps...); err != nil {
-			return nil, err
-		}
-		var out captureOut
-		if err := s.call(ctx, req, "render", renderIn{Camera: sheetCam, Engine: engine, ResolutionPercentage: 100}, &out); err != nil {
-			return nil, err
-		}
-		png, err := os.ReadFile(out.Path)
-		os.Remove(out.Path)
-		if err != nil {
-			return nil, err
-		}
-		label := strings.ToLower(v)
-		if v != "ISO" {
-			label += " (ortho)"
-		} else {
-			label = "three-quarter"
-		}
-		tiles = append(tiles, imagecap.Tile{Label: label, PNG: png})
-		s.progress(ctx, req, float64(i+1), float64(len(views)), label)
 	}
 	sheet, err := imagecap.Sheet(tiles)
 	if err != nil {
@@ -186,8 +240,12 @@ func (s *Server) contactSheet(ctx context.Context, req *mcp.CallToolRequest, in 
 	if err != nil {
 		return nil, err
 	}
+	shown := strings.Join(views, ", ")
+	if len(in.Frames) > 0 {
+		shown += fmt.Sprintf(" at frames %v", in.Frames)
+	}
 	caption := fmt.Sprintf("contact sheet: %s (%dx%d); frames %.3g x %.3g x %.3g m centred on [%.3g, %.3g, %.3g]",
-		strings.Join(views, ", "), img.Width, img.Height, ext[0], ext[1], ext[2], center[0], center[1], center[2])
+		shown, img.Width, img.Height, ext[0], ext[1], ext[2], center[0], center[1], center[2])
 	return &mcp.CallToolResult{Content: []mcp.Content{
 		&mcp.TextContent{Text: caption},
 		&mcp.ImageContent{Data: img.Data, MIMEType: img.MIMEType},

@@ -727,6 +727,12 @@ func TestHeadlessIntegration(t *testing.T) {
 			}
 		}},
 		{tool: "blender_contact_sheet", args: map[string]any{"views": []string{"SIDEWAYS"}}, wantErr: "want FRONT"},
+		// API lookup: TestAPIDocs has the cases; here, one in the session.
+		{tool: "blender_api_docs", args: map[string]any{"query": "Object.location"}, check: func(t *testing.T, r result) {
+			if !strings.Contains(r.text, `"subtype":"TRANSLATION"`) {
+				t.Errorf("%s", r.text)
+			}
+		}},
 		{tool: "blender_viewport_capture", check: func(t *testing.T, r result) {
 			if r.image == nil || r.image.MIMEType != "image/png" {
 				t.Fatalf("no image: %s", r.text)

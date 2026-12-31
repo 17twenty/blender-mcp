@@ -31,6 +31,7 @@ one main-thread hop; each step is one of
   {"call": PATH, "args": [...], "kwargs": {...}}
   {"op": "mesh.primitive_cube_add", "kwargs": {...}, "context": {...}, "mode": "EDIT"}
   {"exec": CODE}
+  {"dir": PATH}                             public names on the object, sorted
 
 PATH is a bpy expression (`bpy.data.objects["Cube"].modifiers`), or `$N` for
 step N's result, optionally followed by more (`$0.data.vertices`). PROP is an
@@ -74,7 +75,7 @@ import traceback
 import bpy
 import mathutils
 
-PROTOCOL = 8
+PROTOCOL = 9
 DEFAULT_PORT = 9878
 READY_PREFIX = "BLENDER_MCP_READY"
 
@@ -712,6 +713,10 @@ def _run_step(step, results):
         return _nested(step, results)
     if "exec" in step:
         return _exec(step["exec"], results)
+    if "dir" in step:
+        # Public names on an object, for API lookup: bpy.types and each
+        # bpy.ops module are not collections, and paths have no builtins.
+        return sorted(n for n in dir(_resolve(step["dir"], results)) if not n.startswith("_"))
     raise ValueError(f"unknown step {sorted(step)}")
 
 
@@ -790,13 +795,13 @@ def cmd_batch(params, job):
             # one returned (leaving edit mode frees every EditBone), and
             # reading a freed struct returns garbage or crashes Blender.
             out.append(_to_json(r, depth))
-            stale = not ("get" in step or "list" in step or "array" in step or "nested" in step)
+            stale = not ("get" in step or "list" in step or "array" in step or "nested" in step or "dir" in step)
         except Exception as e:
             if isinstance(e, ExecError):
                 err = StepError(f"the Python code raised:\n{e}")
                 err.quiet = True
                 raise err from None
-            kind = next((k for k in ("get", "list", "set", "call", "op", "array", "nested", "exec") if k in step), "?")
+            kind = next((k for k in ("get", "list", "set", "call", "op", "array", "nested", "exec", "dir") if k in step), "?")
             what = "code" if kind == "exec" else step.get(kind)
             raise StepError(f"step {i} ({kind} {what}): {type(e).__name__}: {e}") from e
     if params.get("undo") and not bpy.app.background:

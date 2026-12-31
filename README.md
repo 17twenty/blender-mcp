@@ -215,11 +215,11 @@ Workbench renders through the scene camera.
 | `BLENDER_MCP_FILE` |         | a `.blend` a headless Blender opens                                  |
 | `BLENDER_MCP_PYTHON` | `on`  | `off`: no `execute_python`, plain data paths only (see Security)     |
 | `BLENDER_MCP_READ_ONLY` | `0` | `1`: only tools that do not change the scene or disk                 |
-| `BLENDER_MCP_TOOLS` | `all` | `core`, or a comma list of groups: `scene`, `objects`, `mesh`, `modifiers`, `materials`, `nodes`, `camera`, `animation`, `io`, `capture`, `physics`, `shapes`, `checks`, `rigging`, `generic`; `assets` (Poly Haven) only when named |
+| `BLENDER_MCP_TOOLS` | `all` | `core`, or a comma list of groups: `scene`, `objects`, `mesh`, `modifiers`, `materials`, `nodes`, `camera`, `animation`, `io`, `capture`, `physics`, `shapes`, `checks`, `rigging`, `reference`, `generic`; `assets` (Poly Haven) only when named |
 
 Every tool's schema is sent with every request. All tools come to about
-45 KB (roughly 11k tokens); `core` (scene, objects, materials, camera, io,
-capture, generic) is about 27 KB. Clients that load tools on demand, such as
+54 KB (roughly 14k tokens); `core` (scene, objects, materials, camera, io,
+capture, generic) is about 28 KB. Clients that load tools on demand, such as
 Klaudia's tool search, pay neither up front.
 
 ## Tools
@@ -255,6 +255,9 @@ Klaudia's tool search, pay neither up front.
   `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import`
 - **See it**: `viewport_capture` (with shading and view angle), `render`, `contact_sheet` (labelled
   front/right/top/three-quarter views in one image; works headless)
+- **Reference**: `compare_to_reference` (render from a camera and score it against a region of a
+  reference image: outline overlap, colour error, which way to move, and a red/blue difference
+  image) for iterating a model towards a turnaround sheet
 - **Escape hatches**: `get`, `set`, `call_operator` (any data path or operator),
   `execute_python`
 - **Assets** (opt-in: `BLENDER_MCP_TOOLS=all,assets`): `polyhaven_search`, `polyhaven_import`.

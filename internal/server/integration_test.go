@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
 	"math"
 	"os"
@@ -88,6 +89,26 @@ func TestHeadlessIntegration(t *testing.T) {
 		return out
 	}
 	near := func(a, b float64) bool { return math.Abs(a-b) < 1e-3 }
+
+	// A blank reference for compare_to_reference: its first run's saved
+	// output then gives an exact reference of the scene to compare against.
+	blank := image.NewNRGBA(image.Rect(0, 0, 160, 120))
+	draw.Draw(blank, blank.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+	var blankPNG bytes.Buffer
+	if err := png.Encode(&blankPNG, blank); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "blank.png"), blankPNG.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmp := func(extra map[string]any) map[string]any {
+		args := map[string]any{"camera": "Cam", "engine": "BLENDER_WORKBENCH"}
+		for k, v := range extra {
+			args[k] = v
+		}
+		return args
+	}
+	var selfIoU float64
 
 	steps := []struct {
 		tool    string
@@ -704,6 +725,45 @@ func TestHeadlessIntegration(t *testing.T) {
 				t.Errorf("full-size render not kept: %v", err)
 			}
 		}},
+
+		// Compare to reference: against a blank sheet nothing matches, and
+		// the saved top half (the render over white) becomes a reference
+		// the scene matches exactly until Probe, a cube in front of
+		// everything else, moves.
+		{tool: "blender_create_object", args: map[string]any{"type": "cube", "name": "Probe", "location": []float64{0, -6, 2.5}, "size": 1}},
+		{tool: "blender_compare_to_reference", args: cmp(map[string]any{"reference": filepath.Join(dir, "blank.png"), "path": filepath.Join(dir, "cmp.png")}), check: func(t *testing.T, r result) {
+			if r.image == nil || num(r.json["iou"]) != 0 || num(r.json["render_px"]) == 0 || num(r.json["reference_px"]) != 0 {
+				t.Errorf("against a blank sheet want iou 0 and a rendered subject: %s", r.text)
+			}
+			if b := vec(r.json["background"]); len(b) != 3 || b[0] != 255 {
+				t.Errorf("backdrop should be guessed white from the edge: %v", b)
+			}
+		}},
+		{tool: "blender_compare_to_reference", args: cmp(map[string]any{"reference": filepath.Join(dir, "cmp.png"), "region": []int{0, 0, 160, 120}}), check: func(t *testing.T, r result) {
+			selfIoU = num(r.json["iou"])
+			if selfIoU < 0.98 || num(r.json["mae"]) > 3 {
+				t.Errorf("the scene against its own render: want iou ~1, mae ~0: %s", r.text)
+			}
+		}},
+		{tool: "blender_set_transform", args: map[string]any{"name": "Probe", "location": []float64{1, -6, 2.5}}},
+		{tool: "blender_compare_to_reference", args: cmp(map[string]any{"reference": filepath.Join(dir, "cmp.png"), "region": []int{0, 0, 160, 120}}), check: func(t *testing.T, r result) {
+			if num(r.json["iou"]) >= selfIoU-0.01 || num(r.json["extra_px"]) == 0 {
+				t.Errorf("moving Probe should cost overlap (was %v): %s", selfIoU, r.text)
+			}
+			if s := vec(r.json["centre_shift_px"]); len(s) != 2 || s[0] <= 0 {
+				t.Errorf("Probe moved +X (right of a camera at -Y), want a rightward shift: %v", s)
+			}
+		}},
+		{tool: "blender_delete_object", args: map[string]any{"name": "Probe"}},
+		// The comparisons rendered at 160x120 with a transparent film; the
+		// scene must be as set_render_settings left it.
+		{tool: "blender_get", args: map[string]any{"path": "bpy.context.scene.render", "props": []string{"resolution_x", "resolution_y", "film_transparent"}}, check: func(t *testing.T, r result) {
+			if r.json["resolution_x"] != 640.0 || r.json["resolution_y"] != 360.0 || r.json["film_transparent"] != false {
+				t.Errorf("compare_to_reference left the render settings changed: %s", r.text)
+			}
+		}},
+		{tool: "blender_compare_to_reference", args: cmp(map[string]any{"reference": filepath.Join(dir, "cmp.png"), "region": []int{100, 0, 160, 120}}), wantErr: "outside the 160x240 image"},
+		{tool: "blender_compare_to_reference", args: cmp(map[string]any{"reference": filepath.Join(dir, "nope.png")}), wantErr: "no such file"},
 
 		// Export, import, save
 		{tool: "blender_export_gltf", args: map[string]any{"path": filepath.Join(dir, "out", "scene.glb")}, check: func(t *testing.T, r result) {

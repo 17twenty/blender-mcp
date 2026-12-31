@@ -47,18 +47,38 @@ func (e Ellipsoid) level(p Vec, pad float64) float64 {
 
 // pushOut moves p onto the surface of the ellipsoid grown by pad if it is
 // inside, and returns the surface normal there (zero if p was outside).
+// It pushes along the surface normal (Newton steps on the level), not along
+// the ray from the centre: on a wide, flat shoulder ellipsoid the ray threw
+// a strand falling onto it 10 cm outward instead of lifting it onto it.
 func (e Ellipsoid) pushOut(p Vec, pad float64) (Vec, Vec) {
-	l := e.level(p, pad)
-	if l >= 1 || l < 1e-9 {
+	if e.level(p, pad) >= 1 {
 		return p, Vec{}
 	}
-	q := e.Center.add(p.sub(e.Center).mul(1 / l))
-	var n Vec
-	for i := range 3 {
-		r := e.Radii[i] + pad
-		n[i] = (q[i] - e.Center[i]) / (r * r)
+	r := Vec{e.Radii[0] + pad, e.Radii[1] + pad, e.Radii[2] + pad}
+	grad := func(q Vec) Vec {
+		var g Vec
+		for i := range 3 {
+			g[i] = 2 * (q[i] - e.Center[i]) / (r[i] * r[i])
+		}
+		return g
 	}
-	return q, n.norm()
+	q := p
+	for range 8 {
+		f := e.level(q, pad)
+		f = f*f - 1
+		if f >= -1e-9 {
+			break
+		}
+		g := grad(q)
+		gg := g.dot(g)
+		if gg < 1e-12 {
+			// At the centre: no normal to follow, fall back to straight up.
+			q = e.Center.add(Vec{0, 0, r[2]})
+			break
+		}
+		q = q.sub(g.mul(f / gg))
+	}
+	return q, grad(q).norm()
 }
 
 // surface returns the point at azimuth th (0 faces -Y, positive toward +X)
@@ -94,6 +114,7 @@ type Params struct {
 	Clumps       int     `json:"clumps,omitempty" jsonschema:"number of clump guides"`
 	Clump        float64 `json:"clump,omitempty" jsonschema:"0..1, how strongly tips pull to their clump guide"`
 	Frizz        float64 `json:"frizz,omitempty" jsonschema:"amplitude of waviness toward the tips"`
+	Split        float64 `json:"split,omitempty" jsonschema:"0..1, on body colliders push strands rooted behind the head's centre down the back and the rest down the front, instead of out along the shoulders"`
 	// Colliders keep strands out of the neck, shoulders and back.
 	Colliders []Ellipsoid `json:"colliders,omitempty" jsonschema:"ellipsoids the strands drape over: neck, shoulders, upper back"`
 	Seed      uint64      `json:"seed,omitempty"`
@@ -170,12 +191,27 @@ func (p Params) roots(rng *rand.Rand, n int) []root {
 			continue
 		}
 		front := pos[1] < p.Skull.Center[1]
+		if p.insideCollider(pos) {
+			// No hair grows on the ears or face. A root under the ear
+			// collider was shoved out sideways on its first step, and the
+			// strand stood 7 cm off the side of the head.
+			continue
+		}
 		if front && p.PartWidth > 0 && math.Abs(pos[0]-p.PartX) < p.PartWidth/2 {
 			continue
 		}
 		out = append(out, root{pos, nrm, th})
 	}
 	return out
+}
+
+func (p Params) insideCollider(q Vec) bool {
+	for _, c := range p.Colliders {
+		if c.level(q, 0) < 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // comb is the direction a root's strand leaves the scalp: away from the
@@ -222,18 +258,45 @@ func (p Params) path(r root, off, length float64, frizzPhase [4]float64) []Vec {
 	pts[0] = r.pos.add(r.normal.mul(off * 0.25))
 	dir := p.comb(r)
 	pull := 0.05 + 0.4*p.Gravity
+	// A strand's side of the body: behind the head's centre it falls down
+	// the back, in front of it down the chest, never along the shoulder.
+	split := Vec{0, 1, 0}
+	if r.pos[1] < p.Skull.Center[1] {
+		split = Vec{0, -1, 0}
+	}
+	touching := false
 	for i := 1; i < n; i++ {
 		dir = dir.mul(1 - pull).add(Vec{0, 0, -pull}).norm()
-		next, _ := p.collide(pts[i-1].add(dir.mul(step)), off)
+		next, hit0 := p.collide(pts[i-1].add(dir.mul(step)), off)
 		// Follow the leader: keep each segment its length after collision.
 		next = pts[i-1].add(next.sub(pts[i-1]).norm().mul(step))
 		next, hit := p.collide(next, off)
+		if hit == (Vec{}) {
+			// The first push is the real contact: the follow-the-leader
+			// step usually lifts the point clear again, and reading only
+			// the second left every slide, split and snap below unfired.
+			hit = hit0
+		}
 		dir = next.sub(pts[i-1]).norm()
 		// Slide along what it touched instead of carrying the push outward,
 		// so hair drapes over shoulders rather than flaring off them.
 		if d := dir.dot(hit); d > 0 {
 			dir = dir.sub(hit.mul(d)).norm()
 		}
+		below := next[2] < p.Skull.Center[2]
+		switch {
+		case hit != (Vec{}) && p.Split > 0 && below:
+			// On a body collider the slope runs out along the shoulder;
+			// trade that sideways slide for this strand's side, so it falls
+			// off the front or back edge instead.
+			dir = Vec{dir[0] * (1 - p.Split), dir[1], dir[2]}.add(split.mul(p.Split)).norm()
+		case hit == (Vec{}) && touching && below:
+			// Off the edge of whatever it lay on: a hanging strand falls
+			// from its last contact instead of keeping the sideways slide.
+			// Carried on, a strand passing over the ears ended 4 cm out.
+			dir = dir.lerp(Vec{0, 0, -1}, 0.8).norm()
+		}
+		touching = hit != (Vec{})
 		pts[i] = next
 	}
 	if p.Frizz > 0 {

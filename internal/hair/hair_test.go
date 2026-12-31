@@ -128,6 +128,61 @@ func TestBackCombsDown(t *testing.T) {
 	}
 }
 
+// widthAt is the X extent of vertices within 5 mm of height z.
+func widthAt(g Groom, z float64) float64 {
+	lo, hi := math.Inf(1), math.Inf(-1)
+	for _, v := range g.Verts {
+		if math.Abs(v[2]-z) < 0.005 {
+			lo, hi = math.Min(lo, v[0]), math.Max(hi, v[0])
+		}
+	}
+	return hi - lo
+}
+
+// The ears: no root grows inside a collider, and strands passing over one
+// fall from it instead of carrying its sideways push. Both bugs together
+// stood the hair 7 cm off each side of the head.
+func TestEarsDoNotFlare(t *testing.T) {
+	p := head()
+	p.Clump, p.Frizz = 0, 0
+	ear := Ellipsoid{Center: Vec{0.078, 0.006, 1.468}, Radii: Vec{0.02, 0.03, 0.036}}
+	p.Colliders = []Ellipsoid{ear, {Center: Vec{-0.078, 0.006, 1.468}, Radii: ear.Radii}}
+	g, err := Generate(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for s := 0; s < g.Strands; s++ {
+		r := g.Verts[s*p.Segments*2].lerp(g.Verts[s*p.Segments*2+1], 0.5)
+		if ear.level(r, 0) < 1 || p.Colliders[1].level(r, 0) < 1 {
+			t.Fatalf("strand %d rooted inside an ear at %v", s, r)
+		}
+	}
+	// Covered ears bulge the hair by about the ears' thickness, no more.
+	limit := 2*(ear.Center[0]+ear.Radii[0]+p.Volume) + 0.02
+	if w := widthAt(g, ear.Center[2]-0.01); w > limit {
+		t.Errorf("hair %.3f wide over the ears, want at most %.3f", w, limit)
+	}
+}
+
+// Split sends hair off the front and back of the shoulders rather than
+// out along them, so it stays inside the shoulder width.
+func TestSplitFallsFrontAndBack(t *testing.T) {
+	p := head()
+	p.Length, p.Clump, p.Frizz = 0.5, 0, 0
+	back := Ellipsoid{Center: Vec{0, 0.012, 1.15}, Radii: Vec{0.205, 0.112, 0.175}}
+	p.Colliders = []Ellipsoid{back}
+	slid, _ := Generate(p)
+	p.Split = 0.6
+	split, _ := Generate(p)
+	ws, wp := widthAt(slid, 1.20), widthAt(split, 1.20)
+	if wp >= ws-0.03 {
+		t.Errorf("split should keep hair narrower over the shoulders: %.3f split vs %.3f", wp, ws)
+	}
+	if wp > 0.30 {
+		t.Errorf("split hair %.3f wide at the shoulders, want within 0.30", wp)
+	}
+}
+
 func TestDeterministicAndErrors(t *testing.T) {
 	a, _ := Generate(head())
 	b, _ := Generate(head())

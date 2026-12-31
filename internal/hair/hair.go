@@ -1,0 +1,298 @@
+// Package hair grows a mesh groom: tapered ribbon strands rooted on a skull
+// ellipsoid, combed away from a parting, falling under gravity, clumped and
+// kept out of the head and body by ellipsoid colliders. It is the maths a
+// character build would otherwise have to do outside the server and send
+// as raw vertices.
+package hair
+
+import (
+	"fmt"
+	"math"
+	"math/rand/v2"
+)
+
+type Vec [3]float64
+
+func (a Vec) add(b Vec) Vec             { return Vec{a[0] + b[0], a[1] + b[1], a[2] + b[2]} }
+func (a Vec) sub(b Vec) Vec             { return Vec{a[0] - b[0], a[1] - b[1], a[2] - b[2]} }
+func (a Vec) mul(k float64) Vec         { return Vec{a[0] * k, a[1] * k, a[2] * k} }
+func (a Vec) dot(b Vec) float64         { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2] }
+func (a Vec) len() float64              { return math.Sqrt(a.dot(a)) }
+func (a Vec) lerp(b Vec, t float64) Vec { return a.add(b.sub(a).mul(t)) }
+func (a Vec) cross(b Vec) Vec {
+	return Vec{a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]}
+}
+func (a Vec) norm() Vec {
+	if l := a.len(); l > 1e-12 {
+		return a.mul(1 / l)
+	}
+	return Vec{0, 0, 1}
+}
+
+// Ellipsoid is an axis-aligned ellipsoid: the skull, or a body collider.
+type Ellipsoid struct {
+	Center Vec `json:"center" jsonschema:"[x, y, z]"`
+	Radii  Vec `json:"radii" jsonschema:"half-sizes along X, Y, Z"`
+}
+
+// inside reports the ellipsoid's normalised radius at p (below 1 is inside).
+func (e Ellipsoid) level(p Vec, pad float64) float64 {
+	var s float64
+	for i := range 3 {
+		d := (p[i] - e.Center[i]) / (e.Radii[i] + pad)
+		s += d * d
+	}
+	return math.Sqrt(s)
+}
+
+// pushOut moves p onto the surface of the ellipsoid grown by pad if it is inside.
+func (e Ellipsoid) pushOut(p Vec, pad float64) Vec {
+	l := e.level(p, pad)
+	if l >= 1 || l < 1e-9 {
+		return p
+	}
+	return e.Center.add(p.sub(e.Center).mul(1 / l))
+}
+
+// surface returns the point at azimuth th (0 faces -Y, positive toward +X)
+// and elevation el (0 at the equator, pi/2 at the top), with its normal.
+func (e Ellipsoid) surface(th, el float64) (Vec, Vec) {
+	u := Vec{math.Sin(th) * math.Cos(el), -math.Cos(th) * math.Cos(el), math.Sin(el)}
+	p := Vec{e.Center[0] + e.Radii[0]*u[0], e.Center[1] + e.Radii[1]*u[1], e.Center[2] + e.Radii[2]*u[2]}
+	n := Vec{u[0] / e.Radii[0], u[1] / e.Radii[1], u[2] / e.Radii[2]}.norm()
+	return p, n
+}
+
+// Params describes the groom. Lengths are metres, world space.
+type Params struct {
+	Skull Ellipsoid `json:"skull" jsonschema:"ellipsoid fitted to the skull: roots sit on it and strands stay outside it"`
+	// Hairline heights (world Z): roots grow above them, blended by azimuth
+	// from the forehead through the temples to the nape.
+	FrontZ float64 `json:"front_z" jsonschema:"hairline height at the forehead"`
+	SideZ  float64 `json:"side_z" jsonschema:"hairline height at the temples"`
+	BackZ  float64 `json:"back_z" jsonschema:"hairline height at the nape"`
+	// Parting: strands comb away from the plane x = PartX on the front half
+	// of the head; no roots within PartWidth/2 of it.
+	PartX     float64 `json:"part_x,omitempty" jsonschema:"X of the parting (0 = centre part); front strands comb away from it"`
+	PartWidth float64 `json:"part_width,omitempty" jsonschema:"bare width of the parting line on the front half of the head"`
+
+	Count        int     `json:"count,omitempty" jsonschema:"number of strands (default 4000, max 200000)"`
+	Segments     int     `json:"segments,omitempty" jsonschema:"points along each strand, 3..128 (default 16)"`
+	Length       float64 `json:"length" jsonschema:"strand length, root to tip"`
+	LengthJitter float64 `json:"length_jitter,omitempty" jsonschema:"random length variation as a fraction, e.g. 0.15"`
+	Width        float64 `json:"width,omitempty" jsonschema:"ribbon width at the root (default 0.0012); each strand varies ±30%"`
+	Taper        float64 `json:"taper,omitempty" jsonschema:"tip width as a fraction of the root width (default 0.2)"`
+	Volume       float64 `json:"volume,omitempty" jsonschema:"how far strands may lift off the scalp, for body"`
+	Gravity      float64 `json:"gravity,omitempty" jsonschema:"0..1, how quickly strands turn downward (default 0.5)"`
+	Clumps       int     `json:"clumps,omitempty" jsonschema:"number of clump guides"`
+	Clump        float64 `json:"clump,omitempty" jsonschema:"0..1, how strongly tips pull to their clump guide"`
+	Frizz        float64 `json:"frizz,omitempty" jsonschema:"amplitude of waviness toward the tips"`
+	// Colliders keep strands out of the neck, shoulders and back.
+	Colliders []Ellipsoid `json:"colliders,omitempty" jsonschema:"ellipsoids the strands drape over: neck, shoulders, upper back"`
+	Seed      uint64      `json:"seed,omitempty"`
+}
+
+// Groom is the generated mesh. Each strand is a ribbon of 2*Segments
+// vertices; RootTip runs 0 at the root to 1 at the tip and Strand is one
+// random value per strand, both per vertex, for shading.
+type Groom struct {
+	Verts   []Vec
+	Faces   [][4]int
+	RootTip []float32
+	Strand  []float32
+	Strands int
+}
+
+func (p *Params) defaults() error {
+	if p.Skull.Radii[0] <= 0 || p.Skull.Radii[1] <= 0 || p.Skull.Radii[2] <= 0 {
+		return fmt.Errorf("skull radii must all be positive, got %v", p.Skull.Radii)
+	}
+	if p.Count <= 0 {
+		p.Count = 4000
+	}
+	if p.Count > 200000 {
+		return fmt.Errorf("count %d is over the 200000 strand limit", p.Count)
+	}
+	if p.Segments == 0 {
+		p.Segments = 16
+	}
+	if p.Segments < 3 || p.Segments > 128 {
+		return fmt.Errorf("segments must be 3..128, got %d", p.Segments)
+	}
+	if p.Length <= 0 {
+		return fmt.Errorf("length must be positive")
+	}
+	if p.Width <= 0 {
+		p.Width = 0.0012
+	}
+	if p.Taper == 0 {
+		p.Taper = 0.2
+	}
+	if p.Gravity == 0 {
+		p.Gravity = 0.5
+	}
+	return nil
+}
+
+// hairlineZ blends the hairline heights by azimuth (0 = forehead, pi = nape).
+func (p Params) hairlineZ(th float64) float64 {
+	a := math.Abs(math.Remainder(th, 2*math.Pi)) / math.Pi // 0 front .. 1 back
+	if a < 0.5 {
+		return p.FrontZ + (p.SideZ-p.FrontZ)*smooth(a/0.5)
+	}
+	return p.SideZ + (p.BackZ-p.SideZ)*smooth((a-0.5)/0.5)
+}
+
+func smooth(t float64) float64 { return t * t * (3 - 2*t) }
+
+type root struct {
+	pos, normal Vec
+	th          float64
+}
+
+// roots scatters n roots uniformly by area over the skull above the hairline.
+func (p Params) roots(rng *rand.Rand, n int) []root {
+	out := make([]root, 0, n)
+	for tries := 0; len(out) < n && tries < n*200; tries++ {
+		// Uniform on the sphere, then mapped onto the ellipsoid.
+		z := rng.Float64()*2 - 1
+		th := rng.Float64()*2*math.Pi - math.Pi
+		el := math.Asin(z)
+		pos, nrm := p.Skull.surface(th, el)
+		if pos[2] < p.hairlineZ(th) {
+			continue
+		}
+		front := pos[1] < p.Skull.Center[1]
+		if front && p.PartWidth > 0 && math.Abs(pos[0]-p.PartX) < p.PartWidth/2 {
+			continue
+		}
+		out = append(out, root{pos, nrm, th})
+	}
+	return out
+}
+
+// comb is the direction a root's strand leaves the scalp: away from the
+// parting at the front, outward round the back, tilted down, along the scalp.
+func (p Params) comb(r root) Vec {
+	side := 1.0
+	if r.pos[0] < p.PartX {
+		side = -1
+	}
+	radial := Vec{r.pos[0] - p.Skull.Center[0], r.pos[1] - p.Skull.Center[1], 0}.norm()
+	a := math.Max(0, math.Cos(r.th)) // 1 at the forehead
+	dir := Vec{side, 0, 0}.mul(a).add(radial.mul(1 - a)).norm().add(Vec{0, 0, -0.35})
+	// Lie along the scalp: drop the normal component, keep a little lift.
+	dir = dir.sub(r.normal.mul(dir.dot(r.normal))).add(r.normal.mul(0.12))
+	return dir.norm()
+}
+
+func (p Params) collide(q Vec, off float64) Vec {
+	for range 2 {
+		q = p.Skull.pushOut(q, off)
+		for _, c := range p.Colliders {
+			q = c.pushOut(q, off*0.5)
+		}
+	}
+	return q
+}
+
+// path grows one strand from r with layer offset off and length length.
+func (p Params) path(r root, off, length float64, frizzPhase [4]float64) []Vec {
+	n := p.Segments
+	step := length / float64(n-1)
+	pts := make([]Vec, n)
+	pts[0] = r.pos.add(r.normal.mul(off * 0.25))
+	dir := p.comb(r)
+	pull := 0.05 + 0.4*p.Gravity
+	for i := 1; i < n; i++ {
+		dir = dir.mul(1 - pull).add(Vec{0, 0, -pull}).norm()
+		next := pts[i-1].add(dir.mul(step))
+		next = p.collide(next, off)
+		// Follow the leader: keep each segment its length after collision.
+		next = pts[i-1].add(next.sub(pts[i-1]).norm().mul(step))
+		next = p.collide(next, off)
+		dir = next.sub(pts[i-1]).norm()
+		pts[i] = next
+	}
+	if p.Frizz > 0 {
+		for i := range pts {
+			t := float64(i) / float64(n-1)
+			k := p.Frizz * t * t
+			s := t * length * 40
+			pts[i] = pts[i].add(Vec{math.Sin(s+frizzPhase[0]) * k, math.Sin(s*1.3+frizzPhase[1]) * k, math.Sin(s*0.7+frizzPhase[2]) * k * 0.5})
+		}
+	}
+	return pts
+}
+
+// Generate grows the groom.
+func Generate(p Params) (Groom, error) {
+	if err := p.defaults(); err != nil {
+		return Groom{}, err
+	}
+	rng := rand.New(rand.NewPCG(p.Seed, 0x5eed))
+	rs := p.roots(rng, p.Count)
+	if len(rs) == 0 {
+		return Groom{}, fmt.Errorf("no roots: the hairline (front %.3f, side %.3f, back %.3f) is above the skull (top %.3f)",
+			p.FrontZ, p.SideZ, p.BackZ, p.Skull.Center[2]+p.Skull.Radii[2])
+	}
+	phase := func() [4]float64 {
+		return [4]float64{rng.Float64() * 6.28, rng.Float64() * 6.28, rng.Float64() * 6.28, 0}
+	}
+	type guide struct {
+		r   root
+		pts []Vec
+	}
+	var guides []guide
+	if p.Clumps > 0 && p.Clump > 0 {
+		for _, r := range p.roots(rng, p.Clumps) {
+			guides = append(guides, guide{r, p.path(r, p.Volume*0.5, p.Length, [4]float64{})})
+		}
+	}
+	var g Groom
+	n := p.Segments
+	for _, r := range rs {
+		off := p.Volume * math.Pow(rng.Float64(), 0.7)
+		length := p.Length * (1 + p.LengthJitter*(rng.Float64()*2-1))
+		pts := p.path(r, off, length, phase())
+		if len(guides) > 0 {
+			best, bd := -1, math.Inf(1)
+			for i, gd := range guides {
+				if d := gd.r.pos.sub(r.pos).len(); d < bd {
+					best, bd = i, d
+				}
+			}
+			gp := guides[best].pts
+			for i := range pts {
+				t := float64(i) / float64(n-1)
+				target := gp[min(i, len(gp)-1)].add(r.pos.sub(guides[best].r.pos).mul(1 - t))
+				pts[i] = p.collide(pts[i].lerp(target, p.Clump*t*t), off)
+			}
+		}
+		base := len(g.Verts)
+		sv := float32(rng.Float64())
+		w := p.Width * (0.7 + 0.6*rng.Float64())
+		for i, q := range pts {
+			t := float64(i) / float64(n-1)
+			tan := pts[min(i+1, n-1)].sub(pts[max(i-1, 0)]).norm()
+			// Face the ribbon outward: from the skull centre above it,
+			// from the body's vertical axis below.
+			axis := p.Skull.Center
+			if q[2] < axis[2] {
+				axis[2] = q[2]
+			}
+			out := q.sub(axis).norm()
+			side := tan.cross(out).norm()
+			half := w / 2 * (1 - (1-p.Taper)*math.Pow(t, 1.5))
+			g.Verts = append(g.Verts, q.sub(side.mul(half)), q.add(side.mul(half)))
+			g.RootTip = append(g.RootTip, float32(t), float32(t))
+			g.Strand = append(g.Strand, sv, sv)
+		}
+		for i := 0; i < n-1; i++ {
+			a := base + 2*i
+			g.Faces = append(g.Faces, [4]int{a, a + 1, a + 3, a + 2})
+		}
+		g.Strands++
+	}
+	return g, nil
+}

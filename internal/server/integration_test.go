@@ -454,6 +454,35 @@ func TestHeadlessIntegration(t *testing.T) {
 			}
 		}},
 		{tool: "blender_remove_modifier", args: map[string]any{"object": "Torso", "modifier": "Smooth"}},
+		// A groom grown on a skull: every strand a ribbon of 2×segments
+		// vertices, carrying root-to-tip and per-strand attributes, hanging
+		// below the crown and never inside the skull.
+		{tool: "blender_create_material", args: map[string]any{"name": "HairMat", "color": []float64{0.2, 0.12, 0.06}}},
+		{tool: "blender_hair_strands", args: map[string]any{"name": "Groom", "material": "HairMat", "count": 60, "segments": 8, "length": 0.3,
+			"skull":   map[string]any{"center": []float64{20, 0, 1.5}, "radii": []float64{0.08, 0.1, 0.09}},
+			"front_z": 1.55, "side_z": 1.49, "back_z": 1.45, "part_width": 0.004, "clumps": 6, "clump": 0.3, "seed": 3}, check: func(t *testing.T, r result) {
+			if num(r.json["strands"]) != 60 || num(r.json["vertices"]) != 60*8*2 || num(r.json["faces"]) != 60*7 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["Groom"].data.attributes["hair_root_tip"]`, "props": []string{"data_type", "domain"}}, check: func(t *testing.T, r result) {
+			if r.json["data_type"] != "FLOAT" || r.json["domain"] != "POINT" {
+				t.Errorf("hair_root_tip attribute: %s", r.text)
+			}
+		}},
+		{tool: "blender_measure", args: map[string]any{"objects": []string{"Groom"}, "heights": []float64{1.5}}, check: func(t *testing.T, r result) {
+			mn, mx := vec(r.json["min"]), vec(r.json["max"])
+			if mx[2] > 1.5+0.09+0.01 || mn[2] > 1.40 {
+				t.Errorf("groom z %.3f..%.3f: want it to start at the crown and hang below the skull", mn[2], mx[2])
+			}
+			cuts, _ := r.json["cuts"].([]any)
+			if len(cuts) != 1 || num(cuts[0].(map[string]any)["width"]) < 0.16 {
+				t.Errorf("at the skull's equator the hair should be wider than the skull: %s", r.text)
+			}
+		}},
+		{tool: "blender_hair_strands", args: map[string]any{"name": "Bad", "length": 0.3,
+			"skull": map[string]any{"center": []float64{20, 0, 1.5}, "radii": []float64{0.08, 0.1, 0.09}}, "front_z": 3, "side_z": 3, "back_z": 3}, wantErr: "no roots"},
+		{tool: "blender_delete_object", args: map[string]any{"name": "Groom"}},
 		{tool: "blender_mesh_check", args: map[string]any{"object": "Torso"}, check: func(t *testing.T, r result) {
 			if r.json["clean"] != true || num(r.json["inward_faces"]) != 0 {
 				t.Errorf("a capped loft should be a clean closed solid facing out: %s", r.text)

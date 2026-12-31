@@ -379,6 +379,29 @@ func TestHeadlessIntegration(t *testing.T) {
 		{tool: "blender_separate", args: map[string]any{"object": "Duo", "materials": []string{"Unobtainium"}}, wantErr: `no material "Unobtainium"`},
 
 		// Text
+		// Loft: a capped torso from superellipse rings, listed shoulders
+		// down (the reverse of the stacking axis) to prove the faces still
+		// point out, then checked by Blender's own mesh analysis.
+		{tool: "blender_loft", args: map[string]any{
+			"name": "Torso", "segments": 48, "cap_start": true, "cap_end": true, "smooth": true,
+			"rings": []map[string]any{
+				{"center": []float64{-14, 0, 1.4}, "width": 0.36, "depth": 0.2, "squareness": 3},
+				{"center": []float64{-14, 0, 1.1}, "width": 0.28, "depth": 0.18, "squareness": 2.5},
+				{"center": []float64{-14, 0, 0.9}, "width": 0.34, "depth": 0.22, "squareness": 3},
+			},
+		}, check: func(t *testing.T, r result) {
+			if d := vec(r.json["dimensions"]); math.Abs(d[0]-0.36) > 1e-3 || math.Abs(d[1]-0.22) > 1e-3 || math.Abs(d[2]-0.5) > 1e-3 {
+				t.Errorf("torso dimensions %v, want [0.36 0.22 0.5]", d)
+			}
+		}},
+		{tool: "blender_mesh_check", args: map[string]any{"object": "Torso"}, check: func(t *testing.T, r result) {
+			if r.json["clean"] != true || num(r.json["inward_faces"]) != 0 {
+				t.Errorf("a capped loft should be a clean closed solid facing out: %s", r.text)
+			}
+		}},
+		{tool: "blender_loft", args: map[string]any{"name": "Sheet", "open": true, "rings": []map[string]any{{"center": []float64{0, 0, 0}}}}, wantErr: "at least 2 rings"},
+		{tool: "blender_delete_object", args: map[string]any{"name": "Torso"}},
+
 		// Checks: a cube built inside out with a seam (a duplicated
 		// corner) and a stray vertex, checked, repaired, checked again.
 		{tool: "blender_create_mesh", args: map[string]any{

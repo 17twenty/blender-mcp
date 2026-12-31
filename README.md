@@ -231,7 +231,8 @@ Klaudia's tool search, pay neither up front.
   `duplicate_object`, `set_transform`, `set_name`, `set_parent`, `select_objects`,
   `join_objects`, `apply_transform`, `set_origin`, `shade`, `set_visibility`,
   `create_collection`, `move_to_collection`
-- **Mesh**: `edit_mesh` (any `mesh.*` operator in edit mode), `uv_unwrap`, `boolean`
+- **Mesh**: `edit_mesh` (any `mesh.*` operator in edit mode), `uv_unwrap`, `boolean`,
+  `loft` (skin cross-sections into torsos, limbs and hulls; superellipse or point rings)
 - **Modifiers**: `add_modifier`, `set_modifier`, `get_modifier`, `apply_modifier`, `remove_modifier`
 - **Materials**: `create_material`, `assign_material`, `set_material_color`,
   `set_material_pbr`, `list_materials`, `add_texture`

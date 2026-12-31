@@ -199,36 +199,7 @@ func (s *Server) registerObjects() {
 		if in.Name == "" || len(in.Vertices) == 0 {
 			return nil, fmt.Errorf("name and vertices are required")
 		}
-		edges, faces := in.Edges, in.Faces
-		if edges == nil {
-			edges = [][]int{}
-		}
-		if faces == nil {
-			faces = [][]int{}
-		}
-		steps := []bridge.Step{
-			bridge.Call("bpy.data.meshes.new", in.Name),
-			bridge.Call("$0.from_pydata", in.Vertices, edges, faces),
-			bridge.Call("$0.validate"),
-			bridge.Call("bpy.data.objects.new", in.Name, bridge.Ref("$0")),
-			bridge.Call("bpy.context.collection.objects.link", bridge.Ref("$3")),
-		}
-		if in.Location != nil {
-			steps = append(steps, bridge.Set("$3", map[string]any{"location": in.Location}))
-		}
-		if in.Smooth {
-			steps = append(steps, bridge.Call("$0.shade_smooth"))
-		}
-		steps = append(steps, bridge.Get("$3", "name"))
-		res, err := s.batch(ctx, req, "create mesh", steps...)
-		if err != nil {
-			return nil, err
-		}
-		name, err := nameOf(res[len(res)-1])
-		if err != nil {
-			return nil, err
-		}
-		return s.objectInfo(ctx, req, name)
+		return s.buildMesh(ctx, req, "create mesh", in)
 	})
 
 	add(s, &mcp.Tool{

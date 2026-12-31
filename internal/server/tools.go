@@ -73,7 +73,7 @@ var Groups = []struct {
 }{
 	{"scene", (*Server).registerScene, false},
 	{"objects", (*Server).registerObjects, false},
-	{"mesh", (*Server).registerMesh, false},
+	{"mesh", func(s *Server) { s.registerMesh(); s.registerLoft() }, false},
 	{"modifiers", (*Server).registerModifiers, false},
 	{"materials", (*Server).registerMaterials, false},
 	{"nodes", (*Server).registerNodes, false},

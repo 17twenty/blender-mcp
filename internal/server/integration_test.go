@@ -318,6 +318,19 @@ func TestHeadlessIntegration(t *testing.T) {
 		{tool: "blender_create_object", args: map[string]any{"type": "CYLINDER", "name": "Lens", "location": []float64{-6, -1.2, 1}, "rotation": []float64{90, 0, 0}, "size": 0.5}},
 		{tool: "blender_assign_material", args: map[string]any{"object": "Lens", "material": "Steel"}},
 		{tool: "blender_join_objects", args: map[string]any{"objects": []string{"Lens"}, "into": "Body"}},
+		// `into` listed in `objects` too used to crash Blender outright
+		// (the object was selected twice); it must just merge.
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "JoinA", "location": []float64{-9, 0, 1}}},
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "JoinB", "location": []float64{-9, 2, 1}}},
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "JoinC", "location": []float64{-9, 4, 1}}},
+		{tool: "blender_join_objects", args: map[string]any{"objects": []string{"JoinA", "JoinB", "JoinC"}, "into": "JoinA"}, check: func(t *testing.T, r result) {
+			// Three cubes in a row along Y: the merged mesh spans all of them.
+			if d := vec(r.json["dimensions"]); d[1] < 2.5*d[0] {
+				t.Errorf("joined dimensions %v, want three cubes spanning Y", d)
+			}
+		}},
+		{tool: "blender_join_objects", args: map[string]any{"objects": []string{"JoinA"}, "into": "JoinA"}, wantErr: "nothing to join"},
+		{tool: "blender_delete_object", args: map[string]any{"name": "JoinA"}},
 		{tool: "blender_separate", args: map[string]any{"object": "Body", "by": "MATERIAL"}, check: func(t *testing.T, r result) {
 			// Blender decides which part keeps the original object; the
 			// other is named for its material.

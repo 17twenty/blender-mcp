@@ -82,3 +82,33 @@ func TestPy(t *testing.T) {
 		}
 	}
 }
+
+// TestSelectionDedupes guards the join_objects crash: an object listed twice
+// in selected_objects made object.join kill Blender.
+func TestSelectionDedupes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		active   string
+		selected []string
+		want     []string
+	}{
+		{"into repeated in objects", "A", []string{"A", "A", "B", "C"}, []string{"A", "B", "C"}},
+		{"repeats later in the list", "A", []string{"A", "B", "C", "B"}, []string{"A", "B", "C"}},
+		{"no repeats", "A", []string{"A", "B"}, []string{"A", "B"}},
+		{"active only", "A", nil, []string{"A"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := selection(tc.active, tc.selected)
+			for _, key := range []string{"selected_objects", "selected_editable_objects"} {
+				refs := ctx[key].([]any)
+				want := make([]any, len(tc.want))
+				for i, n := range tc.want {
+					want[i] = bridge.Ref(bridge.Obj(n))
+				}
+				if !reflect.DeepEqual(refs, want) {
+					t.Errorf("%s = %v, want %v", key, refs, want)
+				}
+			}
+		})
+	}
+}

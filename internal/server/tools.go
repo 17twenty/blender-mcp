@@ -502,6 +502,10 @@ func selection(active string, selected []string) map[string]any {
 		selected = []string{active}
 	}
 	if len(selected) > 0 {
+		// Repeats must go: an object listed twice in selected_objects made
+		// object.join crash Blender outright (join with `into` also in
+		// `objects`, found in the T-pose build).
+		selected = dedupe(selected)
 		refs := make([]any, len(selected))
 		for i, n := range selected {
 			refs[i] = bridge.Ref(bridge.Obj(n))
@@ -510,6 +514,19 @@ func selection(active string, selected []string) map[string]any {
 		ctx["selected_editable_objects"] = refs
 	}
 	return ctx
+}
+
+// dedupe drops repeated names, keeping the first of each in order.
+func dedupe(names []string) []string {
+	seen := make(map[string]bool, len(names))
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func orEmpty(m map[string]any) map[string]any {

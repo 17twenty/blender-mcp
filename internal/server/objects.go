@@ -388,7 +388,13 @@ func (s *Server) registerObjects() {
 		Description: "Merge several mesh objects into one.",
 		Annotations: destructive,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in joinIn) (any, error) {
-		sel := append([]string{in.Into}, in.Objects...)
+		if in.Into == "" {
+			return nil, fmt.Errorf("into is required: the object the others merge into")
+		}
+		sel := dedupe(append([]string{in.Into}, in.Objects...))
+		if len(sel) < 2 {
+			return nil, fmt.Errorf("nothing to join: objects must name at least one object other than into %q", in.Into)
+		}
 		if _, err := s.batch(ctx, req, "join", bridge.Op("object.join", nil).Ctx(selection(in.Into, sel))); err != nil {
 			return nil, err
 		}

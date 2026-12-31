@@ -226,9 +226,9 @@ Workbench renders through the scene camera.
 | `BLENDER_MCP_READ_ONLY` | `0` | `1`: only tools that do not change the scene or disk                 |
 | `BLENDER_MCP_TOOLS` | `all` | `core`, or a comma list of groups: `scene`, `objects`, `mesh`, `modifiers`, `materials`, `nodes`, `camera`, `animation`, `io`, `capture`, `physics`, `shapes`, `checks`, `rigging`, `reference`, `generic`; `assets` (Poly Haven) only when named |
 
-Every tool's schema is sent with every request. All tools come to about
-54 KB (roughly 14k tokens); `core` (scene, objects, materials, camera, io,
-capture, generic) is about 28 KB. Clients that load tools on demand, such as
+Clients that send every tool's schema with every request pay for all of
+them: about 58 KB (roughly 14k tokens) for all tools, and about 28 KB for
+`core` (scene, objects, materials, camera, io, capture, generic). Clients that load tools on demand, such as
 Klaudia's tool search, pay neither up front.
 
 ## Tools

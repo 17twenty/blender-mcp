@@ -69,7 +69,7 @@ func (s *Server) registerHair() {
 			bridge.Call("$0.data.foreach_set", "value", g.RootTip),
 			bridge.Call(me+".attributes.new", "hair_strand", "FLOAT", "POINT"),
 			bridge.Call("$2.data.foreach_set", "value", g.Strand),
-			bridge.Call(me+".uv_layers.new").KW(map[string]any{"name": "HairUV"}),
+			bridge.Call(me + ".uv_layers.new").KW(map[string]any{"name": "HairUV"}),
 			bridge.Call("$4.data.foreach_set", "uv", uv),
 		}
 		if in.Material != "" {

@@ -535,6 +535,27 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 		{tool: "blender_hair_strands", args: map[string]any{"name": "Bad", "length": 0.3,
 			"skull": map[string]any{"center": []float64{20, 0, 1.5}, "radii": []float64{0.08, 0.1, 0.09}}, "front_z": 3, "side_z": 3, "back_z": 3}, wantErr: "no roots"},
 		{tool: "blender_delete_object", args: map[string]any{"name": "Groom"}},
+		// Soft deform works in world space through the object's transform:
+		// a ball scaled 2x and moved to x 30 gets its front (-Y) pushed out
+		// 5 cm, mirrored ears pulled out sideways, and nothing else moves.
+		{tool: "blender_create_object", args: map[string]any{"type": "UV_SPHERE", "name": "SoftBall", "size": 0.05, "location": []float64{30, 0, 1}, "scale": []float64{2, 2, 2}}},
+		{tool: "blender_soft_deform", args: map[string]any{"object": "SoftBall", "ops": []map[string]any{
+			{"center": []float64{30, -0.1, 1}, "radius": 0.06, "offset": []float64{0, -0.05, 0}},
+			{"center": []float64{30.1, 0, 1}, "radius": 0.04, "offset": []float64{0.02, 0, 0}, "mirror_x": false},
+		}}, check: func(t *testing.T, r result) {
+			if num(r.json["moved"]) == 0 || math.Abs(num(r.json["largest_move"])-0.05) > 0.002 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_measure", args: map[string]any{"objects": []string{"SoftBall"}, "base": true}, check: func(t *testing.T, r result) {
+			mn, mx := vec(r.json["min"]), vec(r.json["max"])
+			if math.Abs(mn[1]+0.15) > 0.003 || math.Abs(mx[0]-30.12) > 0.003 || math.Abs(mx[1]-0.1) > 0.002 || math.Abs(mx[2]-1.1) > 0.002 {
+				t.Errorf("deformed ball bounds %v..%v, want front at y -0.15, side at x 30.12, back and top untouched", mn, mx)
+			}
+		}},
+		{tool: "blender_soft_deform", args: map[string]any{"object": "SoftBall", "ops": []map[string]any{{"center": []float64{30, 0, 1}, "radius": 0}}}, wantErr: "must be positive"},
+		{tool: "blender_soft_deform", args: map[string]any{"object": "SoftBall", "ops": []map[string]any{{"center": []float64{30, 0, 1}, "radius": 1, "falloff": "BOUNCY"}}}, wantErr: "want SMOOTH"},
+		{tool: "blender_delete_object", args: map[string]any{"name": "SoftBall"}},
 		{tool: "blender_mesh_check", args: map[string]any{"object": "Torso"}, check: func(t *testing.T, r result) {
 			if r.json["clean"] != true || num(r.json["inward_faces"]) != 0 {
 				t.Errorf("a capped loft should be a clean closed solid facing out: %s", r.text)

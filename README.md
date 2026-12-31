@@ -284,7 +284,9 @@ Klaudia's tool search, pay neither up front.
 - **Mesh**: `edit_mesh` (any `mesh.*` operator in edit mode), `uv_unwrap`, `boolean`,
   `loft` (skin cross-sections into torsos, limbs and hulls; superellipse or point rings),
   `hair_strands` (grow a mesh groom of tapered ribbon strands on a skull ellipsoid: hairline,
-  parting, gravity, clumping, frizz and body colliders, with root-to-tip attributes for shading)
+  parting, gravity, clumping, frizz and body colliders, a hemline cut and part cover, with
+  root-to-tip attributes and a HairUV map for shading), `soft_deform` (proportional edits: move or
+  scale the vertices in a soft region, mirrored if asked, to sculpt existing geometry)
 - **Modifiers**: `add_modifier`, `set_modifier`, `get_modifier`, `apply_modifier`, `remove_modifier`
 - **Materials**: `create_material`, `assign_material`, `set_material_color`,
   `set_material_pbr`, `list_materials`, `add_texture` (colour, roughness, metallic, normal or

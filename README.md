@@ -274,8 +274,8 @@ Klaudia's tool search, pay neither up front.
 
 ## Tools
 
-- **Scene & file**: `status`, `get_scene_info`, `list_objects`, `new_file`, `open_file`,
-  `save_file`, `set_frame`, `set_render_settings`
+- **Scene & file**: `status` (and `check_connection`, the original's name for it), `get_scene_info`,
+  `list_objects`, `new_file`, `open_file`, `save_file`, `set_frame`, `set_render_settings`
 - **Objects**: `create_object` (14 primitives, empties, text, curves),
   `create_mesh` (from vertices/faces), `get_object_info`, `delete_object`,
   `duplicate_object`, `set_transform`, `set_name`, `set_parent`, `select_objects`,

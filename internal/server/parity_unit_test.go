@@ -66,39 +66,38 @@ func TestNoToolTakesParams(t *testing.T) {
 		if _, ok := sch.Properties["params"]; ok {
 			t.Errorf("%s has an argument named params, which unwrapParams would swallow", tool.Name)
 		}
-		if tool.Name == checkConnection {
-			t.Errorf("%s should stay unlisted: it is an alias", checkConnection)
-		}
 	}
 }
 
-func TestAsCheckConnection(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		in   *mcp.CallToolResult
-		want map[string]any
-	}{
-		{"connected", &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"blender":"5.3.1","background":true}`}}},
-			map[string]any{"connected": true, "blender": "5.3.1", "background": true}},
-		// The original never failed this call; it said connected false.
-		{"no Blender", &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "no Blender add-on on 127.0.0.1:9878"}}},
-			map[string]any{"connected": false, "reason": "no Blender add-on on 127.0.0.1:9878"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			asCheckConnection(tc.in)
-			if tc.in.IsError {
-				t.Error("check_connection should not fail")
-			}
-			var got map[string]any
-			if err := json.Unmarshal([]byte(tc.in.Content[0].(*mcp.TextContent).Text), &got); err != nil {
-				t.Fatal(err)
-			}
-			for k, v := range tc.want {
-				if got[k] != v {
-					t.Errorf("%s = %v, want %v (%v)", k, got[k], v, got)
-				}
-			}
-		})
+// TestCheckConnectionWithoutBlender: like the original, it reports
+// {"connected": false} rather than failing. Live mode on a port nothing
+// listens on, so no Blender starts.
+func TestCheckConnectionWithoutBlender(t *testing.T) {
+	ctx := context.Background()
+	m := bridge.NewManager(bridge.Config{Mode: bridge.ModeLive, Port: 1})
+	defer m.Close()
+	ct, st := mcp.NewInMemoryTransports()
+	if _, err := New(m, "test", Options{Python: true}).Connect(ctx, st, nil); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "t"}, nil).Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "blender_check_connection", Arguments: map[string]any{"params": map[string]any{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("check_connection should not fail: %v", res.Content)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["connected"] != false || got["reason"] == "" || got["reason"] == nil {
+		t.Errorf("want connected false with a reason: %v", got)
 	}
 }
 

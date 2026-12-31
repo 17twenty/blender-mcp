@@ -47,22 +47,22 @@ func (s *Server) buildMesh(ctx context.Context, req *mcp.CallToolRequest, label 
 }
 
 type loftRing struct {
-	Points     [][]float64 `json:"points,omitempty" jsonschema:"explicit [[x, y, z], ...]; all rings need the same count"`
-	Center     []float64   `json:"center,omitempty" jsonschema:"superellipse ring centre (instead of points)"`
-	Width      float64     `json:"width,omitempty" jsonschema:"full size on X (axis Y/Z) or Y (axis X)"`
-	Depth      float64     `json:"depth,omitempty" jsonschema:"full size on Y (axis Z) or Z (axis X/Y)"`
-	Squareness float64     `json:"squareness,omitempty" jsonschema:"2 ellipse (default), 3-5 rounded box, 1 diamond"`
+	Points     [][]float64 `json:"points,omitempty" jsonschema:"the ring as explicit [[x, y, z], ...]; every ring must then have the same count"`
+	Center     []float64   `json:"center,omitempty" jsonschema:"[x, y, z]: centre of a superellipse ring (use instead of points)"`
+	Width      float64     `json:"width,omitempty" jsonschema:"full size across the ring's first axis: X for axis Z or Y, Y for axis X"`
+	Depth      float64     `json:"depth,omitempty" jsonschema:"full size across its second axis: Y for axis Z, Z for axis X or Y"`
+	Squareness float64     `json:"squareness,omitempty" jsonschema:"superellipse exponent: 2 is an ellipse (default), 3 to 5 a rounded box like a torso, 1 a diamond"`
 }
 
 type loftIn struct {
 	Name     string     `json:"name"`
-	Rings    []loftRing `json:"rings" jsonschema:"cross-sections in order, at least 2"`
-	Axis     string     `json:"axis,omitempty" jsonschema:"X, Y or Z (default): the axis superellipse rings lie across"`
+	Rings    []loftRing `json:"rings" jsonschema:"cross-sections in order along the shape, at least 2 (e.g. hips to shoulders, or shoulder to wrist)"`
+	Axis     string     `json:"axis,omitempty" jsonschema:"X, Y or Z (default Z): the axis superellipse rings are stacked along; they lie flat across it"`
 	Segments int        `json:"segments,omitempty" jsonschema:"points per superellipse ring (default 32)"`
-	Open     bool       `json:"open,omitempty" jsonschema:"open curves: a sheet, not a tube"`
-	CapStart bool       `json:"cap_start,omitempty"`
-	CapEnd   bool       `json:"cap_end,omitempty"`
-	Smooth   bool       `json:"smooth,omitempty"`
+	Open     bool       `json:"open,omitempty" jsonschema:"rings are open curves, making a sheet rather than a tube"`
+	CapStart bool       `json:"cap_start,omitempty" jsonschema:"close the first ring with a fan of triangles"`
+	CapEnd   bool       `json:"cap_end,omitempty" jsonschema:"close the last ring"`
+	Smooth   bool       `json:"smooth,omitempty" jsonschema:"smooth shading"`
 	Location []float64  `json:"location,omitempty"`
 }
 
@@ -246,8 +246,10 @@ func norm(a [3]float64) float64      { return math.Sqrt(dot(a, a)) }
 
 func (s *Server) registerLoft() {
 	add(s, &mcp.Tool{
-		Name:        "blender_loft",
-		Description: "Skin a mesh through cross-sections (torsos, limbs, necks, hulls). Rings are superellipses or points; faces point out whatever the ring order.",
+		Name: "blender_loft",
+		Description: "Skin a mesh through cross-sections: torsos, limbs, sleeves, necks, bottles, hulls. " +
+			"Give each ring as a superellipse (center, width, depth, squareness) or as explicit points. " +
+			"Faces point outwards whichever order the rings are in; cap the ends to close the solid.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in loftIn) (any, error) {
 		if in.Name == "" {
 			return nil, fmt.Errorf("name is required")

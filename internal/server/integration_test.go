@@ -129,6 +129,11 @@ func TestHeadlessIntegration(t *testing.T) {
 				t.Errorf("want a background Blender, got %s", r.text)
 			}
 		}},
+		{tool: "blender_check_connection", check: func(t *testing.T, r result) {
+			if r.json["connected"] != true || r.json["background"] != true {
+				t.Errorf("want connected plus the status fields, got %s", r.text)
+			}
+		}},
 		{tool: "blender_new_file", args: map[string]any{"empty": true}},
 		{tool: "blender_list_objects", check: func(t *testing.T, r result) {
 			if len(r.list) != 0 {

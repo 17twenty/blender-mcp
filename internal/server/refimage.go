@@ -20,14 +20,14 @@ import (
 // origin, matching cameras, and the outline's width at given heights.
 
 type refIn struct {
-	Image      string    `json:"image" jsonschema:"turnaround sheet, views side by side"`
-	Height     float64   `json:"height" jsonschema:"subject's real height, metres"`
-	Views      []string  `json:"views" jsonschema:"left to right: FRONT, BACK, LEFT (seen from -X), RIGHT"`
-	Regions    [][]int   `json:"regions,omitempty" jsonschema:"[x, y, w, h] per view, if not split by blank columns"`
-	Heights    []float64 `json:"heights,omitempty" jsonschema:"metres at which to read outline edges"`
-	Background []int     `json:"background,omitempty" jsonschema:"[r, g, b] (default: edge colour)"`
-	Tolerance  float64   `json:"tolerance,omitempty" jsonschema:"default 30"`
-	Cameras    *bool     `json:"cameras,omitempty" jsonschema:"add ortho cameras \"Ref <VIEW>\" (default true)"`
+	Image      string    `json:"image" jsonschema:"turnaround sheet (PNG or JPEG), views side by side"`
+	Height     float64   `json:"height" jsonschema:"the subject's real height in metres"`
+	Views      []string  `json:"views" jsonschema:"views left to right on the sheet: FRONT, BACK, LEFT (seen from -X) or RIGHT"`
+	Regions    [][]int   `json:"regions,omitempty" jsonschema:"[x, y, w, h] per view, if the views are not split by blank columns"`
+	Heights    []float64 `json:"heights,omitempty" jsonschema:"heights in metres to read the outline's left and right edges at, e.g. chest, waist, knee"`
+	Background []int     `json:"background,omitempty" jsonschema:"[r, g, b] backdrop (default: the sheet's edge colour)"`
+	Tolerance  float64   `json:"tolerance,omitempty" jsonschema:"RGB distance from the backdrop that counts as subject (default 30)"`
+	Cameras    *bool     `json:"cameras,omitempty" jsonschema:"add an orthographic camera per view, \"Ref FRONT\" etc., framed on its region (default true)"`
 }
 
 type refEdge struct {
@@ -158,8 +158,9 @@ func round4(v float64) float64 { return math.Round(v*1e4) / 1e4 }
 func (s *Server) registerReference() {
 	add(s, &mcp.Tool{
 		Name: "blender_reference_image",
-		Description: "Measure a turnaround sheet: m/px, each view's origin and region (for project_texture and compare_to_reference), " +
-			"ortho cameras, outline extent at heights.",
+		Description: "Measure a turnaround sheet: metres per pixel, each view's origin pixel (subject centre at its feet) and compare region, " +
+			"ready for blender_project_texture and blender_compare_to_reference; matching orthographic cameras; " +
+			"and the outline's extent in metres at given heights, for sizing lofted cross-sections.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in refIn) (any, error) {
 		if in.Image == "" {
 			return nil, fmt.Errorf("image is required")

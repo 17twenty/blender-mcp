@@ -19,14 +19,14 @@ import (
 )
 
 type compareIn struct {
-	Reference  string  `json:"reference" jsonschema:"reference image path (PNG or JPEG)"`
-	Region     []int   `json:"region,omitempty" jsonschema:"[x, y, w, h] in reference pixels, y down (default: whole image)"`
-	Camera     string  `json:"camera,omitempty" jsonschema:"default: scene camera"`
-	Engine     string  `json:"engine,omitempty" jsonschema:"default: the scene's"`
-	Background []int   `json:"background,omitempty" jsonschema:"[r, g, b] 0-255 reference backdrop (default: median of the region's edge)"`
-	Tolerance  float64 `json:"tolerance,omitempty" jsonschema:"RGB distance from the backdrop that counts as subject (default 30)"`
-	Mask       string  `json:"mask,omitempty" jsonschema:"PNG the reference's size, white on the subject, for busy backdrops"`
-	Path       string  `json:"path,omitempty" jsonschema:"also save the full-size image here"`
+	Reference  string  `json:"reference" jsonschema:"path to the reference image (PNG or JPEG), e.g. a turnaround sheet"`
+	Region     []int   `json:"region,omitempty" jsonschema:"[x, y, width, height] in reference pixels, y down: the part of the image this camera should match, e.g. the front view of a sheet (reference_image returns one per view). Default: the whole image"`
+	Camera     string  `json:"camera,omitempty" jsonschema:"camera to render from (default: the scene camera); frame it to match the region, or use reference_image's Ref cameras"`
+	Engine     string  `json:"engine,omitempty" jsonschema:"render engine for this comparison only (default: the scene's)"`
+	Background []int   `json:"background,omitempty" jsonschema:"[r, g, b] 0-255: the reference backdrop. Default: the median colour of the region's edge"`
+	Tolerance  float64 `json:"tolerance,omitempty" jsonschema:"how far (RGB distance, 0-441) a reference pixel must be from the backdrop to count as the subject (default 30)"`
+	Mask       string  `json:"mask,omitempty" jsonschema:"optional PNG the size of the reference: white where the subject is. Use when the backdrop is not flat"`
+	Path       string  `json:"path,omitempty" jsonschema:"also save the full-size render-over-difference image here"`
 }
 
 // maxCompareSide bounds the render: the region is rendered at its own size,
@@ -36,9 +36,13 @@ const maxCompareSide = 2048
 func (s *Server) registerCompare() {
 	mcp.AddTool(s.ms, &mcp.Tool{
 		Name: "blender_compare_to_reference",
-		Description: "Score a render against a region of a reference image. " +
-			"Returns iou (outline overlap), mae (colour error, 0-255), a 0-100 score, boxes and centre_shift_px (which way to move), " +
-			"and an image: the render above a diff (white match, red extra, blue missing). reference_image makes matching cameras.",
+		Description: "Score how well a render matches a reference image, to iterate a model towards it. " +
+			"Renders from a camera at the region's size with a transparent film, then compares with that region of the reference. " +
+			"Returns outline overlap (iou), colour error over the outlines (mae, 0-255), a 0-100 score, pixel counts, " +
+			"bounding boxes and the centre shift (centre_shift_px: which way to move), plus an image: the render over the backdrop above a " +
+			"difference map that is white where both match (darker for colour error), red where the render has extra and blue where it is missing. " +
+			"For a turnaround sheet, blender_reference_image gives each view's region and a matching orthographic camera. " +
+			"Use the Standard view transform for faithful colour. The scene's resolution and film settings are put back afterwards.",
 		Annotations: readOnly,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in compareIn) (*mcp.CallToolResult, any, error) {
 		res, err := s.compareToReference(ctx, req, in)

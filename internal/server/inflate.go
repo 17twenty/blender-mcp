@@ -19,15 +19,15 @@ import (
 
 type inflateIn struct {
 	Name      string      `json:"name"`
-	View      string      `json:"view,omitempty" jsonschema:"FRONT (default), BACK, LEFT, RIGHT"`
-	Outline   [][]float64 `json:"outline,omitempty" jsonschema:"[[h, z], ...] m"`
-	Image     string      `json:"image,omitempty" jsonschema:"or image + region, scale, origin (from reference_image)"`
-	Region    []int       `json:"region,omitempty"`
-	Scale     float64     `json:"scale,omitempty"`
-	Origin    []float64   `json:"origin,omitempty"`
-	Depth     float64     `json:"depth,omitempty" jsonschema:"middle plane, world m"`
-	MaxRadius float64     `json:"max_radius,omitempty" jsonschema:"half-thickness cap, m"`
-	Cell      float64     `json:"cell,omitempty"`
+	View      string      `json:"view,omitempty" jsonschema:"plane the outline is drawn in: FRONT (default), BACK, LEFT or RIGHT"`
+	Outline   [][]float64 `json:"outline,omitempty" jsonschema:"polygon [[h, z], ...] in metres: h along the view's horizontal world axis, z up"`
+	Image     string      `json:"image,omitempty" jsonschema:"or: take the outline from this image's subject inside region"`
+	Region    []int       `json:"region,omitempty" jsonschema:"[x, y, w, h] pixels of image holding the outline"`
+	Scale     float64     `json:"scale,omitempty" jsonschema:"metres per pixel, as blender_reference_image returns"`
+	Origin    []float64   `json:"origin,omitempty" jsonschema:"[px, py]: the image pixel of the world origin, as blender_reference_image returns"`
+	Depth     float64     `json:"depth,omitempty" jsonschema:"world position of the solid's middle plane along the view axis"`
+	MaxRadius float64     `json:"max_radius,omitempty" jsonschema:"cap on the half-thickness in metres, e.g. to keep a hand flat"`
+	Cell      float64     `json:"cell,omitempty" jsonschema:"grid size in metres (default: a third of a pixel, or the outline's size / 96)"`
 }
 
 const maxInflateCells = 400_000
@@ -420,8 +420,9 @@ func inflateGridFor(in inflateIn, view string, mask func() (*imagecmp.Mask, erro
 
 func (s *Server) registerInflate() {
 	add(s, &mcp.Tool{
-		Name:        "blender_inflate_silhouette",
-		Description: "Rounded solid from an outline (hands, ears): thickness follows width, round in section.",
+		Name: "blender_inflate_silhouette",
+		Description: "Make a rounded, closed solid from an outline (hands, ears, leaves, flat props): thick where the outline is wide, round in section. " +
+			"Give a polygon, or an image region with the scale and origin from blender_reference_image. Shaded smooth.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in inflateIn) (any, error) {
 		if in.Name == "" {
 			return nil, fmt.Errorf("name is required")

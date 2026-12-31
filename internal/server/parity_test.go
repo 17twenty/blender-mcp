@@ -39,7 +39,7 @@ func TestParityWithOriginal(t *testing.T) {
 		wantErr string
 		check   func(t *testing.T, r reply)
 	}{
-		{name: "check_connection (unlisted alias of status)", tool: "blender_check_connection", check: func(t *testing.T, r reply) {
+		{name: "check_connection", tool: "blender_check_connection", check: func(t *testing.T, r reply) {
 			if r.json["connected"] != true || r.json["blender"] == nil {
 				t.Errorf("want connected plus status fields: %s", r.text)
 			}

@@ -172,6 +172,21 @@ func (s *Server) registerScene() {
 		return out, err
 	})
 
+	// The original server's health check, kept so its prompts and scripts
+	// work. Like it, this never fails: no Blender is {"connected": false}.
+	add(s, &mcp.Tool{
+		Name:        "blender_check_connection",
+		Description: "Whether Blender is reachable: blender_status plus connected; connected false with the reason instead of an error.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, _ empty) (any, error) {
+		var out map[string]any
+		if err := s.call(ctx, req, "status", nil, &out); err != nil {
+			return map[string]any{"connected": false, "reason": err.Error()}, nil
+		}
+		out["connected"] = true
+		return out, nil
+	})
+
 	add(s, &mcp.Tool{
 		Name:        "blender_get_scene_info",
 		Description: "The current scene: frame range, fps, render engine and resolution, active camera, collections, and every object's type, transform, visibility and parent.",

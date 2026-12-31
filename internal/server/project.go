@@ -19,7 +19,7 @@ import (
 type projView struct {
 	View   string    `json:"view" jsonschema:"FRONT (camera at -Y), BACK (+Y), LEFT (-X) or RIGHT (+X)"`
 	Image  string    `json:"image,omitempty" jsonschema:"image for this view (default: the shared image)"`
-	Origin []float64 `json:"origin" jsonschema:"[px, py] (y down) of the world origin in this view"`
+	Origin []float64 `json:"origin" jsonschema:"[px, py]: pixel (y down) of the world origin in this view, e.g. between the feet; blender_reference_image returns it"`
 }
 
 type projectIn struct {
@@ -27,8 +27,8 @@ type projectIn struct {
 	Image          string     `json:"image,omitempty" jsonschema:"image shared by the views, e.g. a turnaround sheet"`
 	Scale          float64    `json:"scale" jsonschema:"metres per pixel (real height / height in pixels)"`
 	Views          []projView `json:"views"`
-	FrontBackBlend float64    `json:"front_back_blend,omitempty" jsonschema:"normal Y range blending front to back (default 0.15)"`
-	SideBlend      []float64  `json:"side_blend,omitempty" jsonschema:"[from, to] |normal X| fading to the side view (default [0.6, 0.9])"`
+	FrontBackBlend float64    `json:"front_back_blend,omitempty" jsonschema:"normal Y range over which front blends into back (default 0.15)"`
+	SideBlend      []float64  `json:"side_blend,omitempty" jsonschema:"[from, to] |normal X| range over which the front or back fades into the side view (default [0.6, 0.9])"`
 }
 
 type projNode struct {

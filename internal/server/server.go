@@ -69,15 +69,7 @@ func unwrapParams(next mcp.MethodHandler) mcp.MethodHandler {
 				}
 			}
 		}
-		if call.Params.Name != checkConnection {
-			return next(ctx, method, req)
-		}
-		call.Params.Name = "blender_status"
-		res, err := next(ctx, method, req)
-		if r, ok := res.(*mcp.CallToolResult); ok && err == nil {
-			asCheckConnection(r)
-		}
-		return res, err
+		return next(ctx, method, req)
 	}
 }
 
@@ -94,33 +86,6 @@ func (s *Server) pythonOff(next mcp.MethodHandler) mcp.MethodHandler {
 			"Use the dedicated tools; blender_get, blender_set and blender_call_operator reach any other data or operator by plain path. " +
 			"If raw Python is really needed, ask the user: they can remove BLENDER_MCP_PYTHON=off from the server's configuration."}}}, nil
 	}
-}
-
-// checkConnection is the original server's health check. It is answered
-// by blender_status but left out of the tool list: a model reading an old
-// prompt finds blender_status there, and listing both would cost every
-// request schema bytes for a duplicate.
-const checkConnection = "blender_check_connection"
-
-// asCheckConnection gives a status result the original's shape: it never
-// failed, it answered {"connected": false} instead.
-func asCheckConnection(r *mcp.CallToolResult) {
-	var text string
-	for _, c := range r.Content {
-		if t, ok := c.(*mcp.TextContent); ok {
-			text += t.Text
-		}
-	}
-	out := map[string]any{}
-	if r.IsError {
-		out = map[string]any{"connected": false, "reason": text}
-	} else {
-		_ = json.Unmarshal([]byte(text), &out)
-		out["connected"] = true
-	}
-	data, _ := json.Marshal(out)
-	r.IsError, r.StructuredContent = false, out
-	r.Content = []mcp.Content{&mcp.TextContent{Text: string(data)}}
 }
 
 const instructions = `Drives Blender. Uses a running Blender that has the Blender MCP add-on enabled, or starts a headless one when none is open.

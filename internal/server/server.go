@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,7 @@ func New(m *bridge.Manager, version string, opts Options) *mcp.Server {
 		Instructions: instructions,
 	})
 	s := &Server{blender: m, ms: ms, opts: opts, version: version}
+	ms.AddReceivingMiddleware(unwrapParams)
 	s.register()
 	if !opts.Python {
 		ms.RemoveTools("blender_execute_python")
@@ -40,6 +42,66 @@ func New(m *bridge.Manager, version string, opts Options) *mcp.Server {
 		ms.RemoveTools(s.mutating...)
 	}
 	return ms
+}
+
+// unwrapParams accepts the original server's call shape. Every tool there
+// took one pydantic model argument named params, so its calls arrive as
+// {"params": {"name": "Cube"}}; ours are flat, and schema validation
+// refused the wrapper ("unexpected additional properties") before any
+// handler ran, breaking replayed prompts and scripts. No tool here has an
+// argument called params (TestNoToolTakesParams), so a sole params object
+// is never a real argument.
+func unwrapParams(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		call, ok := req.(*mcp.CallToolRequest)
+		if !ok || call.Params == nil {
+			return next(ctx, method, req)
+		}
+		if len(call.Params.Arguments) > 0 {
+			var outer map[string]json.RawMessage
+			if json.Unmarshal(call.Params.Arguments, &outer) == nil && len(outer) == 1 {
+				if inner, ok := outer["params"]; ok && len(bytes.TrimSpace(inner)) > 0 && bytes.TrimSpace(inner)[0] == '{' {
+					call.Params.Arguments = inner
+				}
+			}
+		}
+		if call.Params.Name != checkConnection {
+			return next(ctx, method, req)
+		}
+		call.Params.Name = "blender_status"
+		res, err := next(ctx, method, req)
+		if r, ok := res.(*mcp.CallToolResult); ok && err == nil {
+			asCheckConnection(r)
+		}
+		return res, err
+	}
+}
+
+// checkConnection is the original server's health check. It is answered
+// by blender_status but left out of the tool list: a model reading an old
+// prompt finds blender_status there, and listing both would cost every
+// request schema bytes for a duplicate.
+const checkConnection = "blender_check_connection"
+
+// asCheckConnection gives a status result the original's shape: it never
+// failed, it answered {"connected": false} instead.
+func asCheckConnection(r *mcp.CallToolResult) {
+	var text string
+	for _, c := range r.Content {
+		if t, ok := c.(*mcp.TextContent); ok {
+			text += t.Text
+		}
+	}
+	out := map[string]any{}
+	if r.IsError {
+		out = map[string]any{"connected": false, "reason": text}
+	} else {
+		_ = json.Unmarshal([]byte(text), &out)
+		out["connected"] = true
+	}
+	data, _ := json.Marshal(out)
+	r.IsError, r.StructuredContent = false, out
+	r.Content = []mcp.Content{&mcp.TextContent{Text: string(data)}}
 }
 
 const instructions = `Drives Blender. Uses a running Blender that has the Blender MCP add-on enabled, or starts a headless one when none is open.

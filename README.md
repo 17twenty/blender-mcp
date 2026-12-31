@@ -47,9 +47,18 @@ Thanks to the original for the idea.
 | several agent sessions  | -                                   | any number of clients at once                            |
 | no Blender open         | fails                               | starts a headless Blender itself                         |
 | seeing the scene        | -                                   | viewport capture and renders as images (≤ 2000 px)       |
-| tools                   | 20                                  | 78                                                       |
+| tools                   | 21                                  | 85, in groups you can switch on and off                  |
 | undo                    | -                                   | each tool call is one Ctrl-Z in the GUI                  |
 | install                 | copy a file, enable by hand         | `blender-mcp install`                                    |
+| glTF export on Blender 4.2+ | fails (`export_colors` was removed) | works                                                |
+| custom properties in the GLB | dropped (`export_extras` never set) | exported as glTF extras, which Godot reads as metadata |
+
+The original's calls still work unchanged: its `{"params": {...}}` argument
+shape, its defaults (`create_object` makes a cube when no type is given), its
+value ranges, and `blender_check_connection`, which answers from
+`blender_status`. `TestParityWithOriginal` replays all 21 of its tools
+against Blender; [docs/parity.md](docs/parity.md) lists every difference and
+compares this server with ahujasid's as well.
 
 ### Why there is still some Python
 

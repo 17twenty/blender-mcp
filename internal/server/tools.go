@@ -293,6 +293,16 @@ func (s *Server) registerScene() {
 		Name:        "blender_set_render_settings",
 		Description: "Render engine, resolution, frame rate, samples and transparent background.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in renderSettingsIn) (any, error) {
+		// The original's bounds (fps 1-240, resolution 1 or more). Here a
+		// negative value was silently skipped and fps 1000 accepted.
+		switch {
+		case in.FPS < 0 || in.FPS > 240:
+			return nil, fmt.Errorf("fps is %d; it must be between 1 and 240", in.FPS)
+		case in.ResolutionX < 0 || in.ResolutionY < 0:
+			return nil, fmt.Errorf("resolution must be 1 pixel or more, got %dx%d", in.ResolutionX, in.ResolutionY)
+		case in.ResolutionPercentage < 0:
+			return nil, fmt.Errorf("resolution_percentage must be 1 or more, got %d", in.ResolutionPercentage)
+		}
 		vals := map[string]any{}
 		if in.Engine != "" {
 			vals["render.engine"] = strings.ToUpper(in.Engine)

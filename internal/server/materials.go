@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -29,6 +30,39 @@ type pbr struct {
 type createMaterialIn struct {
 	Name string `json:"name"`
 	pbr
+}
+
+// validate holds the fields to the original server's ranges (pydantic
+// ge/le). Without it, roughness 7 went to Blender, which clamps the socket
+// silently, so the agent believed a value that was never applied; IOR and
+// strength have no upper bound there either.
+func (p pbr) validate() error {
+	for _, f := range []struct {
+		name   string
+		v      *float64
+		lo, hi float64
+	}{
+		{"metallic", p.Metallic, 0, 1},
+		{"roughness", p.Roughness, 0, 1},
+		{"alpha", p.Alpha, 0, 1},
+		{"transmission", p.Transmission, 0, 1},
+		{"coat", p.Coat, 0, 1},
+		{"subsurface", p.Subsurface, 0, 1},
+		{"specular", p.SpecularIOR, 0, 1},
+		{"ior", p.IOR, 0, math.Inf(1)},
+		{"emission_strength", p.EmissionStrength, 0, math.Inf(1)},
+	} {
+		if f.v == nil {
+			continue
+		}
+		if v := *f.v; math.IsNaN(v) || v < f.lo || v > f.hi {
+			if math.IsInf(f.hi, 1) {
+				return fmt.Errorf("%s is %g; it must be %g or more", f.name, v, f.lo)
+			}
+			return fmt.Errorf("%s is %g; it must be between %g and %g", f.name, v, f.lo, f.hi)
+		}
+	}
+	return nil
 }
 
 type materialPBRIn struct {
@@ -91,6 +125,9 @@ func (s *Server) principled(ctx context.Context, req *mcp.CallToolRequest, mater
 
 // applyPBR sets whichever pbr fields are present on the Principled BSDF.
 func (s *Server) applyPBR(ctx context.Context, req *mcp.CallToolRequest, material string, p pbr) (map[string]any, error) {
+	if err := p.validate(); err != nil {
+		return nil, err
+	}
 	node, err := s.principled(ctx, req, material)
 	if err != nil {
 		return nil, err
@@ -183,6 +220,11 @@ func (s *Server) registerMaterials() {
 		Name:        "blender_create_material",
 		Description: "Create a node-based PBR material (Principled BSDF), optionally setting colour, metallic, roughness and the rest in the same call. These map straight onto Godot's StandardMaterial3D on glTF export.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in createMaterialIn) (any, error) {
+		// Before creating it: a bad value must not leave a half-made
+		// material behind.
+		if err := in.pbr.validate(); err != nil {
+			return nil, err
+		}
 		res, err := s.batch(ctx, req, "create material",
 			bridge.Call("bpy.data.materials.new", in.Name),
 			bridge.Get("$0", "name"))

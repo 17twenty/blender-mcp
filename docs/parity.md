@@ -8,10 +8,11 @@ FastMCP server (local copy `~/Projects/blender-mcp`, read in full on
 page records, tool by tool, whether we do the same, more, something
 different on purpose, or less.
 
-**Status of the evidence.** Rows marked *(read)* are from reading both
-codebases. Rows marked *(tested)* are proven by a test, named in the row.
-The parity integration test (Phase 2 of the goal) will move the original's
-rows from *read* to *tested*.
+**Status of the evidence.** Rows marked *(tested)* are proven by
+`TestParityWithOriginal` (`internal/server/parity_test.go`), which calls
+each of the original's tools in its exact wire shape against headless
+Blender, defaults left to apply. Rows marked *(read)* are from reading the
+code only.
 
 Statuses: **same**; **superset** (same call works, more is available);
 **different by design** (with the reason); **missing** (to build or decline).
@@ -27,36 +28,39 @@ Every original tool takes one pydantic model argument named `params`
 (`async def blender_get_object_info(params: GetObjectInput)`). FastMCP exposes
 that as an input schema with a single property, so the call on the wire is
 `{"params": {"name": "Cube"}}`. Ours take the fields flat: `{"name": "Cube"}`.
-A model reads the schema each session and adapts. A script, saved prompt or
-test harness that replays the original's raw JSON would not. *(read)*
-**Decision pending Phase 2:** accept a `params` wrapper as an alias, or
-document the break.
+A model reads the schema each session and adapts; a script, saved prompt or
+test harness replaying the original's raw JSON did not, and every such call
+was refused ("unexpected additional properties [params]"). **Decision:
+accepted.** A call whose only argument is a `params` object is unwrapped
+before validation (`unwrapParams`, `internal/server/server.go`). No tool here
+has an argument named `params` (`TestNoToolTakesParams`), so this cannot
+swallow a real argument. *(tested)*
 
 ### Tool by tool
 
 | Original tool | Original inputs (defaults) | Original returns | Ours | Status |
 |---|---|---|---|---|
-| `blender_get_scene_info` | – | scene name, frame range, fps, render engine, object count, objects (name, type, location, rotation, scale, visible) | same name | superset *(read)* |
-| `blender_list_objects` | `type?` | `[{name, type, location}]` | same | same or superset *(read)* |
-| `blender_get_object_info` | `name` | name, type, transform, dimensions, visible, parent, children, materials, custom properties; mesh vertex/edge/polygon counts; armature bones | same name; also world location, collections, modifiers, constraints, rotation in degrees | superset *(read)* |
-| `blender_create_object` | `name` **required**, `type` = CUBE (CUBE, SPHERE, CYLINDER, PLANE, CONE, TORUS, EMPTY), `location` = [0,0,0], `scale` = [1,1,1] | `{created, type}` | `type` **required**, `name` optional; 14 types (adds UV/ICO sphere, circle, grid, monkey, text, curve), `size`, `rotation`, `collection`, `options` | **missing: type default** *(read)*. A call that omits `type`, valid in the original, fails here. To build (Phase 6). |
-| `blender_delete_object` | `name` | `{deleted}` | same, plus `names` | superset *(read)* |
-| `blender_set_transform` | `name`, `location?`, `rotation_euler?` (radians), `scale?` | name, location, rotation_euler, scale | same, plus `rotation` in degrees | superset *(read)* |
-| `blender_set_name` | `name`, `new_name` | `{old_name, new_name}` | same | same *(read)* |
-| `blender_list_materials` | – | `[{name, users, use_nodes}]` | same | same *(read)* |
-| `blender_create_material` | `name` | `{created}` | same, plus optional PBR fields | superset *(read)* |
-| `blender_assign_material` | `object`, `material` (replaces slot 0, or appends) | `{object, material}` | same, plus `slot` | superset *(read)* |
-| `blender_set_material_color` | `material`, `color` (3 or 4 floats) | `{material, color}` | same | same *(read)* |
-| `blender_set_material_pbr` | `material`; `metallic`, `roughness`, `alpha` 0–1; `ior` 1–3; `emission` (3 floats); `emission_strength` ≥ 0, **validated** | `{material, updated}` | adds `color`, `specular`, `coat`, `subsurface`, `transmission`; **no range validation** | **missing: validation** *(read)*. `roughness: 7` is refused there and sent to Blender here. To build (Phase 6). |
-| `blender_create_armature` | `name` = "Armature", `location` | `{created, type}` | same, plus `bones` | superset *(read)* |
-| `blender_list_actions` | – | `[{name, frame_range, users}]` | same | same *(read)* |
-| `blender_set_keyframe` | `object`, `frame`, `data_path` = "location" (keys the current value) | `{object, frame, data_path}` | same, plus `value`, `index` | superset *(read)* |
-| `blender_export_gltf` | `path` **required**, `format` = GLB, `apply_modifiers` = true, `animations` = true, `skins` = true, `shape_keys` = true, `tangents` = false, `vertex_colors` = true, `cameras` = false, `lights` = false | `{exported, format}` | `path` optional (`//export.glb`), plus `extras`, `objects` | superset, and fixes two faults below *(read)* |
-| `blender_export_selected_gltf` | as above, current selection | as above | same, plus `objects` | superset *(read)* |
-| `blender_set_godot_custom_properties` | `object`, `properties` | `{object, properties_set}` | same | same *(read)*; and the properties now reach the GLB (fault 2 below) |
-| `blender_execute_python` | `code`; namespace `bpy`, `mathutils`, builtins; `_result` returned as `str(_result)`; no stdout capture | `{executed: true, output}` | same name; returns `{stdout, result}` with `result` as JSON | **different** *(read)*; the decision is recorded in Phase 3 |
-| `blender_set_render_settings` | `engine` (hint names `BLENDER_EEVEE_NEXT`), `resolution_x`, `resolution_y`, `fps` 1–240 | `{updated}` | adds `samples`, `film_transparent`, `resolution_percentage` | superset *(read)* |
-| `blender_check_connection` | – | `{connected, host, port}` | **missing**; ours is `blender_status` (version, GUI or headless, file, unsaved changes) | **missing** *(read)*. Alias to build (Phase 6). |
+| `blender_get_scene_info` | – | scene name, frame range, fps, render engine, object count, objects (name, type, location, rotation, scale, visible) | same name | superset *(tested)* |
+| `blender_list_objects` | `type?` | `[{name, type, location}]` | same | same *(tested, with and without `type`)* |
+| `blender_get_object_info` | `name` | name, type, transform, dimensions, visible, parent, children, materials, custom properties; mesh vertex/edge/polygon counts; armature bones | same keys, plus world location, collections, modifiers, constraints, rotation in degrees | superset *(tested: every original key present)* |
+| `blender_create_object` | `name` **required**, `type` = CUBE (CUBE, SPHERE, CYLINDER, PLANE, CONE, TORUS, EMPTY), `location` = [0,0,0], `scale` = [1,1,1] | `{created, type}` | `type` defaults to CUBE as there; `name` optional; 14 types (adds UV/ICO sphere, circle, grid, monkey, text, curve), `size`, `rotation`, `collection`, `options` | superset *(tested: `{"params": {"name": "PCube"}}` makes a 2 m cube at the origin)*. `type` was required here until the parity test. |
+| `blender_delete_object` | `name` | `{deleted}` | same, plus `names` | superset *(tested)* |
+| `blender_set_transform` | `name`, `location?`, `rotation_euler?` (radians), `scale?` | name, location, rotation_euler, scale | same, plus `rotation` in degrees | superset *(tested: radians, untouched scale)* |
+| `blender_set_name` | `name`, `new_name` | `{old_name, new_name}` | same | same *(tested)* |
+| `blender_list_materials` | – | `[{name, users, use_nodes}]` | same | same *(tested)* |
+| `blender_create_material` | `name` | `{created}` | same, plus optional PBR fields (validated as below, before the material is made) | superset *(tested)* |
+| `blender_assign_material` | `object`, `material` (replaces slot 0, or appends) | `{object, material}` | same, plus `slot` | superset *(tested)* |
+| `blender_set_material_color` | `material`, `color` (3 or 4 floats) | `{material, color}` | same | same *(tested, 3 and 4 floats)* |
+| `blender_set_material_pbr` | `material`; `metallic`, `roughness`, `alpha` 0–1; `ior` ≥ 0; `emission` (3 floats); `emission_strength` ≥ 0, **validated** | `{material, updated}` | the same bounds, and 0–1 for the extra `specular`, `coat`, `subsurface`, `transmission`; also `color` | superset *(tested: `roughness: 7` and `emission_strength: -1` refused with the bound; `TestPBRValidate`)*. Validation was missing until the parity test; Blender clamps the socket silently, so the agent believed a value never applied. |
+| `blender_create_armature` | `name` = "Armature", `location` | `{created, type}` | same, plus `bones` | superset *(tested: all defaults)* |
+| `blender_list_actions` | – | `[{name, frame_range, users}]` | same | same *(tested)* |
+| `blender_set_keyframe` | `object`, `frame`, `data_path` = "location" (keys the current value) | `{object, frame, data_path}` | same, plus `value`, `index` | superset *(tested, default and explicit `data_path`)* |
+| `blender_export_gltf` | `path` **required**, `format` = GLB, `apply_modifiers` = true, `animations` = true, `skins` = true, `shape_keys` = true, `tangents` = false, `vertex_colors` = true, `cameras` = false, `lights` = false | `{exported, format}` | `path` optional (`//export.glb`), plus `extras`, `objects` | superset, and fixes faults 1 and 2 below *(tested: path only, and every field with GLTF_SEPARATE; the GLB's JSON is read)* |
+| `blender_export_selected_gltf` | as above, current selection | as above | same, plus `objects` | superset *(tested: the GLB holds the selected object and not the other)* |
+| `blender_set_godot_custom_properties` | `object`, `properties` | `{object, properties_set}` | same | same, and the properties now reach the GLB's `extras` *(tested: fault 2)* |
+| `blender_execute_python` | `code`; namespace `bpy`, `mathutils`, builtins; `_result` returned as `str(_result)`; no stdout capture | `{executed: true, output}` | same name; returns `{stdout, result}` with `result` as JSON | **different** *(tested: `result` 42 for `_result = 42`)*; whether to add the original's keys is decided in Phase 3 |
+| `blender_set_render_settings` | `engine` (hint names `BLENDER_EEVEE_NEXT`), `resolution_x`, `resolution_y`, `fps` 1–240 | `{updated}` | the same bounds (fps 1–240, resolution ≥ 1); adds `samples`, `film_transparent`, `resolution_percentage` | superset *(tested: fps 500 refused)*. Out-of-range values were silently skipped or accepted until the parity test. |
+| `blender_check_connection` | – | `{connected, host, port}` | answered by `blender_status`, plus `connected` (`false` with a `reason` instead of an error, as the original). **Unlisted**: a model finds `blender_status` in the list, and a duplicate would cost schema bytes on every request; a replayed call by name still works. `host`/`port` are not returned: we may be headless, with no fixed port. | different by design *(tested; `TestAsCheckConnection`, `TestNoToolTakesParams`)* |
 
 ### Faults in the original that we do not copy
 
@@ -69,7 +73,8 @@ To be confirmed through the parity test, then listed in the README as fixed.
    raises `TypeError: keyword "export_colors" unrecognized`)*
 2. **Custom properties never reach Godot.** `export_extras` is never set, so
    what `set_godot_custom_properties` writes is dropped from the GLB, which
-   defeats that tool. Ours has `extras` (default on). *(read)*
+   defeats that tool. Ours has `extras` (default on). *(tested: the parity
+   test reads `"godot_type":"RigidBody3D"` from the exported GLB's JSON)*
 3. **Long scripts silently lose their result.** `run_in_main_thread` waits
    30 s for the main thread and then returns `None`, so the tool reports
    `{"status": "ok", "result": null}` while the script carries on running.

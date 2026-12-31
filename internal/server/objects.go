@@ -21,7 +21,7 @@ type objectIn struct {
 }
 
 type createObjectIn struct {
-	Type       string         `json:"type" jsonschema:"CUBE, UV_SPHERE (or SPHERE), ICO_SPHERE, CYLINDER, CONE, TORUS, PLANE, CIRCLE, GRID, MONKEY, EMPTY, TEXT or BEZIER_CURVE"`
+	Type       string         `json:"type,omitempty" jsonschema:"CUBE (default), UV_SPHERE (or SPHERE), ICO_SPHERE, CYLINDER, CONE, TORUS, PLANE, CIRCLE, GRID, MONKEY, EMPTY, TEXT or BEZIER_CURVE"`
 	Name       string         `json:"name,omitempty"`
 	Location   []float64      `json:"location,omitempty" jsonschema:"[x, y, z]"`
 	Rotation   []float64      `json:"rotation,omitempty" jsonschema:"[x, y, z] in degrees"`
@@ -147,7 +147,9 @@ func (s *Server) registerObjects() {
 		Name:        "blender_create_object",
 		Description: "Add a primitive (cube, sphere, cylinder, cone, torus, plane, grid, monkey...), an empty, text or a curve. Returns the new object's details.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in createObjectIn) (any, error) {
-		kind := strings.ToUpper(strings.TrimSpace(in.Type))
+		// CUBE when omitted, as the original server did: its calls left type
+		// out and were refused here while type was required.
+		kind := strings.ToUpper(strings.TrimSpace(or(in.Type, "CUBE")))
 		p, ok := primitives[kind]
 		if !ok {
 			return nil, fmt.Errorf("type %q: want one of %s", in.Type, strings.Join(sortedKeys(primitives), ", "))

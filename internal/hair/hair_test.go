@@ -276,8 +276,8 @@ func TestPartCover(t *testing.T) {
 	bare, _ := Generate(p)
 	p.PartCover = 0.012
 	covered, _ := Generate(p)
-	if b, c := over(bare, p), over(covered, p); c < 2*b+10 {
-		t.Errorf("part cover put %d vertices over the part line, vs %d without", c, b)
+	if b, c := over(bare, p), over(covered, p); c < 2*b+5 {
+		t.Errorf("part cover put %d strand segments across the part line, vs %d without", c, b)
 	}
 }
 
@@ -296,5 +296,20 @@ func TestDeterministicAndErrors(t *testing.T) {
 	p.Length = 0
 	if _, err := Generate(p); err == nil {
 		t.Fatal("zero length should fail")
+	}
+}
+
+// Part cover must not drop hair over the face: strands that cross the part
+// keep combing to the other side. Leaning them back without switching sides
+// sent every front strand straight down over the eyes.
+func TestPartCoverKeepsFaceClear(t *testing.T) {
+	p := head()
+	p.Clump, p.Frizz, p.PartCover = 0, 0, 0.012
+	g, _ := Generate(p)
+	for i, v := range g.Verts {
+		// in front of the face, between the eyes and the chin
+		if v[1] < p.Skull.Center[1]-p.Skull.Radii[1]*0.9 && math.Abs(v[0]) < 0.025 && v[2] < p.Skull.Center[2]-0.01 && v[2] > p.Skull.Center[2]-0.08 {
+			t.Fatalf("vertex %d at %v hangs in front of the face", i, v)
+		}
 	}
 }

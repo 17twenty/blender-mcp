@@ -227,18 +227,22 @@ func (p Params) comb(r root) Vec {
 	if r.pos[0] < p.PartX {
 		side = -1
 	}
+	if d := math.Abs(r.pos[0] - p.PartX); p.PartCover > 0 && d < p.PartCover && r.pos[1] < p.Skull.Center[1] {
+		// Beside the part, some strands comb to the other side: they cross
+		// the line, so it reads as a thin parting rather than a bare strip
+		// of scalp. Leaning them over without switching sides dropped them
+		// straight down over the face.
+		u := math.Abs(math.Mod(r.pos[1]*7919+r.pos[2]*104729, 1))
+		if u < 0.85*(1-d/p.PartCover) {
+			side = -side
+		}
+	}
 	radial := Vec{r.pos[0] - p.Skull.Center[0], r.pos[1] - p.Skull.Center[1], 0}.norm()
 	a := math.Max(0, math.Cos(r.th))  // 1 at the forehead
 	b := math.Max(0, -math.Cos(r.th)) // 1 at the back
 	// Front: away from the parting. Back: mostly straight down, so the
 	// crown does not open into a whorl gap.
 	dir := Vec{side, 0, 0}.mul(a).add(radial.mul(1 - a)).norm().add(Vec{0, 0, -0.35 - 1.2*b})
-	if d := math.Abs(r.pos[0] - p.PartX); p.PartCover > 0 && d < p.PartCover && r.pos[1] < p.Skull.Center[1] {
-		// Beside the part, strands first lean back over it before combing
-		// away, so the line reads as a thin parting rather than a bare
-		// strip of scalp with a dark notch.
-		dir = dir.add(Vec{-side * 1.8 * (1 - d/p.PartCover), 0, 0})
-	}
 	// Lie along the scalp: drop the normal component, keep a little lift.
 	dir = dir.sub(r.normal.mul(dir.dot(r.normal))).add(r.normal.mul(0.12))
 	return dir.norm()

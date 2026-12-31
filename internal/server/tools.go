@@ -34,7 +34,7 @@ func add[In any](s *Server, t *mcp.Tool, fn handler[In]) {
 		}
 		out, err := fn(ctx, req, in)
 		if err != nil {
-			return nil, nil, explainDrop(t.Name, err)
+			return nil, nil, s.explainMissing(ctx, req, explainDrop(t.Name, err))
 		}
 		if data, err := json.Marshal(out); err == nil && len(data) > maxToolResult {
 			return nil, nil, fmt.Errorf("the result is %.1f MB of JSON, over the %d MB a tool result may be (a client drops the whole connection on a frame much larger, and the JSON is sent twice: as text and as structured content). Ask for less: a slice, fewer props, the packed mesh tools, or write it to a file with blender_execute_python and read that",
@@ -391,9 +391,28 @@ func (s *Server) registerScene() {
 
 type renderIn struct {
 	Camera               string `json:"camera,omitempty" jsonschema:"camera object to render from; default the scene camera"`
-	Engine               string `json:"engine,omitempty" jsonschema:"BLENDER_EEVEE, CYCLES or BLENDER_WORKBENCH; default the scene's"`
-	ResolutionPercentage int    `json:"resolution_percentage,omitempty" jsonschema:"percentage of the scene resolution, 1-100; lower is faster"`
+	Engine               string `json:"engine,omitempty" jsonschema:"CYCLES, EEVEE or WORKBENCH (Blender's BLENDER_EEVEE / BLENDER_WORKBENCH also work); default the scene's"`
+	ResolutionPercentage int    `json:"resolution_percentage,omitempty" jsonschema:"percentage of the resolution, 1-100; lower is faster"`
+	ResolutionX          int    `json:"resolution_x,omitempty" jsonschema:"width in pixels for this render only (the scene's is put back afterwards)"`
+	ResolutionY          int    `json:"resolution_y,omitempty" jsonschema:"height in pixels for this render only"`
 	Path                 string `json:"path,omitempty" jsonschema:"also keep the full-size PNG at this path"`
+}
+
+// renderEngines maps the names people use to Blender's identifiers. Blender
+// itself only knows BLENDER_EEVEE, and "EEVEE" failed with a raw TypeError.
+var renderEngines = map[string]string{
+	"CYCLES": "CYCLES", "EEVEE": "BLENDER_EEVEE", "BLENDER_EEVEE": "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT": "BLENDER_EEVEE",
+	"WORKBENCH": "BLENDER_WORKBENCH", "BLENDER_WORKBENCH": "BLENDER_WORKBENCH",
+}
+
+func renderEngine(name string) (string, error) {
+	if name == "" {
+		return "", nil
+	}
+	if e, ok := renderEngines[strings.ToUpper(strings.TrimSpace(name))]; ok {
+		return e, nil
+	}
+	return "", fmt.Errorf("engine %q: want CYCLES, EEVEE or WORKBENCH", name)
 }
 
 type viewportIn struct {
@@ -411,6 +430,38 @@ func (s *Server) registerCapture() {
 		Description: "Render the scene through a camera and return the image (at most 2000 px a side). Long renders report progress rather than timing out.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in renderIn) (*mcp.CallToolResult, any, error) {
 		in.Path = absPath(in.Path)
+		eng, err := renderEngine(in.Engine)
+		if err != nil {
+			return nil, nil, err
+		}
+		in.Engine = eng
+		if in.ResolutionX < 0 || in.ResolutionY < 0 || in.ResolutionX > 16384 || in.ResolutionY > 16384 {
+			return nil, nil, fmt.Errorf("resolution %dx%d: want 1-16384 pixels a side", in.ResolutionX, in.ResolutionY)
+		}
+		if in.ResolutionX > 0 || in.ResolutionY > 0 {
+			res, err := s.batch(ctx, req, "", bridge.Get(scenePath+".render", "resolution_x", "resolution_y"))
+			if err != nil {
+				return nil, nil, err
+			}
+			was, err := decode[struct {
+				X int `json:"resolution_x"`
+				Y int `json:"resolution_y"`
+			}](res[0])
+			if err != nil {
+				return nil, nil, err
+			}
+			set := map[string]any{}
+			if in.ResolutionX > 0 {
+				set["resolution_x"] = in.ResolutionX
+			}
+			if in.ResolutionY > 0 {
+				set["resolution_y"] = in.ResolutionY
+			}
+			if _, err := s.batch(ctx, req, "", bridge.Set(scenePath+".render", set)); err != nil {
+				return nil, nil, err
+			}
+			defer s.batch(context.WithoutCancel(ctx), req, "", bridge.Set(scenePath+".render", map[string]any{"resolution_x": was.X, "resolution_y": was.Y}))
+		}
 		var out captureOut
 		if err := s.call(ctx, req, "render", in, &out); err != nil {
 			return nil, nil, err

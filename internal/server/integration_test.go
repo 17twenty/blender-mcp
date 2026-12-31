@@ -203,7 +203,9 @@ func TestHeadlessIntegration(t *testing.T) {
 				t.Errorf("want parented and still at y 3: %s", r.text)
 			}
 		}},
-		{tool: "blender_get_object_info", args: map[string]any{"name": "Nope"}, wantErr: "not found"},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Nope"}, wantErr: `no object "Nope" in this file`},
+		// A near miss names the real object instead of a 40-line traceback.
+		{tool: "blender_get_object_info", args: map[string]any{"name": "crate"}, wantErr: `did you mean "Crate"`},
 
 		// Mesh editing and modifiers
 		{tool: "blender_edit_mesh", args: map[string]any{"object": "Crate", "operations": []map[string]any{{"operator": "mesh.subdivide", "kwargs": map[string]any{"number_cuts": 1}}}}, check: func(t *testing.T, r result) {
@@ -281,6 +283,9 @@ func TestHeadlessIntegration(t *testing.T) {
 			"inputs": map[string]any{"A": []float64{0.25, 0.5, 0.75, 1}, "Factor": 0.3}}},
 		{tool: "blender_link_nodes", args: map[string]any{"material": "Wood", "from_node": "Grain", "from_socket": "Color", "to_node": "Tint", "to_socket": "B"}},
 		{tool: "blender_link_nodes", args: map[string]any{"material": "Wood", "from_node": "Tint", "from_socket": "Result", "to_node": "Principled BSDF", "to_socket": "Base Color"}},
+		// A socket index passed as a number, as agents do for shared names,
+		// used to fail schema validation before the call ran.
+		{tool: "blender_link_nodes", args: map[string]any{"material": "Wood", "from_node": "Grain", "from_socket": "Color", "to_node": "Tint", "to_socket": 7}},
 		{tool: "blender_get_node", args: map[string]any{"material": "Wood", "node": "Tint"}, check: func(t *testing.T, r result) {
 			ins, _ := r.json["inputs"].([]any)
 			var gotA, gotB, gotF bool
@@ -874,6 +879,24 @@ func TestHeadlessIntegration(t *testing.T) {
 				t.Fatalf("no image: %s", r.text)
 			}
 		}},
+		{tool: "blender_render", args: map[string]any{"engine": "eevee", "resolution_x": 96, "resolution_y": 64, "path": filepath.Join(dir, "small.png")}, check: func(t *testing.T, r result) {
+			// "eevee" used to reach Blender unmapped and fail with a TypeError.
+			f, err := os.Open(filepath.Join(dir, "small.png"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			cfg, err := png.DecodeConfig(f)
+			if err != nil || cfg.Width != 96 || cfg.Height != 64 {
+				t.Errorf("render size %dx%d (%v), want 96x64", cfg.Width, cfg.Height, err)
+			}
+		}},
+		{tool: "blender_get", args: map[string]any{"path": "bpy.context.scene.render", "props": []string{"resolution_x", "resolution_y"}}, check: func(t *testing.T, r result) {
+			if num(r.json["resolution_x"]) == 96 || num(r.json["resolution_y"]) == 64 {
+				t.Errorf("the one-off resolution stuck to the scene: %s", r.text)
+			}
+		}},
+		{tool: "blender_render", args: map[string]any{"engine": "VRAY"}, wantErr: "want CYCLES, EEVEE or WORKBENCH"},
 		{tool: "blender_render", args: map[string]any{"resolution_percentage": 50, "path": filepath.Join(dir, "render.png")}, check: func(t *testing.T, r result) {
 			if r.image == nil {
 				t.Fatalf("no image: %s", r.text)

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -29,5 +30,35 @@ func TestPickSocket(t *testing.T) {
 	}
 	if _, err := pickSocket(mix, "8", "inputs", "Mix"); err == nil {
 		t.Error("index past the end should fail")
+	}
+}
+
+func TestSocketIndexesAsStrings(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"from_socket":0,"to_socket":"Base Color"}`: `{"from_socket":"0","to_socket":"Base Color"}`,
+		`{"from_socket":"A","to_socket":7}`:          `{"from_socket":"A","to_socket":"7"}`,
+		`{"from_socket":"A","to_socket":"B"}`:        `{"from_socket":"A","to_socket":"B"}`,
+		`{"from_socket":1.5}`:                        `{"from_socket":1.5}`,
+	} {
+		if got := string(socketIndexesAsStrings([]byte(in))); got != want {
+			t.Errorf("%s: got %s, want %s", in, got, want)
+		}
+	}
+}
+
+func TestMissingKeyAndNearest(t *testing.T) {
+	msg := `step 0 (get bpy.data.objects["Arm Lft"]): KeyError: 'bpy_prop_collection[key]: key "Arm Lft" not found'`
+	m := missingKey.FindStringSubmatch(msg)
+	if m == nil || m[1] != "objects" || m[3] != "Arm Lft" {
+		t.Fatalf("no match: %v", m)
+	}
+	// A missing bone on a found armature is not a missing object.
+	bone := `step 1 (get bpy.data.objects["Rig"].data.bones["nope"]): KeyError: 'bpy_prop_collection[key]: key "nope" not found'`
+	if m := missingKey.FindStringSubmatch(bone); m != nil && m[2] == m[3] {
+		t.Fatalf("bone error read as a missing object: %v", m)
+	}
+	got := nearest("Arm Lft", []string{"Arm L", "Arm R", "Head", "Shirt", "arm lft"}, 3)
+	if len(got) == 0 || got[0] != "arm lft" || !slices.Contains(got, "Arm L") || slices.Contains(got, "Shirt") {
+		t.Fatalf("nearest: %v", got)
 	}
 }

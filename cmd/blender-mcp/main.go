@@ -2,6 +2,7 @@
 //
 //	blender-mcp            serve MCP over stdio (what an MCP client runs)
 //	blender-mcp install    install and enable the add-on in Blender
+//	blender-mcp reload     load a newly installed add-on without restarting Blender
 //	blender-mcp version
 //
 // Environment: BLENDER_MCP_MODE (auto|live|headless), BLENDER_MCP_PORT (the
@@ -12,12 +13,14 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -47,6 +50,8 @@ func run(args []string) error {
 		return serve()
 	case "install":
 		return install.Run(context.Background(), os.Getenv("BLENDER_PATH"), os.Stdout)
+	case "reload":
+		return reload()
 	case "version", "--version", "-v":
 		fmt.Println("blender-mcp", buildVersion())
 		return nil
@@ -61,8 +66,33 @@ func run(args []string) error {
 const usage = `usage:
   blender-mcp            serve MCP over stdio
   blender-mcp install    install and enable the add-on in Blender
+  blender-mcp reload     load a newly installed add-on into the running Blender
   blender-mcp version
 `
+
+// reload makes a running GUI Blender pick up `blender-mcp install` without
+// a restart.
+func reload() error {
+	port := bridge.DefaultPort
+	if p := os.Getenv("BLENDER_MCP_PORT"); p != "" {
+		var err error
+		if port, err = strconv.Atoi(p); err != nil {
+			return fmt.Errorf("BLENDER_MCP_PORT=%q: %w", p, err)
+		}
+	}
+	token, err := bridge.GUIToken()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	from, to, err := bridge.Reload(ctx, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), token, 15*time.Second)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("reloaded: add-on protocol %d -> %d\n", from, to)
+	return nil
+}
 
 func serve() error {
 	mode, err := bridge.ParseMode(os.Getenv("BLENDER_MCP_MODE"))

@@ -21,7 +21,8 @@ import (
 // 4: the bulk `array` step, and edit-mode operators refused on hidden
 // objects.
 // 5: null-safe plain props (no eval), and the `nested` step.
-const Protocol = 5
+// 6: the reload command; stopping the server drops its clients.
+const Protocol = 6
 
 // Hello is the add-on's first line on a new connection, plus the open file,
 // which the add-on reveals only after authentication.
@@ -85,12 +86,18 @@ type Conn struct {
 // token. The add-on serves nothing until it has the token, so a connection
 // Dial returns is ready for calls.
 func Dial(ctx context.Context, addr, token string) (*Conn, error) {
+	return dial(ctx, addr, token, false)
+}
+
+// dial is Dial; anyProtocol accepts an add-on of another protocol, for
+// Reload, which must talk to the stale add-on it is replacing.
+func dial(ctx context.Context, addr, token string, anyProtocol bool) (*Conn, error) {
 	var d net.Dialer
 	nc, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	c, err := newConn(nc)
+	c, err := newConn(nc, anyProtocol)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +123,23 @@ func Dial(ctx context.Context, addr, token string) (*Conn, error) {
 // ErrUnauthorised is a Blender that refused the token.
 var ErrUnauthorised = errors.New("unauthorised")
 
-func newConn(nc net.Conn) (*Conn, error) {
+// ReloadProtocol is the first add-on protocol with the reload command.
+const ReloadProtocol = 6
+
+// ProtocolError is an add-on speaking a different protocol. The GUI add-on
+// is a copy installed into Blender, so it lags the binary until it is
+// reinstalled; the headless one is embedded and always matches.
+type ProtocolError struct{ AddOn int }
+
+func (e *ProtocolError) Error() string {
+	next := "then restart Blender (this add-on predates `blender-mcp reload`)"
+	if e.AddOn >= ReloadProtocol {
+		next = "then run `blender-mcp reload` to load it into the running Blender without a restart, or restart Blender"
+	}
+	return fmt.Sprintf("the Blender add-on speaks protocol %d but this blender-mcp speaks %d: rerun `blender-mcp install`, %s", e.AddOn, Protocol, next)
+}
+
+func newConn(nc net.Conn, anyProtocol bool) (*Conn, error) {
 	r := bufio.NewReaderSize(nc, 64*1024)
 	// A listener that is not the add-on (or an add-on wedged before its
 	// first line) must not hang the MCP call that triggered the dial.
@@ -135,12 +158,9 @@ func newConn(nc net.Conn) (*Conn, error) {
 		nc.Close()
 		return nil, fmt.Errorf("not a blender-mcp add-on (first line %q)", truncate(line, 80))
 	}
-	if h.Protocol != Protocol {
+	if h.Protocol != Protocol && !anyProtocol {
 		nc.Close()
-		// The GUI add-on is a copy installed into Blender, so it lags the
-		// binary until it is reinstalled; the headless one is embedded and
-		// always matches.
-		return nil, fmt.Errorf("the Blender add-on speaks protocol %d but this blender-mcp speaks %d: rerun `blender-mcp install`, then restart Blender", h.Protocol, Protocol)
+		return nil, &ProtocolError{AddOn: h.Protocol}
 	}
 	c := &Conn{nc: nc, Hello: h.Hello, pending: map[int64]*call{}, done: make(chan struct{})}
 	go c.readLoop(r)

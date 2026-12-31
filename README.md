@@ -85,6 +85,11 @@ before you start.
 **3. Run** `blender-mcp install`. It writes the add-on into Blender and
 enables it.
 
+When you upgrade, run `blender-mcp install` again, then `blender-mcp reload`
+while Blender is open. That loads the new add-on into the running Blender, so
+you don't have to restart it and lose your session. Add-ons older than
+protocol 6 can't reload, so restart Blender once after the first upgrade.
+
 These commands do all three steps. On Mac and Linux, change `darwin_arm64` to
 match the table:
 

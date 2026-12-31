@@ -22,7 +22,7 @@ that stays open for many requests.
   result    {"id": 1, "type": "result", "ok": true, "result": ...}
             {"id": 1, "type": "result", "ok": false, "error": "...", "traceback": "..."}
 
-Commands: ping, status, batch, render, screenshot. A batch runs its steps in
+Commands: ping, status, batch, render, screenshot, reload. A batch runs its steps in
 one main-thread hop; each step is one of
 
   {"get": PATH, "props": [PROP, ...]}       props omitted: the value itself
@@ -73,7 +73,7 @@ import traceback
 import bpy
 import mathutils
 
-PROTOCOL = 5
+PROTOCOL = 6
 DEFAULT_PORT = 9878
 READY_PREFIX = "BLENDER_MCP_READY"
 
@@ -154,6 +154,8 @@ class Client:
             pass
         finally:
             self.alive = False
+            with self.server.clients_lock:
+                self.server.clients.discard(self)
             with contextlib.suppress(OSError):
                 self.conn.close()
 
@@ -227,6 +229,8 @@ class Server:
         self.sock.listen(16)
         self.port = self.sock.getsockname()[1]
         self.running = True
+        self.clients = set()
+        self.clients_lock = threading.Lock()
         threading.Thread(target=self._accept, daemon=True, name="blender-mcp-accept").start()
 
     def _accept(self):
@@ -236,12 +240,23 @@ class Server:
             except OSError:
                 break
             client = Client(self, conn)
+            with self.clients_lock:
+                self.clients.add(client)
             threading.Thread(target=client.serve, daemon=True, name="blender-mcp-client").start()
 
     def stop(self):
+        """Stop listening and drop every client. A client left connected to
+        a stopped server queues work nobody pumps, so after a reload the Go
+        side would hang instead of reconnecting to the new add-on."""
         self.running = False
         with contextlib.suppress(OSError):
             self.sock.close()
+        with self.clients_lock:
+            clients, self.clients = self.clients, set()
+        for c in clients:
+            c.alive = False
+            with contextlib.suppress(OSError):
+                c.conn.shutdown(socket.SHUT_RDWR)
 
     def run_one(self, item):
         """Run one queued request. Main thread only."""
@@ -430,6 +445,37 @@ def cmd_status(params, job):
         "scene": bpy.context.scene.name,
         "mode": bpy.context.mode,
     }
+
+
+@command("reload")
+def cmd_reload(params, job):
+    """Reload this add-on from disk, so a newer `blender-mcp install` takes
+    effect without restarting Blender (and losing the session). The reload
+    runs from a timer, after this reply has gone out: unloading the module
+    in the middle of its own command would drop the reply."""
+    if bpy.app.background:
+        raise RuntimeError("a headless Blender runs the add-on embedded in blender-mcp; there is nothing to reload")
+    bpy.app.timers.register(reload_addon, first_interval=0.2)
+    return {"scheduled": True, "protocol": PROTOCOL}
+
+
+def reload_addon():
+    """Disable, forget and re-enable this add-on, reading the file again.
+
+    Dropping it from sys.modules is the step that matters: addon_utils.enable
+    on a module still in sys.modules reuses the old code, which is why
+    toggling the checkbox in Preferences does not pick up a reinstall."""
+    import addon_utils
+
+    name = __name__
+    addon_utils.disable(name, default_set=False)
+    sys.modules.pop(name, None)
+    mod = addon_utils.enable(name, default_set=False, persistent=True, handle_error=None)
+    if mod is None:
+        print(f"[blender-mcp] reload failed: {name} did not re-enable; restart Blender")
+    else:
+        print(f"[blender-mcp] reloaded add-on, protocol {mod.PROTOCOL}")
+    return None
 
 
 def _view3d():

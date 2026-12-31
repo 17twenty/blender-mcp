@@ -158,8 +158,8 @@ func round4(v float64) float64 { return math.Round(v*1e4) / 1e4 }
 func (s *Server) registerReference() {
 	add(s, &mcp.Tool{
 		Name: "blender_reference_image",
-		Description: "Measure a turnaround sheet: metres per pixel, each view's origin pixel and compare region (feed project_texture and compare_to_reference), " +
-			"matching orthographic cameras, and the outline's extent at given heights.",
+		Description: "Measure a turnaround sheet: m/px, each view's origin and region (for project_texture and compare_to_reference), " +
+			"ortho cameras, outline extent at heights.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in refIn) (any, error) {
 		if in.Image == "" {
 			return nil, fmt.Errorf("image is required")

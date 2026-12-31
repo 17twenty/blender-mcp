@@ -260,7 +260,8 @@ Klaudia's tool search, pay neither up front.
   image) for iterating a model towards a turnaround sheet; `project_texture` (paint a material
   from front/side/back views projected in world space and blended by facing, no UVs needed);
   `reference_image` (measure a turnaround sheet: scale, per-view origin and region, matching
-  orthographic cameras, outline width at given heights)
+  orthographic cameras, outline width at given heights); `inflate_silhouette` (a rounded,
+  closed solid from an outline polygon or an image region, for hands, ears and leaves)
 - **Escape hatches**: `get`, `set`, `call_operator` (any data path or operator),
   `execute_python`
 - **Assets** (opt-in: `BLENDER_MCP_TOOLS=all,assets`): `polyhaven_search`, `polyhaven_import`.

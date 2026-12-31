@@ -36,9 +36,9 @@ const maxCompareSide = 2048
 func (s *Server) registerCompare() {
 	mcp.AddTool(s.ms, &mcp.Tool{
 		Name: "blender_compare_to_reference",
-		Description: "Score a render against a region of a reference image, to iterate a model towards it. " +
+		Description: "Score a render against a region of a reference image. " +
 			"Returns iou (outline overlap), mae (colour error, 0-255), a 0-100 score, boxes and centre_shift_px (which way to move), " +
-			"and an image: the render above a diff (white match, red extra, blue missing). Use an orthographic camera framed on the region.",
+			"and an image: the render above a diff (white match, red extra, blue missing). reference_image makes matching cameras.",
 		Annotations: readOnly,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in compareIn) (*mcp.CallToolResult, any, error) {
 		res, err := s.compareToReference(ctx, req, in)

@@ -800,6 +800,20 @@ func TestHeadlessIntegration(t *testing.T) {
 			}
 		}},
 		{tool: "blender_reference_image", args: map[string]any{"image": filepath.Join(dir, "sheet.png"), "height": 1.6, "views": []string{"FRONT", "LEFT", "BACK"}, "cameras": false}, wantErr: "found 2 separate figures"},
+		// Inflate silhouette: a disc outline becomes a ball, which Blender's
+		// own analysis must find closed and facing out.
+		{tool: "blender_inflate_silhouette", args: map[string]any{"name": "Puff", "outline": ngon(-20, 1, 0.3, 64), "depth": 5, "cell": 0.01}, check: func(t *testing.T, r result) {
+			if d := vec(r.json["dimensions"]); math.Abs(d[0]-0.6) > 0.03 || math.Abs(d[1]-0.6) > 0.04 || math.Abs(d[2]-0.6) > 0.03 {
+				t.Errorf("a 0.3 m disc should inflate to a 0.6 m ball: %v", d)
+			}
+		}},
+		{tool: "blender_mesh_check", args: map[string]any{"object": "Puff"}, check: func(t *testing.T, r result) {
+			if r.json["clean"] != true || num(r.json["inward_faces"]) != 0 {
+				t.Errorf("an inflated outline should be a clean closed solid facing out: %s", r.text)
+			}
+		}},
+		{tool: "blender_delete_object", args: map[string]any{"name": "Puff"}},
+		{tool: "blender_inflate_silhouette", args: map[string]any{"name": "Puff", "outline": ngon(0, 0, 1, 8), "image": filepath.Join(dir, "sheet.png")}, wantErr: "give outline"},
 
 		// Export, import, save
 		{tool: "blender_export_gltf", args: map[string]any{"path": filepath.Join(dir, "out", "scene.glb")}, check: func(t *testing.T, r result) {

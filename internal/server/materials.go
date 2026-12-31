@@ -342,7 +342,13 @@ func nodeValues(inputs, props map[string]any) map[string]any {
 		vals[k] = resolveRefs(v)
 	}
 	for k, v := range inputs {
-		vals["inputs["+bridge.Py(k)+"].default_value"] = resolveRefs(v)
+		// a numeric key is an index: Math and Vector Math name both
+		// operands "Value"/"Vector", so only an index reaches the second
+		key := bridge.Py(k)
+		if _, err := strconv.Atoi(k); err == nil {
+			key = k
+		}
+		vals["inputs["+key+"].default_value"] = resolveRefs(v)
 	}
 	return vals
 }

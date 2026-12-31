@@ -132,3 +132,105 @@ func countProj(r reply) int {
 	}
 	return n
 }
+
+// TestProjectTextureFallback: where a view has nothing to project, the
+// material's own colour shows. Off the image (CLIP; EXTEND smeared a face
+// close-up's chin down the neck), on the photo's backdrop (the model wider
+// than the photo showed white halos), and outside the view's region (a
+// turnaround's neighbouring figure).
+func TestProjectTextureFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	s := newSession(t, ctx)
+	dir := t.TempDir()
+	red, grey, green := color.NRGBA{255, 0, 0, 255}, color.NRGBA{230, 230, 230, 255}, color.NRGBA{0, 255, 0, 255}
+	blue := color.NRGBA{0, 0, 255, 255}
+	// 200x100: red | backdrop grey | the next figure, green
+	sheet := image.NewNRGBA(image.Rect(0, 0, 200, 100))
+	for y := 0; y < 100; y++ {
+		for x := 0; x < 200; x++ {
+			c := red
+			if x >= 100 {
+				c = green
+			} else if x >= 50 {
+				c = grey
+			}
+			sheet.SetNRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, sheet); err != nil {
+		t.Fatal(err)
+	}
+	sheetPath := filepath.Join(dir, "sheet.png")
+	if err := os.WriteFile(sheetPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range []string{"Cube", "Light", "Camera"} {
+		s.call("blender_delete_object", map[string]any{"name": o})
+	}
+	s.must("blender_create_object", map[string]any{"type": "cube", "name": "Box", "size": 2})
+	s.must("blender_create_material", map[string]any{"name": "Own", "color": []float64{0, 0, 1}})
+	s.must("blender_assign_material", map[string]any{"object": "Box", "material": "Own"})
+	s.must("blender_add_node", map[string]any{"material": "Own", "type": "ShaderNodeEmission", "name": "Glow"})
+	s.must("blender_link_nodes", map[string]any{"material": "Own", "from_node": "Glow", "from_socket": "Emission", "to_node": "Material Output", "to_socket": "Surface"})
+	s.must("blender_set", map[string]any{"path": "bpy.context.scene.view_settings", "values": map[string]any{"view_transform": "Standard", "look": "None"}})
+	s.must("blender_set_render_settings", map[string]any{"engine": "CYCLES", "samples": 4, "resolution_x": 64, "resolution_y": 64, "resolution_percentage": 100})
+	s.must("blender_create_camera", map[string]any{"name": "FrontCam", "location": []float64{0, -10, 0}, "look_at_object": "Box", "ortho_scale": 3})
+
+	shoot := func(name string) image.Image {
+		path := filepath.Join(dir, name+".png")
+		s.must("blender_render", map[string]any{"camera": "FrontCam", "path": path})
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return img
+	}
+	glow := func(r reply) {
+		s.must("blender_link_nodes", map[string]any{"material": "Own", "from_node": r.json["output_node"], "from_socket": r.json["output_socket"], "to_node": "Glow", "to_socket": "Color"})
+	}
+	// 0.04 m/px: the 2 m cube spans 50 px. The world origin sits 10 px from
+	// the image's top, so the cube's upper part is above the image.
+	for _, tc := range []struct {
+		name   string
+		args   map[string]any
+		checks []struct {
+			x, y int
+			want color.NRGBA
+			what string
+		}
+	}{
+		{"backdrop and off-image", map[string]any{"views": []map[string]any{{"view": "FRONT", "origin": []float64{50, 10}}}, "background": []int{230, 230, 230}},
+			[]struct {
+				x, y int
+				want color.NRGBA
+				what string
+			}{{20, 45, red, "subject"}, {44, 45, blue, "backdrop"}, {32, 16, blue, "above the image"}}},
+		// a rerun: the fallback is still the material's blue, read through the first projection
+		{"region", map[string]any{"views": []map[string]any{{"view": "FRONT", "origin": []float64{90, 10}, "region": []int{0, 0, 100, 100}}}},
+			[]struct {
+				x, y int
+				want color.NRGBA
+				what string
+			}{{20, 45, grey, "inside the region"}, {50, 45, blue, "the next figure, outside the region"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := map[string]any{"material": "Own", "image": sheetPath, "scale": 0.04}
+			for k, v := range tc.args {
+				args[k] = v
+			}
+			glow(s.must("blender_project_texture", args))
+			img := shoot(strings.ReplaceAll(tc.name, " ", "_"))
+			for _, c := range tc.checks {
+				if got := color.NRGBAModel.Convert(img.At(c.x, c.y)).(color.NRGBA); !closeColour(got, c.want, 40) {
+					t.Errorf("%s at (%d, %d) is %v, want %v", c.what, c.x, c.y, got, c.want)
+				}
+			}
+		})
+	}
+}

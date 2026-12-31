@@ -19,7 +19,7 @@ import (
 // (each tool took one pydantic model), optional fields left out so its
 // defaults apply. Each row checks what the original promised. Where we
 // differ on purpose, the row asserts our documented behaviour instead, so
-// a change shows up here. docs/parity.md has the reasons.
+// a change shows up here. The README's "Coming from the original" has them.
 func TestParityWithOriginal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()

@@ -53,12 +53,45 @@ Thanks to the original for the idea.
 | glTF export on Blender 4.2+ | fails (`export_colors` was removed) | works                                                |
 | custom properties in the GLB | dropped (`export_extras` never set) | exported as glTF extras, which Godot reads as metadata |
 
-The original's calls still work unchanged: its `{"params": {...}}` argument
-shape, its defaults (`create_object` makes a cube when no type is given), its
-value ranges, and `blender_check_connection`, which answers from
-`blender_status`. `TestParityWithOriginal` replays all 21 of its tools
-against Blender; [docs/parity.md](docs/parity.md) lists every difference and
-compares this server with ahujasid's as well.
+### Coming from the original
+
+Its calls work unchanged, checked by `TestParityWithOriginal`, which replays
+all 21 of its tools against Blender:
+- its `{"params": {...}}` argument shape;
+- its defaults (`create_object` makes a cube when no type is given) and its
+  value ranges (PBR values 0–1, fps 1–240);
+- `blender_check_connection`, which answers from `blender_status` and adds
+  `connected`.
+
+Most tools take more than they did; for example `set_transform` also takes
+`rotation` in degrees.
+
+What does differ:
+- **Port 9878**, not 9877 (`BLENDER_MCP_PORT`), so both can run side by side
+  while you move over. An old client config pointing at 9877 reaches
+  nothing.
+- **`execute_python` returns `{stdout, result}`** with `result` as JSON. The
+  original returned `{executed, output}`, with `output` being `str(_result)`.
+- **A token** guards the connection, so another local process can't drive
+  your Blender.
+
+### Compared with ahujasid/mcp-for-blender
+
+[ahujasid/mcp-for-blender](https://github.com/ahujasid/mcp-for-blender) is
+the most widely used Blender MCP (surveyed at version 2.7.1, December 2026).
+What it has, and where this server stands:
+
+| | ahujasid | this |
+|---|---|---|
+| Raw Python | prints only | prints, `_result` as JSON, traceback on error |
+| Seeing the scene | `look` | `viewport_capture`, `render`, `contact_sheet` |
+| Poly Haven search and import | yes | yes (opt-in `assets` group) |
+| Sketchfab, Poly Pizza | yes | no |
+| Texture onto an object | replaces all its material slots | `polyhaven_import apply_to` |
+| AI generation (Tripo, Hunyuan3D, Rodin, Meshy), cloud rendering | yes, paid third-party services | no, by choice: each needs an account and a key |
+| Telemetry | on by default | none |
+| Remote Blender | yes, unauthenticated | loopback only |
+| Modelling, materials, rigging, checks, export | through raw Python | about 80 dedicated tools |
 
 ### Why there is still some Python
 

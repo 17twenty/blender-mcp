@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -33,10 +34,23 @@ func add[In any](s *Server, t *mcp.Tool, fn handler[In]) {
 		}
 		out, err := fn(ctx, req, in)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, explainDrop(t.Name, err)
 		}
 		return nil, out, nil
 	})
+}
+
+// explainDrop turns a connection that died under a call into advice. Bare,
+// it read "blender connection closed: EOF", which in the T-pose build hid
+// that join_objects had crashed the whole app and lost unsaved work.
+func explainDrop(tool string, err error) error {
+	if !errors.Is(err, bridge.ErrClosed) {
+		return err
+	}
+	return fmt.Errorf("%s: the connection to Blender dropped while this call was running, so Blender may have crashed (%w). "+
+		"Unsaved work in that Blender is lost unless File > Recover > Last Session or Auto Save has it. "+
+		"Live mode: reopen Blender and reconnect; headless: the next call starts a fresh, empty Blender. "+
+		"If this call is what crashed it, change the arguments before retrying", tool, err)
 }
 
 var (

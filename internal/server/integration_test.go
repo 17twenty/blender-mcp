@@ -503,6 +503,25 @@ func TestHeadlessIntegration(t *testing.T) {
 				t.Errorf("hair_root_tip attribute: %s", r.text)
 			}
 		}},
+		// HairUV runs across each ribbon (U) and root to tip (V): the first
+		// face's corners are root-left, root-right, then a step up the strand.
+		{tool: "blender_execute_python", args: map[string]any{"code": `me = bpy.data.objects["Groom"].data
+uv = me.uv_layers["HairUV"].data
+_result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, check: func(t *testing.T, r result) {
+			res, _ := r.json["result"].([]any)
+			if len(res) != 5 {
+				t.Fatalf("got %s", r.text)
+			}
+			c := func(i int) []float64 { return vec(res[i]) }
+			if c(0)[0] != 0 || c(1)[0] != 1 || c(0)[1] != 0 || c(2)[1] <= 0 || math.Abs(num(res[4])-1) > 1e-6 {
+				t.Errorf("HairUV corners %v %v %v, max V %v", c(0), c(1), c(2), res[4])
+			}
+		}},
+		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["Groom"].data.attributes["hair_root_tip"]`, "props": []string{"data_type", "domain"}}, check: func(t *testing.T, r result) {
+			if r.json["data_type"] != "FLOAT" || r.json["domain"] != "POINT" {
+				t.Errorf("hair_root_tip attribute: %s", r.text)
+			}
+		}},
 		{tool: "blender_measure", args: map[string]any{"objects": []string{"Groom"}, "heights": []float64{1.5}}, check: func(t *testing.T, r result) {
 			mn, mx := vec(r.json["min"]), vec(r.json["max"])
 			if mx[2] > 1.5+0.09+0.01 || mn[2] > 1.40 {

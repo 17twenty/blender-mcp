@@ -116,6 +116,10 @@ type Params struct {
 	Clumps       int     `json:"clumps,omitempty" jsonschema:"number of clump guides"`
 	Clump        float64 `json:"clump,omitempty" jsonschema:"0..1, how strongly tips pull to their clump guide"`
 	Frizz        float64 `json:"frizz,omitempty" jsonschema:"amplitude of waviness toward the tips"`
+	PartCover    float64 `json:"part_cover,omitempty" jsonschema:"strands rooted within this distance of the part lean over it first, so the parting reads as a thin line, not bare scalp"`
+	CutZ         float64 `json:"cut_z,omitempty" jsonschema:"hemline: tips are cut where they drop below this height at the back centre (0 = no cut, lengths only)"`
+	CutCurve     float64 `json:"cut_curve,omitempty" jsonschema:"how much the hemline rises toward the front and sides (a U-shaped cut), in metres"`
+	CutJitter    float64 `json:"cut_jitter,omitempty" jsonschema:"soft variation of the hemline per strand, in metres"`
 	Split        float64 `json:"split,omitempty" jsonschema:"0..1, on body colliders push strands rooted behind the head's centre down the back and the rest down the front, instead of out along the shoulders"`
 	// Colliders keep strands out of the neck, shoulders and back.
 	Colliders []Ellipsoid `json:"colliders,omitempty" jsonschema:"ellipsoids the strands drape over: neck, shoulders, upper back"`
@@ -229,6 +233,12 @@ func (p Params) comb(r root) Vec {
 	// Front: away from the parting. Back: mostly straight down, so the
 	// crown does not open into a whorl gap.
 	dir := Vec{side, 0, 0}.mul(a).add(radial.mul(1 - a)).norm().add(Vec{0, 0, -0.35 - 1.2*b})
+	if d := math.Abs(r.pos[0] - p.PartX); p.PartCover > 0 && d < p.PartCover && r.pos[1] < p.Skull.Center[1] {
+		// Beside the part, strands first lean back over it before combing
+		// away, so the line reads as a thin parting rather than a bare
+		// strip of scalp with a dark notch.
+		dir = dir.add(Vec{-side * 1.8 * (1 - d/p.PartCover), 0, 0})
+	}
 	// Lie along the scalp: drop the normal component, keep a little lift.
 	dir = dir.sub(r.normal.mul(dir.dot(r.normal))).add(r.normal.mul(0.12))
 	return dir.norm()
@@ -312,6 +322,54 @@ func (p Params) path(r root, off, length float64, frizzPhase [4]float64) []Vec {
 	return pts
 }
 
+// hemZ is the cut height under a strand whose tip hangs at x, y: CutZ at
+// the back centre, rising by CutCurve toward the front and sides.
+func (p Params) hemZ(x, y float64) float64 {
+	c := p.Skull.Center
+	front := math.Max(0, (c[1]-y)/0.12) // 0 behind the head's centre, 1 by the chest
+	side := math.Min(1, math.Abs(x-c[0])/0.15)
+	return p.CutZ + p.CutCurve*math.Max(front, side*side)
+}
+
+// cut trims a strand where it first drops below the hemline (with
+// CutJitter of soft variation) and resamples it to the same point count.
+// Random lengths alone left a jagged sawtooth hem.
+func (p Params) cut(pts []Vec, u float64) []Vec {
+	n := len(pts)
+	arc := make([]float64, n)
+	for i := 1; i < n; i++ {
+		arc[i] = arc[i-1] + pts[i].sub(pts[i-1]).len()
+	}
+	end := arc[n-1]
+	for i := 1; i < n; i++ {
+		z := p.hemZ(pts[i][0], pts[i][1]) + p.CutJitter*(u*2-1)
+		if pts[i][2] < z {
+			a, b := pts[i-1], pts[i]
+			t := 0.0
+			if a[2] != b[2] {
+				t = math.Max(0, math.Min(1, (a[2]-z)/(a[2]-b[2])))
+			}
+			end = arc[i-1] + t*(arc[i]-arc[i-1])
+			break
+		}
+	}
+	out := make([]Vec, n)
+	j := 1
+	for i := range n {
+		s := end * float64(i) / float64(n-1)
+		for j < n-1 && arc[j] < s {
+			j++
+		}
+		seg := arc[j] - arc[j-1]
+		t := 0.0
+		if seg > 0 {
+			t = math.Max(0, math.Min(1, (s-arc[j-1])/seg))
+		}
+		out[i] = pts[j-1].lerp(pts[j], t)
+	}
+	return out
+}
+
 // Generate grows the groom.
 func Generate(p Params) (Groom, error) {
 	if err := p.defaults(); err != nil {
@@ -355,6 +413,9 @@ func Generate(p Params) (Groom, error) {
 				target := gp[min(i, len(gp)-1)].add(r.pos.sub(guides[best].r.pos).mul(1 - t))
 				pts[i], _ = p.collide(pts[i].lerp(target, p.Clump*t*t), off)
 			}
+		}
+		if p.CutZ != 0 {
+			pts = p.cut(pts, rng.Float64())
 		}
 		base := len(g.Verts)
 		sv := float32(rng.Float64())

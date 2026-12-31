@@ -24,6 +24,8 @@ func (s *Server) registerHair() {
 			"falling under gravity, clumped and frizzed, kept out of the skull and of collider ellipsoids (neck, shoulders, back). " +
 			"Fit skull to the head mesh (blender_measure). For volume, call it more than once: a short dense under-layer, then longer top layers. " +
 			"Hairline heights are world Z: front_z at the forehead, side_z at the temples, back_z at the nape. " +
+			"cut_z gives a clean hemline (grow strands longer than it), part_cover lays strands over the parting. " +
+			"The mesh gets a HairUV map (U across each strand, V root to tip) for anisotropic shading along the strand. " +
 			"Defaults: count 4000, segments 16, width 0.0012, taper 0.2, gravity 0.5. Seeded, so the same call gives the same groom.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in hairIn) (any, error) {
 		if in.Name == "" {
@@ -52,11 +54,23 @@ func (s *Server) registerHair() {
 			}
 		}
 		me := bridge.Obj(name) + ".data"
+		// UV along each strand: U 0..1 across the ribbon, V 0 at the root
+		// to 1 at the tip, one entry per face corner. With no tangent along
+		// the strand the shader could not be anisotropic, and the hair
+		// showed one broad plastic highlight down the back.
+		uv := make([]float32, 0, len(g.Faces)*8)
+		for _, f := range g.Faces {
+			for _, v := range f {
+				uv = append(uv, float32(v%2), g.RootTip[v])
+			}
+		}
 		steps := []bridge.Step{
 			bridge.Call(me+".attributes.new", "hair_root_tip", "FLOAT", "POINT"),
 			bridge.Call("$0.data.foreach_set", "value", g.RootTip),
 			bridge.Call(me+".attributes.new", "hair_strand", "FLOAT", "POINT"),
 			bridge.Call("$2.data.foreach_set", "value", g.Strand),
+			bridge.Call(me+".uv_layers.new").KW(map[string]any{"name": "HairUV"}),
+			bridge.Call("$4.data.foreach_set", "uv", uv),
 		}
 		if in.Material != "" {
 			steps = append(steps, bridge.Call(me+".materials.append", bridge.Ref(bridge.Item("bpy.data.materials", in.Material))))
@@ -65,7 +79,7 @@ func (s *Server) registerHair() {
 			return nil, err
 		}
 		return map[string]any{"name": name, "strands": g.Strands, "vertices": len(g.Verts), "faces": len(g.Faces),
-			"attributes": []string{"hair_root_tip", "hair_strand"}, "material": in.Material}, nil
+			"attributes": []string{"hair_root_tip", "hair_strand"}, "uv_map": "HairUV", "material": in.Material}, nil
 	})
 }
 

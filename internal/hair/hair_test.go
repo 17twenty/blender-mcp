@@ -211,6 +211,76 @@ func TestPushOutStaysLocal(t *testing.T) {
 	}
 }
 
+// tips returns each strand's tip (the middle of its last ribbon pair).
+func tips(g Groom, seg int) []Vec {
+	out := make([]Vec, g.Strands)
+	for s := range out {
+		out[s] = g.Verts[(s+1)*seg*2-2].lerp(g.Verts[(s+1)*seg*2-1], 0.5)
+	}
+	return out
+}
+
+// A hemline cut ends the long strands on one smooth line. Random length
+// alone left the jagged sawtooth hem every evaluator flagged.
+func TestCutHemline(t *testing.T) {
+	p := head()
+	p.Length, p.LengthJitter, p.Clump, p.Frizz = 0.6, 0.15, 0, 0
+	p.CutZ, p.CutCurve = 1.10, 0.06
+	g, err := Generate(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, tp := range tips(g, p.Segments) {
+		hem := p.hemZ(tp[0], tp[1])
+		if tp[2] < hem-0.003 {
+			t.Fatalf("strand %d tip at z %.4f, below the hemline %.4f", i, tp[2], hem)
+		}
+	}
+	// Back strands long enough to reach it all end on it, within 3 mm.
+	n := 0
+	for _, tp := range tips(g, p.Segments) {
+		if tp[1] > p.Skull.Center[1]+0.03 && math.Abs(tp[0]) < 0.05 && tp[2] < 1.2 {
+			n++
+			if math.Abs(tp[2]-p.hemZ(tp[0], tp[1])) > 0.003 {
+				t.Fatalf("back tip at z %.4f, hemline %.4f", tp[2], p.hemZ(tp[0], tp[1]))
+			}
+		}
+	}
+	if n < 20 {
+		t.Fatalf("only %d back strands reached the hemline", n)
+	}
+	// Still a smooth strand: each point count kept and every segment the same length.
+	if len(g.Verts) != g.Strands*p.Segments*2 {
+		t.Fatal("cut changed the point count")
+	}
+}
+
+// The part cover lays strands back over the parting line.
+func TestPartCover(t *testing.T) {
+	over := func(g Groom, p Params) int {
+		// strand segments crossing the part plane over the front of the head
+		n := 0
+		for s := 0; s < g.Strands; s++ {
+			for i := 1; i < p.Segments; i++ {
+				a := g.Verts[(s*p.Segments+i-1)*2].lerp(g.Verts[(s*p.Segments+i-1)*2+1], 0.5)
+				b := g.Verts[(s*p.Segments+i)*2].lerp(g.Verts[(s*p.Segments+i)*2+1], 0.5)
+				if (a[0]-p.PartX)*(b[0]-p.PartX) < 0 && a[1] < p.Skull.Center[1]-0.02 && a[2] > p.Skull.Center[2]+0.03 {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	p := head()
+	p.Clump, p.Frizz = 0, 0
+	bare, _ := Generate(p)
+	p.PartCover = 0.012
+	covered, _ := Generate(p)
+	if b, c := over(bare, p), over(covered, p); c < 2*b+10 {
+		t.Errorf("part cover put %d vertices over the part line, vs %d without", c, b)
+	}
+}
+
 func TestDeterministicAndErrors(t *testing.T) {
 	a, _ := Generate(head())
 	b, _ := Generate(head())

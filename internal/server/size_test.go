@@ -45,9 +45,10 @@ func TestToolListSize(t *testing.T) {
 		opts   Options
 		budget int // bytes; a regression guard, not a target
 	}{
-		// 56k: +2k for loft and compare_to_reference, the T-pose build's
-		// missing tools. They sit outside core, which keeps its budget.
-		{"all", Options{Python: true}, 56_000},
+		// 58k: +4k over 54k for the T-pose build's missing tools (loft,
+		// compare_to_reference, project_texture, reference_image,
+		// inflate_silhouette). They sit outside core, which keeps its budget.
+		{"all", Options{Python: true}, 58_000},
 		{"core", Options{Python: true, Groups: core}, 29_000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

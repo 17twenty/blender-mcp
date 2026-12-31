@@ -109,6 +109,14 @@ func TestHeadlessIntegration(t *testing.T) {
 		return args
 	}
 	var selfIoU float64
+	// A two-view sheet for reference_image: 0.01 m/px, a 1.6 m figure.
+	var sheetPNG bytes.Buffer
+	if err := png.Encode(&sheetPNG, turnaround(260, 200, image.Rect(40, 20, 80, 180), image.Rect(160, 20, 185, 180))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sheet.png"), sheetPNG.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	steps := []struct {
 		tool    string
@@ -780,6 +788,18 @@ func TestHeadlessIntegration(t *testing.T) {
 		}},
 		{tool: "blender_project_texture", args: map[string]any{"material": "Steel", "image": filepath.Join(dir, "blank.png"), "scale": 0.01, "views": []map[string]any{{"view": "TOP", "origin": []float64{0, 0}}}}, wantErr: "not FRONT, BACK, LEFT or RIGHT"},
 		{tool: "blender_project_texture", args: map[string]any{"material": "Nope", "image": filepath.Join(dir, "blank.png"), "scale": 0.01, "views": []map[string]any{{"view": "FRONT", "origin": []float64{0, 0}}}}, wantErr: "Nope"},
+		// Reference image: cameras and the round trip are checked in
+		// TestReferenceImageRoundTrip on a clean scene; here, the numbers.
+		{tool: "blender_reference_image", args: map[string]any{"image": filepath.Join(dir, "sheet.png"), "height": 1.6, "views": []string{"FRONT", "LEFT"}, "heights": []float64{0.8}, "cameras": false}, check: func(t *testing.T, r result) {
+			views, _ := r.json["views"].([]any)
+			if num(r.json["scale"]) != 0.01 || len(views) != 2 {
+				t.Fatalf("want 0.01 m/px and two views: %s", r.text)
+			}
+			if e := views[0].(map[string]any)["edges"].([]any)[0].(map[string]any); num(e["from"]) != -0.2 || num(e["to"]) != 0.2 {
+				t.Errorf("front edges at 0.8 m: %v, want -0.2..0.2", e)
+			}
+		}},
+		{tool: "blender_reference_image", args: map[string]any{"image": filepath.Join(dir, "sheet.png"), "height": 1.6, "views": []string{"FRONT", "LEFT", "BACK"}, "cameras": false}, wantErr: "found 2 separate figures"},
 
 		// Export, import, save
 		{tool: "blender_export_gltf", args: map[string]any{"path": filepath.Join(dir, "out", "scene.glb")}, check: func(t *testing.T, r result) {

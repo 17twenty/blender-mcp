@@ -47,9 +47,11 @@ func (e Ellipsoid) level(p Vec, pad float64) float64 {
 
 // pushOut moves p onto the surface of the ellipsoid grown by pad if it is
 // inside, and returns the surface normal there (zero if p was outside).
-// It pushes along the surface normal (Newton steps on the level), not along
-// the ray from the centre: on a wide, flat shoulder ellipsoid the ray threw
-// a strand falling onto it 10 cm outward instead of lifting it onto it.
+// It pushes along the surface normal at p, not along the ray from the
+// centre: on a wide, flat shoulder ellipsoid the ray threw a strand falling
+// onto it 10 cm outward instead of lifting it onto it. The exit point along
+// the normal is the positive root of a quadratic, so it cannot overshoot
+// (Newton steps from deep inside flung one strand 40 cm away).
 func (e Ellipsoid) pushOut(p Vec, pad float64) (Vec, Vec) {
 	if e.level(p, pad) >= 1 {
 		return p, Vec{}
@@ -58,26 +60,26 @@ func (e Ellipsoid) pushOut(p Vec, pad float64) (Vec, Vec) {
 	grad := func(q Vec) Vec {
 		var g Vec
 		for i := range 3 {
-			g[i] = 2 * (q[i] - e.Center[i]) / (r[i] * r[i])
+			g[i] = (q[i] - e.Center[i]) / (r[i] * r[i])
 		}
 		return g
 	}
-	q := p
-	for range 8 {
-		f := e.level(q, pad)
-		f = f*f - 1
-		if f >= -1e-9 {
-			break
-		}
-		g := grad(q)
-		gg := g.dot(g)
-		if gg < 1e-12 {
-			// At the centre: no normal to follow, fall back to straight up.
-			q = e.Center.add(Vec{0, 0, r[2]})
-			break
-		}
-		q = q.sub(g.mul(f / gg))
+	n := grad(p)
+	if n.len() < 1e-12 {
+		n = Vec{0, 0, 1} // at the centre there is no normal: go up
 	}
+	n = n.norm()
+	// |(d + s n) / r|² = 1 with d = p - c: a s² + b s + c0 = 0, c0 < 0 inside.
+	var a, b, c0 float64
+	for i := range 3 {
+		d := p[i] - e.Center[i]
+		a += n[i] * n[i] / (r[i] * r[i])
+		b += 2 * d * n[i] / (r[i] * r[i])
+		c0 += d * d / (r[i] * r[i])
+	}
+	c0--
+	s := (-b + math.Sqrt(b*b-4*a*c0)) / (2 * a)
+	q := p.add(n.mul(s))
 	return q, grad(q).norm()
 }
 

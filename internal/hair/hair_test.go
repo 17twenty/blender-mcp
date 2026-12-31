@@ -2,6 +2,7 @@ package hair
 
 import (
 	"math"
+	"math/rand/v2"
 	"testing"
 )
 
@@ -180,6 +181,33 @@ func TestSplitFallsFrontAndBack(t *testing.T) {
 	}
 	if wp > 0.30 {
 		t.Errorf("split hair %.3f wide at the shoulders, want within 0.30", wp)
+	}
+}
+
+// pushOut lands on the surface from anywhere inside, never further than
+// the ellipsoid is wide. Newton steps from deep inside a flat ellipsoid
+// flung one strand 40 cm out.
+func TestPushOutStaysLocal(t *testing.T) {
+	e := Ellipsoid{Center: Vec{0, 0.03, 1.17}, Radii: Vec{0.13, 0.10, 0.16}}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 5000 {
+		p := e.Center.add(Vec{(rng.Float64()*2 - 1) * 0.13, (rng.Float64()*2 - 1) * 0.10, (rng.Float64()*2 - 1) * 0.16})
+		if e.level(p, 0.004) >= 1 {
+			continue
+		}
+		q, n := e.pushOut(p, 0.004)
+		if l := e.level(q, 0.004); math.Abs(l-1) > 1e-6 {
+			t.Fatalf("from %v landed at level %.6f", p, l)
+		}
+		if d := q.sub(p).len(); d > 2*0.164 {
+			t.Fatalf("from %v moved %.3f", p, d)
+		}
+		if n.len() < 0.99 {
+			t.Fatalf("no normal from %v", p)
+		}
+	}
+	if q, n := e.pushOut(e.Center, 0); q[2] <= e.Center[2] || n[2] <= 0 {
+		t.Fatalf("from the centre: %v %v, want up", q, n)
 	}
 }
 

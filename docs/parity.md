@@ -92,7 +92,38 @@ To be confirmed through the parity test, then listed in the README as fixed.
 
 ## The widely used one: ahujasid/mcp-for-blender
 
-*Survey in progress; this section is filled from the current repo.*
+Surveyed on 2026-12-31 from the current repo. The old `ahujasid/blender-mcp`
+name redirects there. It has about 42.7k stars, `pyproject.toml` version
+2.7.1, add-on 2.12, and the last commit is `b4b723b` (2026-12-29). Sources
+read: `README.md`, `src/blender_mcp/server.py` and `addon.py` on `main`.
+
+**It has changed since the goal's survey of 2026-12-30.** The Poly Haven
+tool family (`get_polyhaven_status`, `get_polyhaven_categories`,
+`search_polyhaven_assets`, `download_polyhaven_asset`, `set_texture`) has
+become two tools, `search_assets` and `import_asset`, across Poly Haven,
+Sketchfab and Poly Pizza. `set_texture` and `get_viewport_screenshot` are
+now add-on commands the server calls internally, not MCP tools. There are
+no MCP prompts any more (`asset_creation_strategy` is gone), and three
+resources (`blender://object|material|collection/{name}`) instead. The
+default port is 9876; the add-on can allow remote connections, with no
+authentication.
+
+| Capability (their tool) | Theirs | Ours | Status |
+|---|---|---|---|
+| Scene summary (`get_scene_info`: `query`, `root`, `fields`, `limit`) | filtered text summary with mesh/rig health | `get_scene_info`, `list_objects`, `get_object_info`, `mesh_check`, `check_game_ready` | superset in coverage. Their query/field filter on one call is **missing**; low value, since our tools are narrower. *(read)* |
+| Raw Python (`execute_blender_code`) | fresh namespace `{"bpy": bpy}`, stdout captured, returns the string "Code executed successfully: {stdout}"; errors with type, message and traceback; server timeout 180 s; optional safe-mode regex check | `execute_python`: `{stdout, result}`, traceback on error, no timeout; off with `BLENDER_MCP_PYTHON=off` | superset: we also return `_result`. Tested in Phase 3. *(read)* |
+| See the scene (`look`: viewport, camera, angles, frames; shading; `max_size`) | one image | `viewport_capture` (shading, view), `render`, `contact_sheet` (labelled multi-view) | same coverage *(read)*. Their `frames` (several frames in one image) is **missing**; it overlaps the "sprite and turntable" gap. |
+| Asset search (`search_assets`) | Poly Haven, Sketchfab, Poly Pizza | `polyhaven_search` (opt-in `assets` group) | **missing: Sketchfab and Poly Pizza**. Poly Haven same. *(read)* |
+| Asset import (`import_asset`, `apply_to`, `target_size`) | downloads and imports; Poly Haven textures go through `set_texture` | `polyhaven_import` (`apply_to`, `resolution`) | same for Poly Haven. **`target_size` (scale an import to a size) is missing.** *(read)* |
+| Texture onto an object (`set_texture`, internal) | new material per object; **removes all the object's slots**; wires colour (sRGB), roughness, metallic, normal (through a Normal Map node, preferring GL), displacement (Non-Color); relies on existing UVs | `polyhaven_import apply_to` also **clears all slots**, and relies on existing UVs; `add_texture` wires a single map | same, and both are hobbled the same way. Phase 4: keep other slots, unwrap when there are no UVs, and check the colour spaces and normal map wiring against theirs. *(read)* |
+| Poly Haven categories (`get_polyhaven_categories`, old) | now the `category` filter on `search_assets` | `polyhaven_search` `category` | same *(read)* |
+| AI generation (`generate_3d`, `rig_model`, `generate_gaussian_world`, `generate_image`, `generate_video`) | Tripo, Hunyuan3D, Rodin, Meshy, World Labs, fal; each behind an add-on toggle, some paid | none | **declined**: each needs a third-party account and key, often paid. Our `assets` group is the place if one is ever wanted. Humanoid rigging without a service is covered differently by `auto_skin` and `rig_mechanical`. |
+| Cloud rendering (`render_cloud`) | RenderBoy, paid | none | **declined**: paid third-party service. |
+| Telemetry and feedback (`disable_telemetry`, `record_trajectory_feedback`) | collects prompts, code, screenshots and scene data by default | we collect nothing | **declined by design**: no telemetry. |
+| Chat-app UI (`search_mentions`, `open_viewport`, `viewport_latest`, `viewport_capture`, `viewport_pick`) | serve their client app's viewport panel and @-mentions | none | **declined**: tied to their app, not to MCP clients in general. |
+| Add-on status (`get_addon_status`, optional self-update) | version match, enabled services | `blender_status`; the protocol check refuses a mismatched add-on; `blender-mcp reload` | same; self-update from a tool call **declined** (it writes into Blender's add-on folder). |
+| Remote Blender (`--host`, `BLENDER_HOST`, allow remote connections) | yes, no auth (README suggests an SSH tunnel) | loopback only | **missing**. Phase 6 decides: remote needs auth first, and we have a token. |
+| Resources (`blender://object/{name}` and others) | 3 resource templates | none | **missing**; low value next to `get_object_info`. Phase 6 decides. |
 
 ## Our tools with no counterpart in either
 
@@ -114,5 +145,7 @@ generic import/export; captures (`viewport_capture`, `render`,
 
 - **Poly Haven `apply_to` wipes the object's other material slots.**
   `internal/server/assets.go` clears every slot and then appends the new
-  material, and it leaves UVs to the agent. This is the case the goal calls
-  out: to fix in Phase 4 (keep other slots; unwrap when there are no UVs).
+  material, and it leaves UVs to the agent. ahujasid's `set_texture` does
+  the same, so this matches the reference rather than lagging it. The goal
+  still asks for better: keep the other slots, and unwrap when there are no
+  UVs (Phase 4).

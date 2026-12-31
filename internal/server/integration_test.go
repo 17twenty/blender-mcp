@@ -764,6 +764,22 @@ func TestHeadlessIntegration(t *testing.T) {
 		}},
 		{tool: "blender_compare_to_reference", args: cmp(map[string]any{"reference": filepath.Join(dir, "cmp.png"), "region": []int{100, 0, 160, 120}}), wantErr: "outside the 160x240 image"},
 		{tool: "blender_compare_to_reference", args: cmp(map[string]any{"reference": filepath.Join(dir, "nope.png")}), wantErr: "no such file"},
+		// Project texture: pixels are checked in TestProjectTexturePixels on
+		// a clean scene; here, that it drives Base Color on a material in
+		// use and leaves the material's other nodes alone.
+		{tool: "blender_project_texture", args: map[string]any{"material": "Steel", "image": filepath.Join(dir, "blank.png"), "scale": 0.01,
+			"views": []map[string]any{{"view": "FRONT", "origin": []float64{80, 60}}, {"view": "LEFT", "origin": []float64{80, 60}}}}, check: func(t *testing.T, r result) {
+			if r.json["output_node"] != "Proj Result" || num(r.json["nodes"]) < 10 {
+				t.Errorf("unexpected projection: %s", r.text)
+			}
+		}},
+		{tool: "blender_list_nodes", args: map[string]any{"material": "Steel"}, check: func(t *testing.T, r result) {
+			if !strings.Contains(r.text, `"Proj Result"`) || !strings.Contains(r.text, `"Principled BSDF"`) || !strings.Contains(r.text, `"Base Color"`) {
+				t.Errorf("Base Color should be fed by Proj Result: %s", r.text)
+			}
+		}},
+		{tool: "blender_project_texture", args: map[string]any{"material": "Steel", "image": filepath.Join(dir, "blank.png"), "scale": 0.01, "views": []map[string]any{{"view": "TOP", "origin": []float64{0, 0}}}}, wantErr: "not FRONT, BACK, LEFT or RIGHT"},
+		{tool: "blender_project_texture", args: map[string]any{"material": "Nope", "image": filepath.Join(dir, "blank.png"), "scale": 0.01, "views": []map[string]any{{"view": "FRONT", "origin": []float64{0, 0}}}}, wantErr: "Nope"},
 
 		// Export, import, save
 		{tool: "blender_export_gltf", args: map[string]any{"path": filepath.Join(dir, "out", "scene.glb")}, check: func(t *testing.T, r result) {

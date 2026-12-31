@@ -257,7 +257,8 @@ Klaudia's tool search, pay neither up front.
   front/right/top/three-quarter views in one image; works headless)
 - **Reference**: `compare_to_reference` (render from a camera and score it against a region of a
   reference image: outline overlap, colour error, which way to move, and a red/blue difference
-  image) for iterating a model towards a turnaround sheet
+  image) for iterating a model towards a turnaround sheet; `project_texture` (paint a material
+  from front/side/back views projected in world space and blended by facing, no UVs needed)
 - **Escape hatches**: `get`, `set`, `call_operator` (any data path or operator),
   `execute_python`
 - **Assets** (opt-in: `BLENDER_MCP_TOOLS=all,assets`): `polyhaven_search`, `polyhaven_import`.

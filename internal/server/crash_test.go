@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -47,17 +48,28 @@ func TestExplainDrop(t *testing.T) {
 	}
 }
 
-// TestCrashMidCall kills a headless Blender in the middle of a tool call,
-// as the join_objects crash did to the live app, and checks the agent is
-// told so, and that the next call gets a working Blender again.
-func TestCrashMidCall(t *testing.T) {
+// session is a server on its own headless Blender, for tests that need a
+// fresh scene or that kill Blender, apart from the main integration run.
+type session struct {
+	t   *testing.T
+	ctx context.Context
+	cs  *mcp.ClientSession
+}
+
+type reply struct {
+	text  string
+	isErr bool
+	json  map[string]any
+	image []byte
+}
+
+func newSession(t *testing.T, ctx context.Context) *session {
+	t.Helper()
 	if os.Getenv("BLENDER_MCP_INTEGRATION") == "" {
 		t.Skip("set BLENDER_MCP_INTEGRATION=1 to run against a real Blender")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
 	m := bridge.NewManager(bridge.Config{Mode: bridge.ModeHeadless, Log: testLog{t}})
-	defer m.Close()
+	t.Cleanup(m.Close)
 	ct, st := mcp.NewInMemoryTransports()
 	if _, err := New(m, "test", Options{Python: true}).Connect(ctx, st, nil); err != nil {
 		t.Fatal(err)
@@ -66,19 +78,49 @@ func TestCrashMidCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cs.Close()
+	t.Cleanup(func() { cs.Close() })
+	return &session{t, ctx, cs}
+}
+
+func (s *session) call(name string, args map[string]any) reply {
+	s.t.Helper()
+	res, err := s.cs.CallTool(s.ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		s.t.Fatalf("%s: %v", name, err)
+	}
+	r := reply{isErr: res.IsError}
+	for _, c := range res.Content {
+		switch c := c.(type) {
+		case *mcp.TextContent:
+			r.text += c.Text
+		case *mcp.ImageContent:
+			r.image = c.Data
+		}
+	}
+	_ = json.Unmarshal([]byte(r.text), &r.json)
+	return r
+}
+
+// must calls a tool that has to succeed.
+func (s *session) must(name string, args map[string]any) reply {
+	s.t.Helper()
+	r := s.call(name, args)
+	if r.isErr {
+		s.t.Fatalf("%s: %s", name, r.text)
+	}
+	return r
+}
+
+// TestCrashMidCall kills a headless Blender in the middle of a tool call,
+// as the join_objects crash did to the live app, and checks the agent is
+// told so, and that the next call gets a working Blender again.
+func TestCrashMidCall(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	s := newSession(t, ctx)
 	call := func(name string, args map[string]any) (string, bool) {
-		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		var text string
-		for _, c := range res.Content {
-			if c, ok := c.(*mcp.TextContent); ok {
-				text += c.Text
-			}
-		}
-		return text, res.IsError
+		r := s.call(name, args)
+		return r.text, r.isErr
 	}
 
 	for _, tc := range []struct {

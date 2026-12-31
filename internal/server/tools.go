@@ -86,7 +86,7 @@ var Groups = []struct {
 	{"checks", (*Server).registerChecks, false},
 	{"rigging", func(s *Server) { s.registerRigging(); s.registerSkinning() }, false},
 	// Matching a model to reference images, as the T-pose build needed.
-	{"reference", (*Server).registerCompare, false},
+	{"reference", func(s *Server) { s.registerCompare(); s.registerProject() }, false},
 	{"generic", (*Server).registerGeneric, false},
 	{"assets", (*Server).registerAssets, true},
 }

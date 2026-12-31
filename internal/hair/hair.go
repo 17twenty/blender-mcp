@@ -233,7 +233,7 @@ func (p Params) comb(r root) Vec {
 		// of scalp. Leaning them over without switching sides dropped them
 		// straight down over the face.
 		u := math.Abs(math.Mod(r.pos[1]*7919+r.pos[2]*104729, 1))
-		if u < 0.85*(1-d/p.PartCover) {
+		if u < 0.5*(1-d/p.PartCover) {
 			side = -side
 		}
 	}

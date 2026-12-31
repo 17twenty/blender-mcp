@@ -26,7 +26,8 @@ import (
 // 6: the reload command; stopping the server drops its clients.
 // 7: no list cap (64 MB reply limit instead); NaN-safe replies; exec
 // results at full depth, tracebacks of the agent's code, exit() caught.
-const Protocol = 7
+// 8: edit-mode ops select only their own objects while in the mode.
+const Protocol = 8
 
 // Hello is the add-on's first line on a new connection, plus the open file,
 // which the add-on reveals only after authentication.

@@ -74,7 +74,7 @@ import traceback
 import bpy
 import mathutils
 
-PROTOCOL = 7
+PROTOCOL = 8
 DEFAULT_PORT = 9878
 READY_PREFIX = "BLENDER_MCP_READY"
 
@@ -600,7 +600,20 @@ def _run_op(step, results):
     scope = bpy.context.temp_override(**override) if override else contextlib.nullcontext()
     with scope:
         previous = bpy.context.mode
+        reselected = []
         if mode and not previous.startswith(mode):
+            # mode_set takes every *selected* mesh into edit mode with the
+            # active one, from the view layer's own flags, not the override:
+            # edit_mesh "Target" with the user's Cube still selected deleted
+            # the Cube's faces too. So the view layer selects exactly the
+            # step's objects while in the mode, then gets the user's back.
+            keep = override.get("selected_objects") or ([active] if active is not None else None)
+            if keep is not None:
+                keep = {o.name for o in keep}
+                for o in bpy.context.view_layer.objects:
+                    if o.select_get() != (o.name in keep):
+                        reselected.append((o, o.select_get()))
+                        o.select_set(o.name in keep)
             bpy.ops.object.mode_set(mode=mode)
         try:
             result = op(**kwargs)
@@ -617,6 +630,9 @@ def _run_op(step, results):
             if mode and bpy.context.mode != previous:
                 # context.mode says EDIT_MESH where mode_set wants EDIT.
                 bpy.ops.object.mode_set(mode="EDIT" if previous.startswith("EDIT") else previous)
+            for o, was in reselected:
+                with contextlib.suppress(ReferenceError):  # the op may have deleted it
+                    o.select_set(was)
     if "CANCELLED" in result:
         raise RuntimeError(f"bpy.ops.{step['op']} was cancelled (wrong context, or nothing to act on)")
     return {"result": sorted(result), "active_object": _to_json(bpy.context.view_layer.objects.active, 0)}

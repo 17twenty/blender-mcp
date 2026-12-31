@@ -4,10 +4,14 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/17twenty/blender-mcp/internal/polyhaven"
 )
 
 // Options are the server's safety settings.
 type Options struct {
+	// PolyHaven replaces the live Poly Haven client, for tests.
+	PolyHaven *polyhaven.Client
 	// Python false (BLENDER_MCP_PYTHON=off) removes blender_execute_python
 	// and holds every caller-supplied path, property and operator to a
 	// grammar with no calls or expressions in it. Hiding the one tool is

@@ -94,7 +94,7 @@ What it has, and where this server stands:
 | Seeing the scene | `look` | `viewport_capture`, `render`, `contact_sheet` |
 | Poly Haven search and import | yes | yes (opt-in `assets` group) |
 | Sketchfab, Poly Pizza | yes | no |
-| Texture onto an object | replaces all its material slots | `polyhaven_import apply_to` |
+| Texture onto an object | replaces all its material slots; needs existing UVs | `polyhaven_import apply_to` replaces one slot and unwraps if needed |
 | AI generation (Tripo, Hunyuan3D, Rodin, Meshy), cloud rendering | yes, paid third-party services | no, by choice: each needs an account and a key |
 | Telemetry | on by default | none |
 | Remote Blender | yes, unauthenticated | loopback only |
@@ -284,7 +284,8 @@ Klaudia's tool search, pay neither up front.
   `loft` (skin cross-sections into torsos, limbs and hulls; superellipse or point rings)
 - **Modifiers**: `add_modifier`, `set_modifier`, `get_modifier`, `apply_modifier`, `remove_modifier`
 - **Materials**: `create_material`, `assign_material`, `set_material_color`,
-  `set_material_pbr`, `list_materials`, `add_texture`
+  `set_material_pbr`, `list_materials`, `add_texture` (colour, roughness, metallic, normal or
+  alpha maps, with colour spaces set; meshes using the material get UVs if they have none)
 - **Nodes** (materials, world, geometry nodes): `list_nodes`, `get_node`,
   `add_node`, `set_node`, `link_nodes`, `remove_node`
 - **Camera, light, world**: `create_camera`, `create_light`, `look_at`, `set_world` (colour or HDRI),
@@ -300,8 +301,9 @@ Klaudia's tool search, pay neither up front.
   `create_armature`, `add_bones`, `pose_bone`, `rig_mechanical` (one bone per hard-surface part at
   its pivot: doors, lids, wheels, turrets), `auto_skin` (automatic weights, unweighted-vertex
   report, weld-and-retry, influence cap for the engine)
-- **Godot & I/O**: `export_gltf`, `export_selected_gltf`, `set_godot_custom_properties`,
-  `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import`
+- **Godot & I/O**: `export_gltf` (whole scene, or just the `objects` named; textures embedded),
+  `export_selected_gltf`, `set_godot_custom_properties`,
+  `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import` (`target_size` scales an asset to metres)
 - **See it**: `viewport_capture` (with shading and view angle), `render`, `contact_sheet` (labelled
   front/right/top/three-quarter views in one image; works headless)
 - **Reference**: `compare_to_reference` (render from a camera and score it against a region of a
@@ -314,9 +316,10 @@ Klaudia's tool search, pay neither up front.
 - **Escape hatches**: `get`, `set`, `call_operator` (any data path or operator),
   `execute_python`
 - **Assets** (opt-in: `BLENDER_MCP_TOOLS=all,assets`): `polyhaven_search`, `polyhaven_import`.
-  CC0 HDRIs become the world lighting, textures become PBR materials, models are imported, each
-  tagged with its source and licence. Downloads are cached and MD5-checked. Powered by
-  [Poly Haven](https://polyhaven.com).
+  CC0 HDRIs become the world lighting, textures become PBR materials (`apply_to` puts one on an
+  object, replacing a single slot and keeping the rest, and unwraps it if it has no UVs), models
+  are imported (`target_size` scales them), each tagged with its source and licence. Downloads
+  are cached and MD5-checked. Powered by [Poly Haven](https://polyhaven.com).
 
 All tool names carry a `blender_` prefix.
 

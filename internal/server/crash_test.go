@@ -65,13 +65,18 @@ type reply struct {
 
 func newSession(t *testing.T, ctx context.Context) *session {
 	t.Helper()
+	return newSessionWith(t, ctx, Options{Python: true})
+}
+
+func newSessionWith(t *testing.T, ctx context.Context, opts Options) *session {
+	t.Helper()
 	if os.Getenv("BLENDER_MCP_INTEGRATION") == "" {
 		t.Skip("set BLENDER_MCP_INTEGRATION=1 to run against a real Blender")
 	}
 	m := bridge.NewManager(bridge.Config{Mode: bridge.ModeHeadless, Log: testLog{t}})
 	t.Cleanup(m.Close)
 	ct, st := mcp.NewInMemoryTransports()
-	if _, err := New(m, "test", Options{Python: true}).Connect(ctx, st, nil); err != nil {
+	if _, err := New(m, "test", opts).Connect(ctx, st, nil); err != nil {
 		t.Fatal(err)
 	}
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,7 +70,7 @@ type gltfIn struct {
 	Cameras        bool     `json:"cameras,omitempty"`
 	Lights         bool     `json:"lights,omitempty"`
 	Extras         *bool    `json:"extras,omitempty" jsonschema:"custom properties as glTF extras (Godot metadata); default true"`
-	Objects        []string `json:"objects,omitempty" jsonschema:"for export_selected_gltf: select exactly these first"`
+	Objects        []string `json:"objects,omitempty" jsonschema:"export exactly these objects (they become the selection); omit for the whole scene, or the current selection with export_selected_gltf"`
 }
 
 type exportIn struct {
@@ -78,7 +79,8 @@ type exportIn struct {
 }
 
 type importIn struct {
-	Path string `json:"path" jsonschema:"a .glb, .gltf, .fbx, .obj, .stl, .ply, .usd/.usdc/.usda, .abc or .svg file"`
+	Path       string  `json:"path" jsonschema:"a .glb, .gltf, .fbx, .obj, .stl, .ply, .usd/.usdc/.usda, .abc or .svg file"`
+	TargetSize float64 `json:"target_size,omitempty" jsonschema:"scale the import so its largest dimension is this many metres (assets come in centimetres, inches or anything)"`
 }
 
 func boneSteps(armature string, bones []bone, replace bool) []bridge.Step {
@@ -231,6 +233,9 @@ func (s *Server) registerAnimation() {
 }
 
 func (s *Server) gltf(ctx context.Context, req *mcp.CallToolRequest, in gltfIn, selected bool) (any, error) {
+	// objects on the whole-scene export was ignored: the file held every
+	// object, and a caller naming two got the default Cube as well.
+	selected = selected || len(in.Objects) > 0
 	path := absPath(or(in.Path, "//export.glb"))
 	if !strings.HasPrefix(path, "//") {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -345,9 +350,99 @@ func (s *Server) registerIO() {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"imported": path, "objects": added}, nil
+		out := map[string]any{"imported": path, "objects": added}
+		if in.TargetSize != 0 {
+			size, err := s.scaleTo(ctx, req, added, in.TargetSize)
+			if err != nil {
+				return nil, err
+			}
+			out["size"] = size
+		}
+		return out, nil
 	})
 }
+
+// scaleTo scales the roots of objects (those whose parent is not among
+// them) about the world origin, so the group's largest world-space
+// dimension is target metres, and returns the new [x, y, z] size.
+func (s *Server) scaleTo(ctx context.Context, req *mcp.CallToolRequest, objects []string, target float64) ([]float64, error) {
+	if target <= 0 {
+		return nil, fmt.Errorf("target_size is %g; it must be positive", target)
+	}
+	roots, geometry, err := s.rootsAndGeometry(ctx, req, objects)
+	if err != nil {
+		return nil, err
+	}
+	if len(geometry) == 0 {
+		return nil, fmt.Errorf("the import has no geometry to measure (empties, lights or cameras only)")
+	}
+	lo, hi, err := s.worldBounds(ctx, req, geometry)
+	if err != nil {
+		return nil, err
+	}
+	largest := math.Max(hi[0]-lo[0], math.Max(hi[1]-lo[1], hi[2]-lo[2]))
+	if largest <= 0 {
+		return nil, fmt.Errorf("the import has no extent to scale")
+	}
+	f := target / largest
+	var steps []bridge.Step
+	for _, r := range roots {
+		steps = append(steps, bridge.Set(bridge.Obj(r.name), map[string]any{
+			"scale":    []float64{r.scale[0] * f, r.scale[1] * f, r.scale[2] * f},
+			"location": []float64{r.location[0] * f, r.location[1] * f, r.location[2] * f},
+		}))
+	}
+	if _, err := s.batch(ctx, req, "scale import", steps...); err != nil {
+		return nil, err
+	}
+	return []float64{round6((hi[0] - lo[0]) * f), round6((hi[1] - lo[1]) * f), round6((hi[2] - lo[2]) * f)}, nil
+}
+
+type root struct {
+	name            string
+	scale, location []float64
+}
+
+// rootsAndGeometry splits objects into the roots of their hierarchy (whose
+// parent is not among them) and those with geometry to measure: an empty's
+// bound_box is a unit cube whatever its size, which would skew the scale.
+func (s *Server) rootsAndGeometry(ctx context.Context, req *mcp.CallToolRequest, objects []string) (roots []root, geometry []string, err error) {
+	in := map[string]bool{}
+	for _, o := range objects {
+		in[o] = true
+	}
+	var steps []bridge.Step
+	for _, o := range objects {
+		steps = append(steps, bridge.Get(bridge.Obj(o)).Props(map[string]string{
+			"type": "type", "parent": "parent.name", "scale": "scale", "location": "location",
+		}))
+	}
+	res, err := s.batch(ctx, req, "", steps...)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i, raw := range res {
+		st, err := decode[struct {
+			Type     string    `json:"type"`
+			Parent   *string   `json:"parent"`
+			Scale    []float64 `json:"scale"`
+			Location []float64 `json:"location"`
+		}](raw)
+		if err != nil {
+			return nil, nil, err
+		}
+		if st.Parent == nil || !in[*st.Parent] {
+			roots = append(roots, root{objects[i], st.Scale, st.Location})
+		}
+		switch st.Type {
+		case "MESH", "CURVE", "SURFACE", "FONT", "META":
+			geometry = append(geometry, objects[i])
+		}
+	}
+	return roots, geometry, nil
+}
+
+func round6(v float64) float64 { return math.Round(v*1e6) / 1e6 }
 
 // importFile imports a model and returns the objects it added.
 func (s *Server) importFile(ctx context.Context, req *mcp.CallToolRequest, path string) ([]string, error) {

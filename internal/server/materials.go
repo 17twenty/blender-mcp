@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/jpeg" // texture maps are often JPEG
 	"math"
+	"os"
 	"strconv"
 	"strings"
 
@@ -243,35 +246,12 @@ func (s *Server) registerMaterials() {
 		Name:        "blender_assign_material",
 		Description: "Put a material on an object (replacing the first slot by default).",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in assignMaterialIn) (any, error) {
-		obj := bridge.Obj(in.Object)
-		res, err := s.batch(ctx, req, "", bridge.Get(obj).Props(map[string]string{"slots": "=len(_o.material_slots)", "has_data": "=_o.data is not None and hasattr(_o.data, 'materials')"}))
-		if err != nil {
-			return nil, err
-		}
-		got, err := decode[struct {
-			Slots   int  `json:"slots"`
-			HasData bool `json:"has_data"`
-		}](res[0])
-		if err != nil {
-			return nil, err
-		}
-		if !got.HasData {
-			return nil, fmt.Errorf("%q cannot hold materials (it is not a mesh, curve or text)", in.Object)
-		}
 		slot := 0
 		if in.Slot != nil {
 			slot = *in.Slot
 		}
-		var step bridge.Step
-		switch {
-		case slot < 0 || slot >= got.Slots:
-			step = bridge.Call(obj+".data.materials.append", bridge.Ref(matPath(in.Material)))
-			slot = got.Slots
-		default:
-			step = bridge.Set(obj+".material_slots["+strconv.Itoa(slot)+"]", map[string]any{"material": bridge.Ref(matPath(in.Material))})
-		}
-		_, err = s.batch(ctx, req, "assign material", step)
-		return map[string]any{"object": in.Object, "material": in.Material, "slot": slot}, err
+		got, err := s.putInSlotAt(ctx, req, in.Object, slot, in.Material)
+		return map[string]any{"object": in.Object, "material": in.Material, "slot": got}, err
 	})
 
 	add(s, &mcp.Tool{
@@ -496,6 +476,41 @@ func (s *Server) registerNodes() {
 	}, s.addTexture)
 }
 
+// putInSlotAt puts material in object's slot, appending a slot when slot
+// is past the end, and returns the slot used.
+func (s *Server) putInSlotAt(ctx context.Context, req *mcp.CallToolRequest, object string, slot int, material string) (int, error) {
+	obj := bridge.Obj(object)
+	res, err := s.batch(ctx, req, "", bridge.Get(obj).Props(map[string]string{"slots": "=len(_o.material_slots)", "has_data": "=_o.data is not None and hasattr(_o.data, 'materials')"}))
+	if err != nil {
+		return 0, err
+	}
+	got, err := decode[struct {
+		Slots   int  `json:"slots"`
+		HasData bool `json:"has_data"`
+	}](res[0])
+	if err != nil {
+		return 0, err
+	}
+	if !got.HasData {
+		return 0, fmt.Errorf("%q cannot hold materials (it is not a mesh, curve or text)", object)
+	}
+	var step bridge.Step
+	switch {
+	case slot < 0 || slot >= got.Slots:
+		step = bridge.Call(obj+".data.materials.append", bridge.Ref(matPath(material)))
+		slot = got.Slots
+	default:
+		step = bridge.Set(obj+".material_slots["+strconv.Itoa(slot)+"]", map[string]any{"material": bridge.Ref(matPath(material))})
+	}
+	_, err = s.batch(ctx, req, "assign material", step)
+	return slot, err
+}
+
+func (s *Server) putInSlot(ctx context.Context, req *mcp.CallToolRequest, object string, slot int, material string) error {
+	_, err := s.putInSlotAt(ctx, req, object, slot, material)
+	return err
+}
+
 func (s *Server) addTexture(ctx context.Context, req *mcp.CallToolRequest, in textureIn) (any, error) {
 	node, err := s.principled(ctx, req, in.Material)
 	if err != nil {
@@ -504,6 +519,12 @@ func (s *Server) addTexture(ctx context.Context, req *mcp.CallToolRequest, in te
 	input := in.Input
 	if input == "" {
 		input = "Base Color"
+	}
+	// An image texture with no UVs samples one texel everywhere, so the
+	// material showed a flat colour and nothing said why.
+	unwrapped, err := s.unwrapUsersWithoutUVs(ctx, req, in.Material)
+	if err != nil {
+		return nil, err
 	}
 	nodes := matPath(in.Material) + ".node_tree.nodes"
 	links := matPath(in.Material) + ".node_tree.links"
@@ -531,7 +552,11 @@ func (s *Server) addTexture(ctx context.Context, req *mcp.CallToolRequest, in te
 		)
 	} else {
 		out := "Color"
-		if input == "Alpha" {
+		if input == "Alpha" && usesAlpha(in.Image) {
+			// An image with real transparency carries its own alpha. A
+			// separate mask is grey, or RGB(A) with every pixel opaque: its
+			// Alpha output is 1 everywhere, so wiring that made every mask
+			// fully opaque.
 			out = "Alpha"
 		}
 		steps = append(steps, bridge.Call(links+".new", bridge.Ref(`$0.outputs[`+bridge.Py(out)+`]`), bridge.Ref(node+".inputs["+bridge.Py(input)+"]")))
@@ -542,5 +567,110 @@ func (s *Server) addTexture(ctx context.Context, req *mcp.CallToolRequest, in te
 		return nil, err
 	}
 	name, err := nameOf(res[len(res)-1])
-	return map[string]any{"material": in.Material, "node": name, "drives": input}, err
+	out := map[string]any{"material": in.Material, "node": name, "drives": input}
+	if len(unwrapped) > 0 {
+		out["uv_unwrapped"] = unwrapped
+	}
+	return out, err
+}
+
+// unwrapUsersWithoutUVs smart-projects every mesh using material that has
+// no UV map, and returns their names.
+func (s *Server) unwrapUsersWithoutUVs(ctx context.Context, req *mcp.CallToolRequest, material string) ([]string, error) {
+	res, err := s.batch(ctx, req, "", bridge.List("bpy.data.objects").Props(map[string]string{
+		"name": "name", "type": "type", "slots": "material_slots",
+	}))
+	if err != nil {
+		return nil, err
+	}
+	objs, err := decode[[]struct {
+		Name  string `json:"name"`
+		Type  string `json:"type"`
+		Slots []struct {
+			Name string `json:"name"`
+		} `json:"slots"`
+	}](res[0])
+	if err != nil {
+		return nil, err
+	}
+	var users []string
+	for _, o := range objs {
+		if o.Type != "MESH" {
+			continue
+		}
+		for _, sl := range o.Slots {
+			if sl.Name == material {
+				users = append(users, o.Name)
+				break
+			}
+		}
+	}
+	return s.ensureUVs(ctx, req, users)
+}
+
+// ensureUVs smart-projects those of objects that are meshes with no UV
+// map, and returns their names.
+func (s *Server) ensureUVs(ctx context.Context, req *mcp.CallToolRequest, objects []string) ([]string, error) {
+	var done []string
+	for _, o := range objects {
+		res, err := s.batch(ctx, req, "", bridge.Get(bridge.Obj(o)).Props(map[string]string{"type": "type"}))
+		if err != nil {
+			return nil, err
+		}
+		kind, err := decode[struct {
+			Type string `json:"type"`
+		}](res[0])
+		if err != nil {
+			return nil, err
+		}
+		if kind.Type != "MESH" {
+			continue
+		}
+		res, err = s.batch(ctx, req, "", bridge.Get(bridge.Obj(o)+".data").Props(map[string]string{"uvs": "uv_layers"}))
+		if err != nil {
+			return nil, err
+		}
+		st, err := decode[struct {
+			UVs []json.RawMessage `json:"uvs"`
+		}](res[0])
+		if err != nil {
+			return nil, err
+		}
+		if len(st.UVs) > 0 {
+			continue
+		}
+		// pack_islands after: smart_project alone packed a lone quad into
+		// the bottom-left third of UV space (0-0.333 in Blender 5.3, with
+		// or without scale_to_bounds), so a third of the texture showed,
+		// stretched. Packing fills the square (measured: 0.001-0.999).
+		sel := selection(o, nil)
+		if _, err := s.batch(ctx, req, "",
+			bridge.Op("mesh.select_all", map[string]any{"action": "SELECT"}).Ctx(sel).Mode("EDIT"),
+			bridge.Op("uv.smart_project", map[string]any{"angle_limit": 66 * math.Pi / 180, "island_margin": 0.02}).Ctx(sel).Mode("EDIT"),
+			bridge.Op("uv.pack_islands", map[string]any{"margin": 0.01, "rotate": false}).Ctx(sel).Mode("EDIT"),
+		); err != nil {
+			return nil, fmt.Errorf("unwrapping %s, which has no UVs: %w", o, err)
+		}
+		done = append(done, o)
+	}
+	return done, nil
+}
+
+// usesAlpha reports whether the image file has any pixel that is not fully
+// opaque. Files Go cannot decode (EXR, TGA and so on) count as using it,
+// which was the behaviour before.
+func usesAlpha(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	img, _, err := image.Decode(f)
+	if err != nil {
+		return true
+	}
+	if o, ok := img.(interface{ Opaque() bool }); ok {
+		return !o.Opaque()
+	}
+	return true
 }

@@ -45,13 +45,20 @@ func (e Ellipsoid) level(p Vec, pad float64) float64 {
 	return math.Sqrt(s)
 }
 
-// pushOut moves p onto the surface of the ellipsoid grown by pad if it is inside.
-func (e Ellipsoid) pushOut(p Vec, pad float64) Vec {
+// pushOut moves p onto the surface of the ellipsoid grown by pad if it is
+// inside, and returns the surface normal there (zero if p was outside).
+func (e Ellipsoid) pushOut(p Vec, pad float64) (Vec, Vec) {
 	l := e.level(p, pad)
 	if l >= 1 || l < 1e-9 {
-		return p
+		return p, Vec{}
 	}
-	return e.Center.add(p.sub(e.Center).mul(1 / l))
+	q := e.Center.add(p.sub(e.Center).mul(1 / l))
+	var n Vec
+	for i := range 3 {
+		r := e.Radii[i] + pad
+		n[i] = (q[i] - e.Center[i]) / (r * r)
+	}
+	return q, n.norm()
 }
 
 // surface returns the point at azimuth th (0 faces -Y, positive toward +X)
@@ -179,21 +186,32 @@ func (p Params) comb(r root) Vec {
 		side = -1
 	}
 	radial := Vec{r.pos[0] - p.Skull.Center[0], r.pos[1] - p.Skull.Center[1], 0}.norm()
-	a := math.Max(0, math.Cos(r.th)) // 1 at the forehead
-	dir := Vec{side, 0, 0}.mul(a).add(radial.mul(1 - a)).norm().add(Vec{0, 0, -0.35})
+	a := math.Max(0, math.Cos(r.th))  // 1 at the forehead
+	b := math.Max(0, -math.Cos(r.th)) // 1 at the back
+	// Front: away from the parting. Back: mostly straight down, so the
+	// crown does not open into a whorl gap.
+	dir := Vec{side, 0, 0}.mul(a).add(radial.mul(1 - a)).norm().add(Vec{0, 0, -0.35 - 1.2*b})
 	// Lie along the scalp: drop the normal component, keep a little lift.
 	dir = dir.sub(r.normal.mul(dir.dot(r.normal))).add(r.normal.mul(0.12))
 	return dir.norm()
 }
 
-func (p Params) collide(q Vec, off float64) Vec {
+// collide pushes q out of the skull and colliders, returning the normal of
+// the last surface it was pushed onto (zero if it touched nothing).
+func (p Params) collide(q Vec, off float64) (Vec, Vec) {
+	var hit Vec
 	for range 2 {
-		q = p.Skull.pushOut(q, off)
+		var n Vec
+		if q, n = p.Skull.pushOut(q, off); n != (Vec{}) {
+			hit = n
+		}
 		for _, c := range p.Colliders {
-			q = c.pushOut(q, off*0.5)
+			if q, n = c.pushOut(q, off*0.5); n != (Vec{}) {
+				hit = n
+			}
 		}
 	}
-	return q
+	return q, hit
 }
 
 // path grows one strand from r with layer offset off and length length.
@@ -206,12 +224,16 @@ func (p Params) path(r root, off, length float64, frizzPhase [4]float64) []Vec {
 	pull := 0.05 + 0.4*p.Gravity
 	for i := 1; i < n; i++ {
 		dir = dir.mul(1 - pull).add(Vec{0, 0, -pull}).norm()
-		next := pts[i-1].add(dir.mul(step))
-		next = p.collide(next, off)
+		next, _ := p.collide(pts[i-1].add(dir.mul(step)), off)
 		// Follow the leader: keep each segment its length after collision.
 		next = pts[i-1].add(next.sub(pts[i-1]).norm().mul(step))
-		next = p.collide(next, off)
+		next, hit := p.collide(next, off)
 		dir = next.sub(pts[i-1]).norm()
+		// Slide along what it touched instead of carrying the push outward,
+		// so hair drapes over shoulders rather than flaring off them.
+		if d := dir.dot(hit); d > 0 {
+			dir = dir.sub(hit.mul(d)).norm()
+		}
 		pts[i] = next
 	}
 	if p.Frizz > 0 {
@@ -266,7 +288,7 @@ func Generate(p Params) (Groom, error) {
 			for i := range pts {
 				t := float64(i) / float64(n-1)
 				target := gp[min(i, len(gp)-1)].add(r.pos.sub(guides[best].r.pos).mul(1 - t))
-				pts[i] = p.collide(pts[i].lerp(target, p.Clump*t*t), off)
+				pts[i], _ = p.collide(pts[i].lerp(target, p.Clump*t*t), off)
 			}
 		}
 		base := len(g.Verts)

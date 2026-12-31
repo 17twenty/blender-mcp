@@ -90,6 +90,44 @@ func TestPartingCombs(t *testing.T) {
 	}
 }
 
+// Long hair drapes down the back: strands that reach the shoulders slide
+// over them, staying near the collider instead of flaring off it.
+func TestDrapesOverBack(t *testing.T) {
+	p := head()
+	p.Length, p.Clump, p.Frizz = 0.5, 0, 0
+	back := Ellipsoid{Center: Vec{0, 0.012, 1.15}, Radii: Vec{0.205, 0.112, 0.175}}
+	p.Colliders = []Ellipsoid{back}
+	g, err := Generate(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range g.Verts {
+		if v[2] > back.Center[2] && v[2] < 1.25 {
+			// Over the shoulders and upper back, below the skull's overhang
+			// and above the equator (lower down, hair hangs straight and
+			// leaves the curve): within 3 cm of the surface.
+			if l := back.level(v, 0.03); l > 1.0 {
+				t.Fatalf("vertex %d at %v flares %.3f off the back", i, v, l)
+			}
+		}
+	}
+}
+
+// Roots behind the crown comb down, so the back of the head has no
+// open whorl: every root's first segment heads downward.
+func TestBackCombsDown(t *testing.T) {
+	p := head()
+	p.Clump, p.Frizz = 0, 0
+	g, _ := Generate(p)
+	for s := 0; s < g.Strands; s++ {
+		r := g.Verts[s*p.Segments*2].lerp(g.Verts[s*p.Segments*2+1], 0.5)
+		n := g.Verts[(s*p.Segments+1)*2].lerp(g.Verts[(s*p.Segments+1)*2+1], 0.5)
+		if r[1] > p.Skull.Center[1]+0.05 && n[2] >= r[2] {
+			t.Fatalf("back root at %v grows upward", r)
+		}
+	}
+}
+
 func TestDeterministicAndErrors(t *testing.T) {
 	a, _ := Generate(head())
 	b, _ := Generate(head())

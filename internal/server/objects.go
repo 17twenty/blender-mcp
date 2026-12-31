@@ -26,7 +26,7 @@ type createObjectIn struct {
 	Location   []float64      `json:"location,omitempty" jsonschema:"[x, y, z]"`
 	Rotation   []float64      `json:"rotation,omitempty" jsonschema:"[x, y, z] in degrees"`
 	Scale      []float64      `json:"scale,omitempty" jsonschema:"[x, y, z]"`
-	Size       float64        `json:"size,omitempty" jsonschema:"overall size: edge length for cubes, planes and grids, radius for round shapes"`
+	Size       float64        `json:"size,omitempty" jsonschema:"full edge length for CUBE, PLANE, GRID, MONKEY; RADIUS, not diameter, for SPHERE, UV_SPHERE, ICO_SPHERE, CYLINDER, CONE (base), CIRCLE, TORUS (major), EMPTY, TEXT, BEZIER_CURVE. A 1 m ball is size 0.5"`
 	Collection string         `json:"collection,omitempty" jsonschema:"put it in this collection (created if missing)"`
 	Options    map[string]any `json:"options,omitempty" jsonschema:"extra operator settings, e.g. {\"segments\": 64, \"ring_count\": 32} for a sphere, {\"vertices\": 6, \"depth\": 0.2} for a cylinder, {\"x_subdivisions\": 10} for a grid"`
 }

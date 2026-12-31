@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,7 +24,9 @@ import (
 // objects.
 // 5: null-safe plain props (no eval), and the `nested` step.
 // 6: the reload command; stopping the server drops its clients.
-const Protocol = 6
+// 7: no list cap (64 MB reply limit instead); NaN-safe replies; exec
+// results at full depth, tracebacks of the agent's code, exit() caught.
+const Protocol = 7
 
 // Hello is the add-on's first line on a new connection, plus the open file,
 // which the add-on reveals only after authentication.
@@ -51,6 +55,9 @@ func (e *RemoteError) Error() string { return e.Message }
 // ErrClosed is returned for calls on, or pending on, a connection that has
 // gone away (Blender quit, or the headless process died).
 var ErrClosed = errors.New("blender connection closed")
+
+// replyID finds a reply's id in a line that failed to parse.
+var replyID = regexp.MustCompile(`"id":\s*(\d+)`)
 
 type message struct {
 	ID        *int64          `json:"id"`
@@ -176,7 +183,21 @@ func (c *Conn) readLoop(r *bufio.Reader) {
 			break
 		}
 		var m message
-		if json.Unmarshal(line, &m) != nil || m.ID == nil {
+		if err := json.Unmarshal(line, &m); err != nil {
+			// A reply that is not JSON still names its call: fail that call
+			// rather than skip the line and leave it waiting forever, as a
+			// bare NaN from the add-on once did.
+			id := replyID.FindSubmatch(line)
+			if id == nil {
+				continue
+			}
+			n, convErr := strconv.ParseInt(string(id[1]), 10, 64)
+			if convErr != nil {
+				continue
+			}
+			m = message{ID: &n, Type: "result", Error: fmt.Sprintf("the add-on sent a reply that is not valid JSON (%v); this is a blender-mcp bug", err)}
+		}
+		if m.ID == nil {
 			continue
 		}
 		c.mu.Lock()

@@ -87,7 +87,13 @@ func (o Options) checkOperator(name string) error {
 	}
 	module, _, _ := strings.Cut(name, ".")
 	if blockedOps[module] || blockedWM[name] {
-		return fmt.Errorf("operator %q is not available through this server (it runs scripts or changes Blender's configuration)", name)
+		// The dedicated tools never run scripts or rewrite preferences.
+		// Raw Python is the user's deliberate opt-in to full power, so say
+		// so when it is on, rather than leave the agent stuck.
+		if o.Python {
+			return fmt.Errorf("operator %q is not available through blender_call_operator (it runs scripts or changes Blender's configuration); if the task really needs it, blender_execute_python can run it", name)
+		}
+		return fmt.Errorf("operator %q is not available through this server (it runs scripts or changes Blender's configuration, and raw Python is off: BLENDER_MCP_PYTHON=off)", name)
 	}
 	return nil
 }
@@ -97,7 +103,7 @@ func (o Options) checkPath(path string) error {
 		return nil
 	}
 	if !safePath.MatchString(path) || dunder.MatchString(path) {
-		return fmt.Errorf("path %q is not a plain data path (BLENDER_MCP_PYTHON=off allows only attributes and literal subscripts, e.g. bpy.data.objects[\"Cube\"].location)", path)
+		return fmt.Errorf("path %q is not a plain data path: with BLENDER_MCP_PYTHON=off, paths take attributes and literal subscripts only, e.g. bpy.data.objects[\"Cube\"].location; read a computed value through the dedicated tools (get_object_info, list_objects) instead", path)
 	}
 	return nil
 }
@@ -107,7 +113,7 @@ func (o Options) checkProp(prop string) error {
 		return nil
 	}
 	if !safeProp.MatchString(prop) || dunder.MatchString(prop) {
-		return fmt.Errorf("property %q is not a plain property path (BLENDER_MCP_PYTHON=off)", prop)
+		return fmt.Errorf("property %q is not a plain property path: with BLENDER_MCP_PYTHON=off, use names and literal subscripts only, e.g. location or modifiers[0].width", prop)
 	}
 	return nil
 }

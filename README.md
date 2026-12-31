@@ -72,6 +72,13 @@ What does differ:
   nothing.
 - **`execute_python` returns `{stdout, result}`** with `result` as JSON. The
   original returned `{executed, output}`, with `output` being `str(_result)`.
+  Those keys are deliberately not added: `output` would repeat the result as
+  a string, doubling large results, and a failure is a tool error carrying
+  the traceback of your code and what it printed, so `executed` says
+  nothing. Results come back whole, at any depth; NaN and infinity come back
+  as strings; `exit()` stops the script, not Blender; there is no time
+  limit. A tool result over 4 MB is refused with advice instead of being cut
+  or breaking the client.
 - **A token** guards the connection, so another local process can't drive
   your Blender.
 

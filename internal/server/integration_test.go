@@ -498,20 +498,27 @@ func TestHeadlessIntegration(t *testing.T) {
 				t.Errorf("mesh_repair did not hide HiddenEye again")
 			}
 		}},
-		{tool: "blender_edit_mesh", args: map[string]any{"object": "HiddenEye", "operations": []map[string]any{{"operator": "mesh.delete", "kwargs": map[string]any{"type": "FACE"}}}}, wantErr: "is hidden"},
-		{tool: "blender_mesh_repair", args: map[string]any{"object": "HiddenCollection"}, wantErr: `collection "Stash", excluded from the view layer`},
+		{tool: "blender_edit_mesh", args: map[string]any{"object": "HiddenEye", "operations": []map[string]any{{"operator": "mesh.delete", "kwargs": map[string]any{"type": "FACE"}}}}, wantErr: `'HiddenEye' is hidden, and bpy.ops.mesh.select_all needs it visible. Unhide it first: blender_set_visibility {"name": "HiddenEye", "hidden": false, "hide_viewport": false}`},
+		{tool: "blender_mesh_repair", args: map[string]any{"object": "HiddenCollection"}, wantErr: `collection "Stash", excluded from the view layer (the unticked checkbox in the Outliner), so it cannot be edited. To include it: blender_set {"path": "bpy.context.view_layer.layer_collection.children[\"Stash\"]", "values": {"exclude": false}}`},
 		// Hidden (the eye) is a different switch from excluded, inherited
 		// from a parent collection.
 		{tool: "blender_create_collection", args: map[string]any{"name": "Veil"}},
 		{tool: "blender_create_collection", args: map[string]any{"name": "VeilInner", "parent": "Veil"}},
 		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "Veiled", "location": []float64{-18, 0, 0}, "collection": "VeilInner"}},
 		{tool: "blender_set", args: map[string]any{"path": `bpy.context.view_layer.layer_collection.children["Veil"]`, "values": map[string]any{"hide_viewport": true}}},
-		{tool: "blender_mesh_repair", args: map[string]any{"object": "Veiled"}, wantErr: `collection "VeilInner" (inside "Veil"), hidden in the viewport`},
+		{tool: "blender_mesh_repair", args: map[string]any{"object": "Veiled"}, wantErr: `collection "VeilInner" (inside "Veil"), hidden in the viewport (the eye or screen icon in the Outliner), so it cannot be edited. To show it: blender_set {"path": "bpy.context.view_layer.layer_collection.children[\"Veil\"]", "values": {"hide_viewport": false}}`},
 		{tool: "blender_get_object_info", args: map[string]any{"name": "Veiled"}, check: func(t *testing.T, r result) {
 			if r.json["visible"] != false {
 				t.Errorf("the refused repair left Veiled unhidden: %s", r.text)
 			}
 		}},
+		// edit_mesh is refused in the shim. It used to say "unhide it with
+		// blender_set_visibility", which does nothing when a collection is
+		// what hides it. Now it names the collection call, and that call works.
+		{tool: "blender_edit_mesh", args: map[string]any{"object": "Veiled", "operations": []map[string]any{{"operator": "mesh.normals_make_consistent"}}},
+			wantErr: `A collection it is in hides it. To show it: blender_set {"path": "bpy.context.view_layer.layer_collection.children[\"Veil\"]", "values": {"hide_viewport": false}}`},
+		{tool: "blender_set", args: map[string]any{"path": `bpy.context.view_layer.layer_collection.children["Veil"]`, "values": map[string]any{"hide_viewport": false}}},
+		{tool: "blender_edit_mesh", args: map[string]any{"object": "Veiled", "operations": []map[string]any{{"operator": "mesh.normals_make_consistent"}}}},
 		{tool: "blender_mesh_check", args: map[string]any{"object": "HiddenEye"}, check: func(t *testing.T, r result) {
 			if r.json["clean"] != true || num(r.json["vertices"]) != 8 {
 				t.Errorf("the refused delete changed the mesh: %s", r.text)

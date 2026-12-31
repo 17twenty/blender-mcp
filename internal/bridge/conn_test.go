@@ -139,6 +139,9 @@ func TestCall(t *testing.T) {
 				w(fmt.Sprintf(`{"id":%d,"type":"progress","progress":%d,"total":3,"message":"step"}`, id, i))
 			}
 			w(fmt.Sprintf(`{"id":%d,"type":"result","ok":true,"result":"done"}`, id))
+		case "nan":
+			// What Python's json.dumps writes for float("nan"): not JSON.
+			w(fmt.Sprintf(`{"id": %d, "type": "result", "ok": true, "result": NaN}`, id))
 		case "never":
 		}
 	})
@@ -158,6 +161,8 @@ func TestCall(t *testing.T) {
 		{command: "ok", want: `{"n":1}`},
 		{command: "raises", wantErr: "ValueError: nope"},
 		{command: "progress", want: `"done"`, wantProgress: 3},
+		// Skipped as unreadable before, so the call waited out its deadline.
+		{command: "nan", timeout: 2 * time.Second, wantErr: "not valid JSON"},
 		{command: "never", timeout: 50 * time.Millisecond, wantErr: context.DeadlineExceeded.Error()},
 	} {
 		t.Run(tc.command, func(t *testing.T) {

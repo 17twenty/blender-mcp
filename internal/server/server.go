@@ -29,11 +29,15 @@ type Server struct {
 
 // New builds the MCP server with the tools opts allows.
 func New(m *bridge.Manager, version string, opts Options) *mcp.Server {
+	text := instructions
+	if opts.Python {
+		text += pythonInstructions
+	}
 	ms := mcp.NewServer(&mcp.Implementation{Name: "blender-mcp", Version: version}, &mcp.ServerOptions{
-		Instructions: instructions,
+		Instructions: text,
 	})
 	s := &Server{blender: m, ms: ms, opts: opts, version: version}
-	ms.AddReceivingMiddleware(unwrapParams)
+	ms.AddReceivingMiddleware(unwrapParams, s.pythonOff)
 	s.register()
 	if !opts.Python {
 		ms.RemoveTools("blender_execute_python")
@@ -77,6 +81,21 @@ func unwrapParams(next mcp.MethodHandler) mcp.MethodHandler {
 	}
 }
 
+// pythonOff answers a call to blender_execute_python when
+// BLENDER_MCP_PYTHON=off. The tool is unlisted then, and the SDK's bare
+// "unknown tool" left an agent with an old prompt no way forward.
+func (s *Server) pythonOff(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		call, ok := req.(*mcp.CallToolRequest)
+		if s.opts.Python || !ok || call.Params == nil || call.Params.Name != "blender_execute_python" {
+			return next(ctx, method, req)
+		}
+		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "blender_execute_python is turned off on this server (BLENDER_MCP_PYTHON=off). " +
+			"Use the dedicated tools; blender_get, blender_set and blender_call_operator reach any other data or operator by plain path. " +
+			"If raw Python is really needed, ask the user: they can remove BLENDER_MCP_PYTHON=off from the server's configuration."}}}, nil
+	}
+}
+
 // checkConnection is the original server's health check. It is answered
 // by blender_status but left out of the tool list: a model reading an old
 // prompt finds blender_status there, and listing both would cost every
@@ -109,7 +128,9 @@ Call blender_status first to see which you have. In headless mode there is no vi
 Look at your work often with blender_viewport_capture or blender_render; captures come back as images no larger than 2000 px on a side.
 Rotations in tool inputs are degrees unless the field says radians. Blender is Z-up; glTF export converts to Godot's Y-up.
 In the GUI, each tool call is one undo step, so the user can Ctrl-Z anything you did.
-blender_get / blender_set / blender_call_operator reach any data or operator the dedicated tools do not cover; blender_execute_python runs arbitrary bpy code and is the last resort.`
+blender_get / blender_set / blender_call_operator reach any data or operator the dedicated tools do not cover.`
+
+const pythonInstructions = ` blender_execute_python runs arbitrary bpy code and is the last resort.`
 
 // call runs one add-on command and decodes its result into out (nil to
 // discard). Progress lines from the add-on are forwarded as MCP progress

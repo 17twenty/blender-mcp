@@ -36,9 +36,18 @@ func add[In any](s *Server, t *mcp.Tool, fn handler[In]) {
 		if err != nil {
 			return nil, nil, explainDrop(t.Name, err)
 		}
+		if data, err := json.Marshal(out); err == nil && len(data) > maxToolResult {
+			return nil, nil, fmt.Errorf("the result is %.1f MB of JSON, over the %d MB a tool result may be (a client drops the whole connection on a frame much larger, and the JSON is sent twice: as text and as structured content). Ask for less: a slice, fewer props, the packed mesh tools, or write it to a file with blender_execute_python and read that",
+				float64(len(data))/(1<<20), maxToolResult>>20)
+		}
 		return nil, out, nil
 	})
 }
+
+// maxToolResult bounds a tool's JSON. The Go SDK's client refuses inbound
+// frames over 16 MB and closes the session: a 65 MB execute_python result
+// did that, ending every later call too, instead of failing the one.
+const maxToolResult = 4 << 20
 
 // explainDrop turns a connection that died under a call into advice. Bare,
 // it read "blender connection closed: EOF", which in the T-pose build hid

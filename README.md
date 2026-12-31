@@ -314,7 +314,9 @@ Klaudia's tool search, pay neither up front.
   from front/side/back views projected in world space and blended by facing, no UVs needed);
   `reference_image` (measure a turnaround sheet: scale, per-view origin and region, matching
   orthographic cameras, outline width at given heights); `inflate_silhouette` (a rounded,
-  closed solid from an outline polygon or an image region, for hands, ears and leaves)
+  closed solid from an outline polygon or an image region, for hands, ears and leaves);
+  `measure` (world-space bounds and height of meshes as rendered, and their width/depth at
+  given heights, to check against `reference_image`)
 - **Escape hatches**: `get`, `set`, `call_operator` (any data path or operator),
   `execute_python`, and `api_docs` to look up a type, property, enum value or operator argument
   in the running Blender's own API (exact for its version, offline) before guessing one

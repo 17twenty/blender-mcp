@@ -428,6 +428,32 @@ func TestHeadlessIntegration(t *testing.T) {
 				t.Errorf("torso dimensions %v, want [0.36 0.22 0.5]", d)
 			}
 		}},
+		{tool: "blender_add_modifier", args: map[string]any{"object": "Torso", "type": "SUBSURF", "name": "Smooth", "settings": map[string]any{"levels": 1}}},
+		// Measure reads the mesh as it renders, in world space, not its cage:
+		// subdivision eases the 0.28 waist ring toward its 0.36 and 0.34
+		// neighbours. A cut above the shoulders hits nothing.
+		{tool: "blender_measure", args: map[string]any{"objects": []string{"Torso"}, "heights": []float64{1.1, 2}, "per_object": true}, check: func(t *testing.T, r result) {
+			mn, mx := vec(r.json["min"]), vec(r.json["max"])
+			if mx[2] > 1.4+1e-3 || mn[2] < 0.9-1e-3 || mx[0] > -14+0.18+1e-3 || mn[0] < -14-0.18-1e-3 {
+				t.Errorf("world bounds %v..%v, want inside x -14±0.18, z 0.9..1.4", mn, mx)
+			}
+			cuts, _ := r.json["cuts"].([]any)
+			if len(cuts) != 1 {
+				t.Fatalf("want one cut (z=2 misses), got %s", r.text)
+			}
+			c := cuts[0].(map[string]any)
+			if w := num(c["width"]); w <= 0.285 || w > 0.32 {
+				t.Errorf("subdivided waist width %v, want about 0.30 (cage ring 0.28)", w)
+			}
+			if m, _ := r.json["missed_heights"].([]any); len(m) != 1 || num(m[0]) != 2 {
+				t.Errorf("missed_heights %v, want [2]", r.json["missed_heights"])
+			}
+			objs, _ := r.json["objects"].([]any)
+			if len(objs) != 1 || num(objs[0].(map[string]any)["vertices"]) <= 48*3 {
+				t.Errorf("want the subdivided (evaluated) vertex count, got %v", r.json["objects"])
+			}
+		}},
+		{tool: "blender_remove_modifier", args: map[string]any{"object": "Torso", "modifier": "Smooth"}},
 		{tool: "blender_mesh_check", args: map[string]any{"object": "Torso"}, check: func(t *testing.T, r result) {
 			if r.json["clean"] != true || num(r.json["inward_faces"]) != 0 {
 				t.Errorf("a capped loft should be a clean closed solid facing out: %s", r.text)

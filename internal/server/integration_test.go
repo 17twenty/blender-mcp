@@ -895,6 +895,21 @@ for o in (bpy.data.objects["HairRigGroom"], bpy.data.objects["HairRigTop"]):
 		}},
 		{tool: "blender_soft_deform", args: map[string]any{"object": "SoftBall", "ops": []map[string]any{{"center": []float64{30, 0, 1}, "radius": 0}}}, wantErr: "must be positive"},
 		{tool: "blender_soft_deform", args: map[string]any{"object": "SoftBall", "ops": []map[string]any{{"center": []float64{30, 0, 1}, "radius": 1, "falloff": "BOUNCY"}}}, wantErr: "want SMOOTH"},
+		// A shape key made with a soft offset on the already-deformed ball:
+		// the edit goes into the key, not Basis, and it can be listed.
+		{tool: "blender_shape_key", args: map[string]any{"op": "create", "object": "SoftBall", "name": "Blink", "ops": []map[string]any{
+			{"center": []float64{30, 0, 1.1}, "radius": 0.05, "offset": []float64{0, 0, -0.004}},
+		}}, check: func(t *testing.T, r result) {
+			if num(r.json["moved"]) == 0 || r.json["basis_created"] != true {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_shape_key", args: map[string]any{"op": "list", "object": "SoftBall"}, check: func(t *testing.T, r result) {
+			if ks, _ := r.json["keys"].([]any); len(ks) != 2 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_shape_key", args: map[string]any{"op": "set", "object": "SoftBall", "name": "Wink", "value": 1}, wantErr: "no shape key"},
 		{tool: "blender_delete_object", args: map[string]any{"name": "SoftBall"}},
 		{tool: "blender_mesh_check", args: map[string]any{"object": "Torso"}, check: func(t *testing.T, r result) {
 			if r.json["clean"] != true || num(r.json["inward_faces"]) != 0 {

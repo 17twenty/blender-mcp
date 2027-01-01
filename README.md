@@ -296,7 +296,17 @@ Klaudia's tool search, pay neither up front.
   scale or smooth the vertices in a soft region, mirrored if asked, to sculpt existing geometry;
   `smooth` (0-1, with `iterations`, default 20) evens out the curvature by default, so a hard step
   such as a wrist turns into a ramp without thinning the limb, or `smooth_method: LAPLACIAN`
-  averages positions, which also shrinks; vertices outside every region are left untouched)
+  averages positions, which also shrinks; vertices outside every region are left untouched),
+  `shape_key` (blend shapes for blinks, squints, visemes and pose correctives, one tool with an
+  `op`: `create` adds a key, and the Basis first if there is none, from its relative key
+  reshaped by the same world-space `ops` as `soft_deform` (a blink is the upper-lid vertices
+  moved down 4 mm with a SMOOTH falloff) or from a same-topology `from_object`, with an optional
+  `relative_key` and `vertex_group` mask; the edit goes into the new key only, never into Basis,
+  and a new key starts at value 0. `set` changes `value`, `slider_min`/`slider_max`, `mute`,
+  `relative_key` or `vertex_group`; `keyframe` keys the value over frames with an
+  `interpolation` (the F-curves are on the mesh's shape-key datablock, which `animate` cannot
+  reach); `list` gives every key's value and settings; `remove` deletes a key (not the Basis
+  while others remain). Keys apply before modifiers, so a skinned mesh still follows its rig)
 - **Modifiers**: `add_modifier`, `set_modifier`, `get_modifier`, `apply_modifier`, `remove_modifier`
 - **Materials**: `create_material`, `assign_material`, `set_material_color`,
   `set_material_pbr`, `list_materials`, `add_texture` (colour, roughness, metallic, normal or

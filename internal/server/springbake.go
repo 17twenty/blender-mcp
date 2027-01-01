@@ -7,6 +7,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -939,7 +940,59 @@ func (s *Server) chunkSteps(ctx context.Context, req *mcp.CallToolRequest, undo 
 	return out, nil
 }
 
+// restoreFrame puts the scene frame back after a bake stopped in its read
+// phase; it runs even when ctx is cancelled.
+func (s *Server) restoreFrame(ctx context.Context, req *mcp.CallToolRequest, frame int) {
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	_, _ = s.batch(c, req, "", bridge.Call(scenePath+".frame_set", frame))
+}
+
+// unrotatedChain takes the sim bones' own rotations (a previous bake's, or
+// hand keys) out of one frame's pose and basis matrices, giving the pose
+// the old delete-keys-then-read approach saw: each chain bone's basis
+// keeps its location and scale with the rotation at rest, and its pose
+// and its descendants' follow. With B = T·R·S the pose is X·B, X from the
+// parent (pose_p · rest offset), so
+//
+//	pose' = pose'_p · pose_p⁻¹ · pose · B⁻¹ · B'
+//
+// with pose'_p = pose_p above a chain root. Keys outside the baked range
+// no longer stand in as the target there: the target is rest rotation.
+func unrotatedChain(fr *springFrame, bones []springBone) {
+	oldPose := make([]mat4, len(bones))
+	for i, b := range bones {
+		oldPose[i] = fr.pose[b.idx]
+		B := fr.basis[b.idx]
+		var B2 mat4
+		B2[15] = 1
+		for c := 0; c < 3; c++ {
+			l := B.col(c).len()
+			B2[c*4+c] = l
+		}
+		B2[12], B2[13], B2[14] = B[12], B[13], B[14]
+		p := fr.pose[b.idx].mul(B.inv()).mul(B2)
+		if b.parent >= 0 {
+			p = fr.pose[bones[b.parent].idx].mul(oldPose[b.parent].inv()).mul(p)
+		}
+		fr.pose[b.idx] = p
+		fr.basis[b.idx] = B2
+	}
+}
+
+// springBakeHook, when set (tests only), is called at each phase of a bake
+// ("read" before the frame reads, "sim" once the simulation is done) with
+// a cancel for the bake's context, to cancel it at that point.
+var springBakeHook func(phase string, cancel context.CancelFunc)
+
 func (s *Server) springBake(ctx context.Context, req *mcp.CallToolRequest, in springBakeIn) (any, error) {
+	hook := func(string) {}
+	if springBakeHook != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		hook = func(phase string) { springBakeHook(phase, cancel) }
+	}
 	prm, err := springParamsFrom(in)
 	if err != nil {
 		return nil, err
@@ -1130,30 +1183,13 @@ func (s *Server) springBake(ctx context.Context, req *mcp.CallToolRequest, in sp
 		prm.colliders = append(prm.colliders, springEllipsoid{bone: bi, center: center, radii: radii})
 	}
 
-	// Remove the chain's own rotation keys in the range, so the animated
-	// target is not a previous bake, then read every frame.
+	// Nothing in the scene changes until the simulation is done: the frames
+	// are read with any previous bake still keyed, and its rotations taken
+	// out in Go (unrotatedChain). The old keys are deleted and the new ones
+	// written together in the final write phase, so a bake cancelled (say,
+	// by a client timeout) before then leaves the previous bake intact.
 	var steps []bridge.Step
-	if info.Action != nil {
-		for _, b := range bones {
-			pb := bridge.Item(obj+".pose.bones", b.name)
-			for _, path := range []string{"rotation_quaternion", "rotation_euler", "rotation_axis_angle"} {
-				for f := start; f <= end; f++ {
-					steps = append(steps, bridge.Call(pb+".keyframe_delete").KW(map[string]any{"data_path": path, "frame": f}))
-				}
-			}
-		}
-	}
-	// An unkeyed rotation keeps its last value (a previous bake's); reset
-	// it to rest, and any keys left outside the range take over again on
-	// frame_set.
-	for _, b := range bones {
-		steps = append(steps, bridge.Set(bridge.Item(obj+".pose.bones", b.name), map[string]any{
-			"rotation_quaternion": []float64{1, 0, 0, 0}, "rotation_euler": []float64{0, 0, 0}, "rotation_axis_angle": []float64{0, 0, 1, 0},
-		}))
-	}
-	if _, err := s.chunkSteps(ctx, req, "Spring bake", steps, 4000); err != nil {
-		return nil, err
-	}
+	hook("read")
 	steps = steps[:0]
 	for f := start; f <= end; f++ {
 		steps = append(steps,
@@ -1166,8 +1202,10 @@ func (s *Server) springBake(ctx context.Context, req *mcp.CallToolRequest, in sp
 	steps = append(steps, bridge.Call(scenePath+".frame_set", scene.Current))
 	raws, err := s.chunkSteps(ctx, req, "", steps, 2000)
 	if err != nil {
+		s.restoreFrame(ctx, req, scene.Current)
 		return nil, err
 	}
+	hook("simstart")
 	nb := len(pbs)
 	frames := make([]springFrame, 0, end-start+1)
 	for f := 0; f <= end-start; f++ {
@@ -1205,6 +1243,7 @@ func (s *Server) springBake(ctx context.Context, req *mcp.CallToolRequest, in sp
 				}
 			}
 		}
+		unrotatedChain(&fr, bones)
 		frames = append(frames, fr)
 	}
 	for k := range prm.colliders {
@@ -1220,10 +1259,38 @@ func (s *Server) springBake(ctx context.Context, req *mcp.CallToolRequest, in sp
 		poses[f] = springPoseAt(fr, bones, lengths, prm.colliders)
 	}
 	sim := simulateSprings(bones, poses, prm, start)
+	hook("sim")
+	if err := ctx.Err(); err != nil {
+		// Only reads so far; the last read chunk put the frame back, but a
+		// chunk cut short may not have.
+		s.restoreFrame(ctx, req, scene.Current)
+		return nil, err
+	}
 
 	// Back to keyframes: B_sim = B_anim · P⁻¹ · Qp⁻¹ · Q · P, with Q the
 	// world swings moved into armature space and P the animated pose.
+	// The write phase: delete the old rotation keys in the range, reset the
+	// unkeyed rotations to rest, and key the bake. Once started it runs to
+	// the end even if the call is cancelled, so it never stops half-done.
 	steps = steps[:0]
+	if info.Action != nil {
+		for _, b := range bones {
+			pb := bridge.Item(obj+".pose.bones", b.name)
+			for _, path := range []string{"rotation_quaternion", "rotation_euler", "rotation_axis_angle"} {
+				for f := start; f <= end; f++ {
+					steps = append(steps, bridge.Call(pb+".keyframe_delete").KW(map[string]any{"data_path": path, "frame": f}))
+				}
+			}
+		}
+	}
+	// An unkeyed rotation keeps its last value (a previous bake's); reset
+	// it to rest, and any keys left outside the range take over again on
+	// frame_set.
+	for _, b := range bones {
+		steps = append(steps, bridge.Set(bridge.Item(obj+".pose.bones", b.name), map[string]any{
+			"rotation_quaternion": []float64{1, 0, 0, 0}, "rotation_euler": []float64{0, 0, 0}, "rotation_axis_angle": []float64{0, 0, 1, 0},
+		}))
+	}
 	keyed := make([]string, len(bones))
 	for i, b := range bones {
 		keyed[i] = b.name
@@ -1261,7 +1328,7 @@ func (s *Server) springBake(ctx context.Context, req *mcp.CallToolRequest, in sp
 		}
 	}
 	steps = append(steps, bridge.Call(scenePath+".frame_set", scene.Current))
-	if _, err := s.chunkSteps(ctx, req, "Spring bake", steps, 4000); err != nil {
+	if _, err := s.chunkSteps(context.WithoutCancel(ctx), req, "Spring bake", steps, 4000); err != nil {
 		return nil, err
 	}
 	for i := range reports {

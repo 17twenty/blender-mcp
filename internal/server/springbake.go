@@ -301,10 +301,45 @@ func lerpPose(a, b springPose, t float64) springPose {
 // alone is pushed straight out. It returns the deepest penetration found,
 // in metres. If the head is itself inside a collider only the tail is
 // pushed, as the parent owns the head. inv holds xf inverted.
-func segOut(h, t vec3, cols []springEllipsoid, xf, inv []mat4, margin float64, fallback, prev vec3) (vec3, float64) {
+// colBound is a collider's world bounding sphere for one substep: centre
+// and, per metre of radius, the transform's Frobenius norm, an upper bound
+// on how far it stretches.
+type colBound struct {
+	centre  vec3
+	stretch float64
+	radius  float64 // the largest semi-axis
+}
+
+func colBoundOf(c springEllipsoid, xf mat4) colBound {
+	f := 0.0
+	for col := 0; col < 3; col++ {
+		for row := 0; row < 3; row++ {
+			f += xf[col*4+row] * xf[col*4+row]
+		}
+	}
+	return colBound{xf.point(c.center), math.Sqrt(f), math.Max(c.radii[0], math.Max(c.radii[1], c.radii[2]))}
+}
+
+// segPointDist is the distance from p to the segment ab.
+func segPointDist(a, b, p vec3) float64 {
+	ab := b.sub(a)
+	u := 0.0
+	if l2 := ab.dot(ab); l2 > 0 {
+		u = math.Max(0, math.Min(1, p.sub(a).dot(ab)/l2))
+	}
+	return a.add(ab.scale(u)).sub(p).len()
+}
+
+func segOut(h, t vec3, cols []springEllipsoid, xf, inv []mat4, bnd []colBound, margin float64, fallback, prev vec3) (vec3, float64) {
 	deepest := 0.0
 	length := t.sub(h).len()
 	for k, c := range cols {
+		// A segment clear of the bounding sphere is clear of the
+		// ellipsoid (every point maps outside the unit sphere), which the
+		// exact test below would also skip: most pairs never get there.
+		if bk := bnd[k]; segPointDist(h, t, bk.centre) > bk.stretch*(bk.radius+margin)*(1+1e-9)+1e-12 {
+			continue
+		}
 		r := c.radii.add(vec3{margin, margin, margin})
 		toUnit := func(p vec3) vec3 {
 			q := inv[k].point(p).sub(c.center)
@@ -420,6 +455,7 @@ type springSim struct {
 	length                []float64
 	connected             []bool // head is the parent's tail particle
 	inv                   []mat4 // this substep's collider transforms inverted
+	bnd                   []colBound
 	prevXf                []mat4 // last substep's collider transforms
 	fricF                 float64
 	contactSpeed          float64 // fastest collider touched this substep, -1 for none
@@ -585,8 +621,10 @@ func (s *springSim) project(i int, pt vec3) vec3 {
 func (s *springSim) step(p springPose, final bool, frame int, res *springResult) {
 	prm := s.prm
 	s.inv = s.inv[:0]
-	for _, m := range p.coll {
+	s.bnd = s.bnd[:0]
+	for k, m := range p.coll {
 		s.inv = append(s.inv, m.inv())
+		s.bnd = append(s.bnd, colBoundOf(prm.colliders[k], m))
 	}
 	// Predict. Damping removes a fraction of the velocity relative to the
 	// animation's own velocity at that tail, so a still animation settles.
@@ -614,7 +652,7 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 				// joint's side: pulling into the collider would be undone
 				// by the push-out every substep, leaving the pull's
 				// tangential part to slide the strand forever.
-				target, _ = segOut(s.head[i], target, prm.colliders, p.coll, s.inv, prm.margin, s.tdir[i], s.x[i])
+				target, _ = segOut(s.head[i], target, prm.colliders, p.coll, s.inv, s.bnd, prm.margin, s.tdir[i], s.x[i])
 			}
 			s.pred[i] = s.pred[i].add(target.sub(s.pred[i]).scale(s.kSub))
 			s.frame1(i, p, s.pred)
@@ -646,7 +684,7 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 				s.pred[i] = s.pred[i].sub(corr)
 			}
 			if len(prm.colliders) > 0 {
-				s.pred[i], _ = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, prm.margin, s.tdir[i], s.x[i])
+				s.pred[i], _ = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, s.bnd, prm.margin, s.tdir[i], s.x[i])
 			}
 		}
 	}
@@ -664,7 +702,7 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 			depth := 0.0
 			for it := 0; it < 64; it++ {
 				var pt vec3
-				pt, depth = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, prm.margin, s.tdir[i], s.x[i])
+				pt, depth = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, s.bnd, prm.margin, s.tdir[i], s.x[i])
 				if depth < 1e-6 {
 					break
 				}
@@ -674,7 +712,7 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 				s.pred[i] = s.atLength(i, pt)
 			}
 			if final {
-				if _, depth = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, 0, s.tdir[i], s.x[i]); depth > springMaxDepth {
+				if _, depth = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, s.bnd, 0, s.tdir[i], s.x[i]); depth > springMaxDepth {
 					res.unresolved = append(res.unresolved, springUnresolved{Frame: frame, Bone: b.name, Depth: depth})
 				}
 			}
@@ -928,10 +966,15 @@ func springParamsFrom(in springBakeIn) (springParams, error) {
 
 // chunkSteps runs steps in batches of at most size, concatenating results.
 func (s *Server) chunkSteps(ctx context.Context, req *mcp.CallToolRequest, undo string, steps []bridge.Step, size int) ([]json.RawMessage, error) {
+	return s.chunkStepsWith(ctx, req, undo, steps, size, s.batch)
+}
+
+func (s *Server) chunkStepsWith(ctx context.Context, req *mcp.CallToolRequest, undo string, steps []bridge.Step, size int,
+	batch func(context.Context, *mcp.CallToolRequest, string, ...bridge.Step) ([]json.RawMessage, error)) ([]json.RawMessage, error) {
 	var out []json.RawMessage
 	for lo := 0; lo < len(steps); lo += size {
 		hi := min(lo+size, len(steps))
-		res, err := s.batch(ctx, req, undo, steps[lo:hi]...)
+		res, err := batch(ctx, req, undo, steps[lo:hi]...)
 		if err != nil {
 			return nil, err
 		}
@@ -1328,7 +1371,7 @@ func (s *Server) springBake(ctx context.Context, req *mcp.CallToolRequest, in sp
 		}
 	}
 	steps = append(steps, bridge.Call(scenePath+".frame_set", scene.Current))
-	if _, err := s.chunkSteps(context.WithoutCancel(ctx), req, "Spring bake", steps, 4000); err != nil {
+	if _, err := s.chunkStepsWith(context.WithoutCancel(ctx), req, "Spring bake", steps, 4000, s.batchWrites); err != nil {
 		return nil, err
 	}
 	for i := range reports {

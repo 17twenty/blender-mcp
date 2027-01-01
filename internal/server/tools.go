@@ -608,6 +608,15 @@ func (s *Server) call2(ctx context.Context, req *mcp.CallToolRequest, undo strin
 	return out, err
 }
 
+// batchWrites is batch for steps that only write (set, keyframe_insert,
+// ...) and read nothing derived: Blender skips its depsgraph update
+// between the steps, which on a big scene cost far more than the steps.
+func (s *Server) batchWrites(ctx context.Context, req *mcp.CallToolRequest, undo string, steps ...bridge.Step) ([]json.RawMessage, error) {
+	var out []json.RawMessage
+	err := s.call(ctx, req, "batch", map[string]any{"steps": steps, "undo": undo, "update": false}, &out)
+	return out, err
+}
+
 // selection is an operator context override acting on active (and, if
 // given, the selected objects; else just active).
 func selection(active string, selected []string) map[string]any {

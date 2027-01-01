@@ -48,7 +48,8 @@ type key struct {
 
 type animateIn struct {
 	Object        string `json:"object"`
-	DataPath      string `json:"data_path" jsonschema:"location, rotation_euler (radians), scale, or any animatable path such as data.energy"`
+	DataPath      string `json:"data_path,omitempty" jsonschema:"location, rotation_euler (radians), scale, or any animatable path such as data.energy. With bone: the pose bone's own path, rotation_euler (default, in degrees), location or scale"`
+	Bone          string `json:"bone,omitempty" jsonschema:"a pose bone of the armature object to key instead of the object: rotation is then in degrees, like blender_pose_bone, and may spin past 180 between keys (0 to 360 is a full turn)"`
 	Keyframes     []key  `json:"keyframes" jsonschema:"[{\"frame\": 1, \"value\": [0,0,0]}, {\"frame\": 48, \"value\": [0,0,6.2832]}]"`
 	Interpolation string `json:"interpolation,omitempty" jsonschema:"BEZIER (default, eases in and out), LINEAR (constant speed: turntables, loops) or CONSTANT (steps)"`
 }
@@ -185,7 +186,7 @@ func (s *Server) registerAnimation() {
 
 	add(s, &mcp.Tool{
 		Name:        "blender_animate",
-		Description: "Keyframe a property through several values in one call: a turntable, a bob, a door swing. Extends the frame range to cover the keys.",
+		Description: "Keyframe a property through several values in one call: a turntable, a bob, a door swing. Extends the frame range to cover the keys. Give bone to key a pose bone of an armature: its rotation_euler is in degrees and a bone in quaternion mode is switched to XYZ Euler (its pose kept), so 0 to 360 spins a full turn.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in animateIn) (any, error) {
 		if len(in.Keyframes) == 0 {
 			return nil, fmt.Errorf("keyframes is required")
@@ -193,6 +194,24 @@ func (s *Server) registerAnimation() {
 		interp := strings.ToUpper(or(in.Interpolation, "BEZIER"))
 		pref := "bpy.context.preferences.edit"
 		obj := bridge.Obj(in.Object)
+		dataPath := in.DataPath
+		var modeSteps []bridge.Step
+		var wasMode string
+		if in.Bone != "" {
+			var err error
+			if obj, dataPath, wasMode, err = s.animateBone(ctx, req, in); err != nil {
+				return nil, err
+			}
+			if wasMode != "" {
+				// Keys on rotation_euler do nothing to a bone in quaternion
+				// or axis-angle mode; switching the mode through RNA
+				// converts the bone's current rotation to the Euler one.
+				modeSteps = []bridge.Step{bridge.Set(obj, map[string]any{"rotation_mode": "XYZ"}), bridge.Get(obj, "rotation_euler")}
+			}
+		}
+		if dataPath == "" {
+			return nil, fmt.Errorf("data_path is required")
+		}
 		// New keys take the preference's interpolation. Setting it around
 		// the inserts avoids walking F-curves, whose API Blender 5 moved
 		// into action slots.
@@ -200,12 +219,22 @@ func (s *Server) registerAnimation() {
 			bridge.Get(pref + ".keyframe_new_interpolation_type"),
 			bridge.Set(pref, map[string]any{"keyframe_new_interpolation_type": interp}),
 		}
+		steps = append(steps, modeSteps...)
+		boneRotation := in.Bone != "" && dataPath == "rotation_euler"
 		first, last := in.Keyframes[0].Frame, in.Keyframes[0].Frame
 		for _, k := range in.Keyframes {
 			first, last = min(first, k.Frame), max(last, k.Frame)
+			v := k.Value
+			if boneRotation {
+				r, ok := floats(v)
+				if !ok || len(r) != 3 {
+					return nil, fmt.Errorf("frame %d: a bone rotation value is [x, y, z] in degrees, got %v", k.Frame, v)
+				}
+				v = deg(r)
+			}
 			steps = append(steps,
-				bridge.Set(obj, map[string]any{in.DataPath: k.Value}),
-				bridge.Call(obj+".keyframe_insert").KW(map[string]any{"data_path": in.DataPath, "frame": k.Frame}))
+				bridge.Set(obj, map[string]any{dataPath: v}),
+				bridge.Call(obj+".keyframe_insert").KW(map[string]any{"data_path": dataPath, "frame": k.Frame}))
 		}
 		steps = append(steps,
 			bridge.Set(pref, map[string]any{"keyframe_new_interpolation_type": bridge.Ref("$0")}),
@@ -213,8 +242,26 @@ func (s *Server) registerAnimation() {
 				"frame_end": bridge.Ref(fmt.Sprintf("max(bpy.context.scene.frame_end, %d)", last))}),
 			bridge.Call(scenePath+".frame_set", first),
 		)
-		_, err := s.batch(ctx, req, "animate", steps...)
-		return map[string]any{"object": in.Object, "data_path": in.DataPath, "keys": len(in.Keyframes), "frames": []int{first, last}, "interpolation": interp}, err
+		res, err := s.batch(ctx, req, "animate", steps...)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{"object": in.Object, "data_path": dataPath, "keys": len(in.Keyframes), "frames": []int{first, last}, "interpolation": interp}
+		if in.Bone != "" {
+			out["bone"] = in.Bone
+			if boneRotation {
+				out["units"] = "degrees"
+			}
+		}
+		if wasMode != "" {
+			var r struct {
+				RotationEuler []float64 `json:"rotation_euler"`
+			}
+			_ = json.Unmarshal(res[3], &r)
+			out["rotation_mode_changed"] = map[string]any{"from": wasMode, "to": "XYZ", "rotation_at_switch": degrees(r.RotationEuler),
+				"note": "the bone was in " + wasMode + " mode, where Euler keys do nothing; it is now XYZ Euler with its rotation converted"}
+		}
+		return out, nil
 	})
 
 	add(s, &mcp.Tool{
@@ -478,4 +525,54 @@ func (s *Server) importFile(ctx context.Context, req *mcp.CallToolRequest, path 
 		}
 	}
 	return added, nil
+}
+
+// animateBone checks that bone is a pose bone of an armature and returns
+// its path, the data path to key on it, and its rotation mode if that is
+// one Euler keys cannot drive (else "").
+func (s *Server) animateBone(ctx context.Context, req *mcp.CallToolRequest, in animateIn) (pb, dataPath, wasMode string, err error) {
+	obj := bridge.Obj(in.Object)
+	res, err := s.batch(ctx, req, "", bridge.Get(obj, "type"))
+	if err != nil {
+		return "", "", "", err
+	}
+	var info struct{ Type string }
+	_ = json.Unmarshal(res[0], &info)
+	if info.Type != "ARMATURE" {
+		return "", "", "", fmt.Errorf("bone needs an armature object; %s is a %s", in.Object, info.Type)
+	}
+	dataPath = or(in.DataPath, "rotation_euler")
+	if strings.Contains(dataPath, "pose.bones") {
+		return "", "", "", fmt.Errorf("with bone, data_path is the bone's own path (rotation_euler, location, scale), not %s", dataPath)
+	}
+	pb = bridge.Item(obj+".pose.bones", in.Bone)
+	res, err = s.batch(ctx, req, "", bridge.Get(pb, "rotation_mode"))
+	if err != nil {
+		return "", "", "", fmt.Errorf("armature %s has no bone %q: %w", in.Object, in.Bone, err)
+	}
+	var mode struct {
+		RotationMode string `json:"rotation_mode"`
+	}
+	_ = json.Unmarshal(res[0], &mode)
+	if dataPath == "rotation_euler" && (mode.RotationMode == "QUATERNION" || mode.RotationMode == "AXIS_ANGLE") {
+		wasMode = mode.RotationMode
+	}
+	return pb, dataPath, wasMode, nil
+}
+
+// floats reads a JSON number list.
+func floats(v any) ([]float64, bool) {
+	a, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]float64, len(a))
+	for i, x := range a {
+		f, ok := x.(float64)
+		if !ok {
+			return nil, false
+		}
+		out[i] = f
+	}
+	return out, true
 }

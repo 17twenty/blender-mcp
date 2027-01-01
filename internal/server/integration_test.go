@@ -802,6 +802,38 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 			}
 		}},
 		{tool: "blender_pose_bone", args: map[string]any{"armature": "LimbRig", "bone": "lower", "reset": true}},
+		// Bone animation in degrees: a bone left in its default quaternion
+		// mode (turned 90° about X first) is switched to Euler with that
+		// turn kept, and a 0 -> 360 spin goes the long way round, through
+		// 180 at the midpoint, where quaternion keys would not move at all.
+		{tool: "blender_create_armature", args: map[string]any{"name": "SpinRig", "location": []float64{-15, 0, 0}, "bones": []map[string]any{
+			{"name": "spin", "head": []float64{0, 0, 0}, "tail": []float64{0, 1, 0}},
+		}}},
+		{tool: "blender_set", args: map[string]any{"path": `bpy.data.objects["SpinRig"].pose.bones["spin"]`, "values": map[string]any{"rotation_quaternion": []float64{0.7071068, 0.7071068, 0, 0}}}},
+		{tool: "blender_animate", args: map[string]any{"object": "SpinRig", "bone": "spin", "keyframes": []map[string]any{
+			{"frame": 1, "value": []float64{0, 0, 0}}, {"frame": 21, "value": []float64{0, 360, 0}},
+		}}, check: func(t *testing.T, r result) {
+			ch, _ := r.json["rotation_mode_changed"].(map[string]any)
+			if ch == nil || ch["from"] != "QUATERNION" || ch["to"] != "XYZ" || r.json["units"] != "degrees" || r.json["data_path"] != "rotation_euler" {
+				t.Fatalf("want the quaternion bone switched to XYZ and degrees reported: %s", r.text)
+			}
+			if rot := vec(ch["rotation_at_switch"]); len(rot) != 3 || !near(rot[0], 90) || !near(rot[1], 0) || !near(rot[2], 0) {
+				t.Errorf("the switch should keep the 90° turn about X, got %v", rot)
+			}
+		}},
+		{tool: "blender_set_frame", args: map[string]any{"current": 11}},
+		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["SpinRig"].pose.bones["spin"]`, "props": []string{"rotation_mode", "=list(_o.matrix.col[0])", "=list(_o.matrix.col[2])"}}, check: func(t *testing.T, r result) {
+			// Rest is identity; half a turn about the bone's Y axis sends
+			// its X and Z axes to -X and -Z.
+			x, z := vec(r.json["=list(_o.matrix.col[0])"]), vec(r.json["=list(_o.matrix.col[2])"])
+			if r.json["rotation_mode"] != "XYZ" || len(x) != 4 || len(z) != 4 || !near(x[0], -1) || !near(z[2], -1) {
+				t.Errorf("at the midpoint the bone should be half way round (x axis -1, z axis -1): %s", r.text)
+			}
+		}},
+		{tool: "blender_set_frame", args: map[string]any{"current": 1}},
+		{tool: "blender_animate", args: map[string]any{"object": "Limb", "bone": "spin", "keyframes": []map[string]any{{"frame": 1, "value": []float64{0, 0, 0}}}}, wantErr: "is a MESH"},
+		{tool: "blender_animate", args: map[string]any{"object": "SpinRig", "bone": "nope", "keyframes": []map[string]any{{"frame": 1, "value": []float64{0, 0, 0}}}}, wantErr: "nope"},
+		{tool: "blender_animate", args: map[string]any{"object": "SpinRig", "bone": "spin", "keyframes": []map[string]any{{"frame": 1, "value": 3}}}, wantErr: "[x, y, z] in degrees"},
 		// A bone constraint aims the bone (eyes at a gaze target): the tip,
 		// 2.2 along "lower" from its head at z 2, swings round to face the
 		// goal straight out along -Y, and comes back when it is removed.

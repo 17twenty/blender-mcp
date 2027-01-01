@@ -86,7 +86,7 @@ var Groups = []struct {
 	{"modifiers", (*Server).registerModifiers, false},
 	{"materials", (*Server).registerMaterials, false},
 	{"nodes", (*Server).registerNodes, false},
-	{"camera", func(s *Server) { s.registerCameraLight(); s.registerCameraExtras() }, false},
+	{"camera", func(s *Server) { s.registerCameraLight(); s.registerCameraExtras(); s.registerLightProbe() }, false},
 	{"animation", (*Server).registerAnimation, false},
 	{"io", (*Server).registerIO, false},
 	{"capture", func(s *Server) { s.registerCapture(); s.registerSheet(); s.registerRenderAnimation() }, false},

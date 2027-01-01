@@ -331,6 +331,12 @@ func TestHeadlessIntegration(t *testing.T) {
 		{tool: "blender_create_light", args: map[string]any{"type": "area", "name": "Key", "location": []float64{4, -4, 6}, "look_at": []float64{0, 0, 1}, "energy": 800, "size": 3}},
 		{tool: "blender_create_light", args: map[string]any{"type": "sun", "name": "Sun", "energy": 3, "rotation": []float64{40, 0, 30}}},
 		{tool: "blender_look_at", args: map[string]any{"object": "Key", "look_at_object": "Ball"}},
+		{tool: "blender_create_light_probe", args: map[string]any{"type": "VOLUME", "name": "Irradiance", "location": []float64{0, 0, 1}, "size": []float64{3, 3, 1.5}}, check: func(t *testing.T, r result) {
+			if r.json["type"] != "LIGHT_PROBE" || !near3(r.json["scale"], 3, 3, 1.5) {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_delete_object", args: map[string]any{"name": "Irradiance"}},
 		{tool: "blender_set_world", args: map[string]any{"color": []float64{0.05, 0.06, 0.08}, "strength": 0.5}},
 		{tool: "blender_set_render_settings", args: map[string]any{"engine": "BLENDER_EEVEE", "resolution_x": 640, "resolution_y": 360, "samples": 4}, check: func(t *testing.T, r result) {
 			if r.json["resolution_x"] != 640.0 || r.json["samples"] != 4.0 {

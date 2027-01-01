@@ -226,8 +226,9 @@ const transmissionWarning = "EEVEE (and Material Preview) shows what is behind a
 	"no material setting does it, so as it stands the surface looks like a mirror ball of the world. Cycles is unaffected. " +
 	"Either turn on Render Properties > Ray Tracing (scene.eevee.use_raytracing, scene-wide, can make other materials noisier; " +
 	"when looking straight through, scene.eevee.ray_tracing_options.screen_trace_thickness must exceed the gap to the object behind, " +
-	"e.g. 2.0 instead of 0.2), or, with no ray tracing, add a Sphere light probe inside the transmissive object, " +
-	"between its surface and what is behind it (e.g. between a cornea and the iris). This material has use_raytrace_refraction on for the ray-traced case."
+	"e.g. 2.0 instead of 0.2), or, with no ray tracing (the less noisy route for scenes with hair or cloth), add a Sphere light probe inside the transmissive object, " +
+	"between its surface and what is behind it (e.g. between a cornea and the iris): blender_create_light_probe with inside=<this object's name> (and camera=<the render camera>) places and fits one. " +
+	"This material has use_raytrace_refraction on for the ray-traced case."
 
 // pbrResult adds transmissionWarning to a tool's result when it set a
 // transmission.

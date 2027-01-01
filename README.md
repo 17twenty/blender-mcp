@@ -321,8 +321,10 @@ Klaudia's tool search, pay neither up front.
   `list_actions`, `create_armature`, `add_bones`, `pose_bone`, `rig_mechanical` (one bone per hard-surface part at
   its pivot: doors, lids, wheels, turrets), `auto_skin` (automatic weights, unweighted-vertex
   report, weld-and-retry, influence cap for the engine), `unrig` (remove an armature but keep
-  the current pose: applies its Armature modifiers, unparents its children where they stand,
-  deletes it, and reports any constraint or modifier that still pointed at it)
+  the current pose: applies its Armature modifiers, bakes the deform of meshes parented with
+  parent type Armature (`applied_parent_deform`), unparents its children where they stand,
+  deletes it, and reports any constraint, modifier or driver variable that still pointed at it
+  or its armature data)
 - **Godot & I/O**: `export_gltf` (whole scene, or just the `objects` named; textures embedded),
   `export_selected_gltf`, `set_godot_custom_properties`,
   `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import` (`target_size` scales an asset to metres)

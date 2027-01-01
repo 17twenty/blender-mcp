@@ -302,11 +302,20 @@ Klaudia's tool search, pay neither up front.
   (a mirror ball) unless the scene has Ray Tracing on (`scene.eevee.use_raytracing`, with
   `ray_tracing_options.screen_trace_thickness` larger than the gap to what is behind, e.g. 2.0,
   when looking straight through) or a Sphere light probe sits inside the object, between its
-  surface and what is behind it. The tool result warns about this; Cycles needs neither
+  surface and what is behind it: `create_light_probe` with `inside` places one (below). The tool result warns about this; Cycles needs neither
 - **Nodes** (materials, world, geometry nodes): `list_nodes`, `get_node`,
   `add_node`, `set_node`, `link_nodes`, `remove_node`
 - **Camera, light, world**: `create_camera`, `create_light`, `look_at`, `set_world` (colour or HDRI),
-  `set_camera` (lens, depth of field, focus), `add_constraint`, `remove_constraint`
+  `set_camera` (lens, depth of field, focus), `add_constraint`, `remove_constraint`,
+  `create_light_probe` (`SPHERE`, `PLANE` or `VOLUME`; `location`, `rotation`, `radius` = sphere
+  influence, `size` = plane/volume extent, `clip_start`/`clip_end`). With `inside: "Cornea"` (and
+  optionally `camera`) it places a sphere probe so EEVEE refraction shows what is behind the glass
+  without scene ray tracing: it casts the view ray through the object's centre (from the camera, or
+  from -Y) and puts the probe half-way between the glass's front surface and the first other
+  surface behind it, with `clip_start` a tenth of that gap and an influence radius that just covers
+  the object. Blender's default `clip_start` (0.8 m) would clip an eye entirely; the fitted probe
+  works at cornea scale (12 mm glass, iris 3 mm behind its front). A probe at the glass's centre
+  does not, when what is behind is nearer than its `clip_start` or in front of the probe
 - **Physics**: `add_physics` (cloth with presets, welding and pinning; collision; rigid and soft
   bodies), `simulate` (runs frame by frame with progress, then freezes the result)
 - **Shapes**: `separate` (by material or loose part, e.g. for an exploded view), `create_text`

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math"
 	"slices"
 	"strings"
 
@@ -19,8 +21,22 @@ type addPhysicsIn struct {
 	Weld      bool           `json:"weld,omitempty" jsonschema:"CLOTH/SOFT_BODY: merge duplicate vertices first. Imported meshes are often split into loose pieces, and cloth then tears apart along every seam"`
 	PinNear   string         `json:"pin_near,omitempty" jsonschema:"CLOTH: pin the vertices inside this object's bounding box (e.g. a strap's ends to the camera body), so the rest hangs from them"`
 	PinMargin float64        `json:"pin_margin,omitempty" jsonschema:"grow pin_near's box by this many metres (default 0)"`
+	Pin       *clothPin      `json:"pin,omitempty" jsonschema:"CLOTH: pin with a weight gradient (1 follows the mesh's own deformation, e.g. its armature, exactly; 0 is free cloth). Give any of group, bones, above_z, below_z; the weights multiply. A skinned shirt: bones [the spine/chest bones] frees the sleeve ends, above_z the hem"`
 	Mass      float64        `json:"mass,omitempty" jsonschema:"kg (cloth: per vertex)"`
 	Settings  map[string]any `json:"settings,omitempty" jsonschema:"more physics properties, e.g. cloth {\"bending_stiffness\": 5}, rigid {\"friction\": 0.8, \"restitution\": 0.3, \"collision_shape\": \"MESH\"}"`
+}
+
+// clothPin says which cloth vertices hold on to the mesh underneath. Each
+// term is a weight per vertex and they multiply, so "skinned to the torso
+// bones and above the waist" is bones plus above_z: height alone cannot
+// free a sleeve end, and skin weights alone cannot free a hem that is
+// skinned to the torso as firmly as the shoulders are.
+type clothPin struct {
+	Group   string   `json:"group,omitempty" jsonschema:"an existing vertex group whose weights are the pin weights (e.g. one painted by hand)"`
+	Bones   []string `json:"bones,omitempty" jsonschema:"pin by the skin weights of these bones: each vertex's weight is the sum of its weights in the bones' vertex groups (capped at 1), so the gradient follows the skinning"`
+	AboveZ  *float64 `json:"above_z,omitempty" jsonschema:"pin vertices at or above this world height (rest pose), fading to free over falloff below it"`
+	BelowZ  *float64 `json:"below_z,omitempty" jsonschema:"pin vertices at or below this world height (rest pose), fading to free over falloff above it"`
+	Falloff float64  `json:"falloff,omitempty" jsonschema:"metres over which above_z/below_z fade from pinned to free (default 0: a hard edge)"`
 }
 
 // clothPresets are Blender's own cloth presets (scripts/presets/cloth).
@@ -33,7 +49,7 @@ var clothPresets = map[string]map[string]any{
 }
 
 type simulateIn struct {
-	FrameEnd   int      `json:"frame_end" jsonschema:"simulate up to this frame (cloth settles in about 40-80 frames)"`
+	FrameEnd   int      `json:"frame_end,omitempty" jsonschema:"simulate up to this frame; default the scene's frame_end (cloth left to settle needs about 40-80 frames)"`
 	FrameStart int      `json:"frame_start,omitempty" jsonschema:"default the scene start"`
 	Freeze     []string `json:"freeze,omitempty" jsonschema:"objects to freeze in their simulated state at frame_end: cloth and soft bodies keep the shape, rigid bodies keep where they landed, and their physics is removed"`
 	Rewind     *bool    `json:"rewind,omitempty" jsonschema:"go back to frame_start after freezing (default true), so animation plays from the start with the frozen result in place"`
@@ -108,6 +124,7 @@ func (s *Server) registerPhysics() {
 			}
 		}
 		settings := map[string]any{}
+		pinned, pinGroupName := 0, ""
 		switch typ {
 		case "CLOTH":
 			preset := strings.ToUpper(or(in.Preset, "COTTON"))
@@ -127,6 +144,18 @@ func (s *Server) registerPhysics() {
 			// Without a minimum distance scaled to the object, cloth at
 			// real-world scale sinks into what it lands on.
 			settings["collision_settings.distance_min"] = 0.008
+			if in.Pin != nil && in.PinNear != "" {
+				return nil, fmt.Errorf("give pin or pin_near, not both")
+			}
+			if in.Pin != nil {
+				group, pinSteps, n, err := s.pinGroup(ctx, req, in.Object, *in.Pin, len(steps))
+				if err != nil {
+					return nil, err
+				}
+				steps = append(steps, pinSteps...)
+				settings["settings.vertex_group_mass"] = group
+				pinned, pinGroupName = n, group
+			}
 			if in.PinNear != "" {
 				idx, err := s.verticesInside(ctx, req, in.Object, in.PinNear, in.PinMargin)
 				if err != nil {
@@ -193,7 +222,6 @@ func (s *Server) registerPhysics() {
 			if err != nil {
 				return nil, err
 			}
-			pinned := 0
 			if in.PinNear != "" {
 				pin, err := decode[struct {
 					Index int `json:"index"`
@@ -215,6 +243,9 @@ func (s *Server) registerPhysics() {
 				pinned = len(in)
 			}
 			out["vertices"], out["pinned"] = got["vertices"], pinned
+			if pinGroupName != "" {
+				out["pin_group"] = pinGroupName
+			}
 			out["preset"] = strings.ToUpper(or(in.Preset, "COTTON"))
 		}
 		return out, nil
@@ -222,17 +253,25 @@ func (s *Server) registerPhysics() {
 
 	add(s, &mcp.Tool{
 		Name:        "blender_simulate",
-		Description: "Run the physics (cloth, soft and rigid bodies) frame by frame up to frame_end, with progress, then optionally freeze objects in their final state so the result stays put. Watch it happen live in the GUI.",
+		Description: "Run the physics (cloth, soft and rigid bodies) frame by frame up to frame_end, with progress, and bake it: every frame then replays as simulated, in any order (blender_render_animation), after later edits and in the saved .blend. Call it again after changing the physics or the animation. Optionally freeze objects in their final state so the result stays put. Watch it happen live in the GUI.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in simulateIn) (any, error) {
+		res, err := s.batch(ctx, req, "", bridge.Get(scenePath, "frame_start", "frame_end"))
+		if err != nil {
+			return nil, err
+		}
+		scene, err := decode[struct {
+			Start int `json:"frame_start"`
+			End   int `json:"frame_end"`
+		}](res[0])
+		if err != nil {
+			return nil, err
+		}
 		start := in.FrameStart
 		if start == 0 {
-			res, err := s.batch(ctx, req, "", bridge.Get(scenePath+".frame_start"))
-			if err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(res[0], &start); err != nil {
-				return nil, err
-			}
+			start = scene.Start
+		}
+		if in.FrameEnd == 0 {
+			in.FrameEnd = scene.End
 		}
 		if in.FrameEnd <= start {
 			return nil, fmt.Errorf("frame_end %d must be after frame_start %d", in.FrameEnd, start)
@@ -246,9 +285,13 @@ func (s *Server) registerPhysics() {
 		if len(caches) == 0 {
 			return nil, fmt.Errorf("nothing to simulate: add cloth, a soft body or a rigid body with blender_add_physics")
 		}
+		// A baked cache is read-only (its range too) and would only be
+		// replayed, so free the last bake first.
 		var cacheSteps []bridge.Step
 		for _, c := range caches {
-			cacheSteps = append(cacheSteps, bridge.Set(c, map[string]any{"frame_start": start, "frame_end": in.FrameEnd}))
+			cacheSteps = append(cacheSteps,
+				bridge.Op("ptcache.free_bake", nil).Ctx(map[string]any{"point_cache": bridge.Ref(c)}),
+				bridge.Set(c, map[string]any{"frame_start": start, "frame_end": in.FrameEnd}))
 		}
 		if _, err := s.batch(ctx, req, "", cacheSteps...); err != nil {
 			return nil, err
@@ -269,6 +312,19 @@ func (s *Server) registerPhysics() {
 			done := min(f+chunk-1, in.FrameEnd) - start + 1
 			s.progress(ctx, req, float64(done), float64(total), fmt.Sprintf("frame %d of %d", min(f+chunk-1, in.FrameEnd), in.FrameEnd))
 		}
+		// Bake what was just stepped. An unbaked cache lives in memory and
+		// any later edit (a material, the rig's display) marks it outdated:
+		// frames are then recomputed only in order from the start, so
+		// blender_render_animation's frame_set to frame 12 shows the wrong
+		// cloth, and the .blend saves the outdated cache. A baked one
+		// replays any frame in any order and is saved with the file.
+		var bake []bridge.Step
+		for _, c := range caches {
+			bake = append(bake, bridge.Op("ptcache.bake_from_cache", nil).Ctx(map[string]any{"point_cache": bridge.Ref(c)}))
+		}
+		if _, err := s.batch(ctx, req, "bake", bake...); err != nil {
+			return nil, err
+		}
 		frozen := []string{}
 		for _, name := range in.Freeze {
 			if err := s.freeze(ctx, req, name); err != nil {
@@ -281,8 +337,158 @@ func (s *Server) registerPhysics() {
 				return nil, err
 			}
 		}
-		return map[string]any{"simulated": []int{start, in.FrameEnd}, "frozen": frozen}, nil
+		out := map[string]any{"simulated": []int{start, in.FrameEnd}, "frozen": frozen, "baked": len(caches)}
+		if start > scene.Start || in.FrameEnd < scene.End {
+			out["note"] = fmt.Sprintf("the scene runs %d-%d; frames outside %d-%d show the cloth's rest or last state", scene.Start, scene.End, start, in.FrameEnd)
+		}
+		return out, nil
 	})
+}
+
+// pinGroup works out clothPin's weight for each of object's vertices and
+// returns the vertex group to pin with, the steps that create it (step
+// numbers from base on), and how many vertices it pins at all. A bare
+// group is used as it is.
+func (s *Server) pinGroup(ctx context.Context, req *mcp.CallToolRequest, object string, p clothPin, base int) (string, []bridge.Step, int, error) {
+	if p.Group == "" && len(p.Bones) == 0 && p.AboveZ == nil && p.BelowZ == nil {
+		return "", nil, 0, fmt.Errorf("pin: give group, bones, above_z or below_z")
+	}
+	if p.Falloff < 0 {
+		return "", nil, 0, fmt.Errorf("pin.falloff is %g: want metres >= 0", p.Falloff)
+	}
+	obj := bridge.Obj(object)
+	res, err := s.batch(ctx, req, "",
+		bridge.Get(obj, "matrix_world").Depth(3),
+		bridge.Array(obj+".data.vertices", "co", 3, "float"),
+		bridge.List(obj+".vertex_groups", "name", "index"),
+		bridge.Nested(obj+".data.vertices", "groups", []string{"group", "weight"}, "group"))
+	if err != nil {
+		return "", nil, 0, err
+	}
+	mw, err := decode[struct {
+		M [][]float64 `json:"matrix_world"`
+	}](res[0])
+	if err != nil || len(mw.M) != 4 {
+		return "", nil, 0, fmt.Errorf("reading %s's matrix: %v", object, err)
+	}
+	arr, err := decode[bridge.PackedArray](res[1])
+	if err != nil {
+		return "", nil, 0, err
+	}
+	co, err := arr.Floats()
+	if err != nil {
+		return "", nil, 0, err
+	}
+	groups, err := decode[[]struct {
+		Name  string `json:"name"`
+		Index int32  `json:"index"`
+	}](res[2])
+	if err != nil {
+		return "", nil, 0, err
+	}
+	nr, err := bridge.DecodeNested(res[3])
+	if err != nil {
+		return "", nil, 0, err
+	}
+	index := map[string]int32{}
+	var have []string
+	for _, g := range groups {
+		index[g.Name] = g.Index
+		have = append(have, g.Name)
+	}
+	missing := func(n string) error {
+		return fmt.Errorf("pin: %s has no vertex group %q (it has: %s)", object, n, strings.Join(have, ", "))
+	}
+	if p.Group != "" {
+		if _, ok := index[p.Group]; !ok {
+			return "", nil, 0, missing(p.Group)
+		}
+	}
+	bones := map[int32]bool{}
+	for _, b := range p.Bones {
+		i, ok := index[b]
+		if !ok {
+			return "", nil, 0, missing(b)
+		}
+		bones[i] = true
+	}
+	n := len(co) / 3
+	fromGroup, fromBones := make([]float64, n), make([]float64, n)
+	gi := index[p.Group]
+	for e, v := range nr.Parent {
+		g, w := nr.Ints["group"][e], float64(nr.Floats["weight"][e])
+		if p.Group != "" && g == gi {
+			fromGroup[v] = w
+		}
+		if bones[g] {
+			fromBones[v] += w
+		}
+	}
+	if p.Group != "" && len(p.Bones) == 0 && p.AboveZ == nil && p.BelowZ == nil {
+		pinned := 0
+		for _, w := range fromGroup {
+			if w > 0 {
+				pinned++
+			}
+		}
+		return p.Group, nil, pinned, nil
+	}
+	// 1 on the pinned side of z0, fading to 0 over falloff beyond it; side
+	// is +1 for above_z, -1 for below_z.
+	ramp := func(z, z0, side float64) float64 {
+		d := (z - z0) * side
+		if d >= 0 {
+			return 1
+		}
+		if p.Falloff == 0 {
+			return 0
+		}
+		return math.Max(0, 1+d/p.Falloff)
+	}
+	byWeight := map[int][]int{} // weight in thousandths -> vertices
+	pinned := 0
+	for v := range n {
+		w := 1.0
+		if p.Group != "" {
+			w *= fromGroup[v]
+		}
+		if len(p.Bones) > 0 {
+			w *= math.Min(1, fromBones[v])
+		}
+		z := mw.M[2][3]
+		for c := range 3 {
+			z += mw.M[2][c] * float64(co[3*v+c])
+		}
+		if p.AboveZ != nil {
+			w *= ramp(z, *p.AboveZ, 1)
+		}
+		if p.BelowZ != nil {
+			w *= ramp(z, *p.BelowZ, -1)
+		}
+		if k := int(math.Round(w * 1000)); k > 0 {
+			byWeight[k] = append(byWeight[k], v)
+			pinned++
+		}
+	}
+	if pinned == 0 {
+		return "", nil, 0, fmt.Errorf("pin: no vertex of %s gets any pin weight; check the bones and heights (see blender_get on its vertex_groups and bounds)", object)
+	}
+	// "pin" is this tool's own group: a previous call's is replaced,
+	// unless it is the group the weights come from.
+	name := "pin"
+	var steps []bridge.Step
+	if p.Group == "pin" {
+		name = "pin.cloth"
+	}
+	if _, ok := index[name]; ok {
+		steps = append(steps, bridge.Call(obj+".vertex_groups.remove", bridge.Ref(bridge.Item(obj+".vertex_groups", name))))
+	}
+	g := base + len(steps)
+	steps = append(steps, bridge.Call(obj+".vertex_groups.new").KW(map[string]any{"name": name}))
+	for _, k := range slices.Sorted(maps.Keys(byWeight)) {
+		steps = append(steps, bridge.Call(fmt.Sprintf("$%d.add", g), byWeight[k], float64(k)/1000, "REPLACE"))
+	}
+	return name, steps, pinned, nil
 }
 
 // verticesInside returns the indices of object's vertices that lie, in

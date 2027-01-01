@@ -389,12 +389,16 @@ func TestHeadlessIntegration(t *testing.T) {
 		}},
 		{tool: "blender_add_physics", args: map[string]any{"object": "Crate", "type": "COLLISION"}},
 		{tool: "blender_add_physics", args: map[string]any{"object": "Sheet", "type": "VAPOUR"}, wantErr: "want CLOTH"},
+		{tool: "blender_add_physics", args: map[string]any{"object": "Sheet", "type": "CLOTH", "pin": map[string]any{"bones": []string{"Spine"}}}, wantErr: `no vertex group "Spine"`},
+		{tool: "blender_add_physics", args: map[string]any{"object": "Sheet", "type": "CLOTH", "pin": map[string]any{"above_z": 9}, "pin_near": "Crate"}, wantErr: "not both"},
 		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "Die", "location": []float64{6, 0, 5}, "size": 0.5}},
 		{tool: "blender_add_physics", args: map[string]any{"object": "Die", "type": "RIGID_ACTIVE", "mass": 2}},
 		{tool: "blender_create_object", args: map[string]any{"type": "PLANE", "name": "Ground", "location": []float64{6, 0, 0}, "size": 6}},
 		{tool: "blender_add_physics", args: map[string]any{"object": "Ground", "type": "RIGID_PASSIVE"}},
 		{tool: "blender_simulate", args: map[string]any{"frame_end": 40, "freeze": []string{"Sheet", "Die"}}, check: func(t *testing.T, r result) {
-			if frozen, _ := r.json["frozen"].([]any); len(frozen) != 2 {
+			// Baked first (the sheet's cloth and the rigid-body world), so
+			// an unfrozen one would replay any frame in any order.
+			if frozen, _ := r.json["frozen"].([]any); len(frozen) != 2 || num(r.json["baked"]) != 2 {
 				t.Errorf("got %s", r.text)
 			}
 		}},

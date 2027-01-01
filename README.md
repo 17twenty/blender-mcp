@@ -324,7 +324,12 @@ Klaudia's tool search, pay neither up front.
   works at cornea scale (12 mm glass, iris 3 mm behind its front). A probe at the glass's centre
   does not, when what is behind is nearer than its `clip_start` or in front of the probe
 - **Physics**: `add_physics` (cloth with presets, welding and pinning; collision; rigid and soft
-  bodies), `simulate` (runs frame by frame with progress, then freezes the result)
+  bodies). Cloth goes after an Armature modifier, so a skinned garment follows the body; `pin`
+  grades how firmly each vertex holds on to it, from an existing vertex `group`, the skin weights of
+  `bones`, and/or `above_z`/`below_z` with a `falloff`, multiplied (a shirt: `bones` of the torso
+  frees the sleeve ends, `above_z` the hem). `simulate` (runs frame by frame with progress to
+  `frame_end`, by default the scene's, then bakes every cache so `render_animation` can jump to any
+  frame, in any order, also after later edits or a save and reopen; or freezes the result)
 - **Shapes**: `separate` (by material or loose part, e.g. for an exploded view), `create_text`
 - **Checks**: `mesh_check` (duplicate vertices, non-manifold, loose, interior and zero-area faces,
   flipped normals, n-gons), `mesh_repair` (reports the check before and after),

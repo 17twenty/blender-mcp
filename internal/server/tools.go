@@ -89,7 +89,7 @@ var Groups = []struct {
 	{"camera", func(s *Server) { s.registerCameraLight(); s.registerCameraExtras() }, false},
 	{"animation", (*Server).registerAnimation, false},
 	{"io", (*Server).registerIO, false},
-	{"capture", func(s *Server) { s.registerCapture(); s.registerSheet() }, false},
+	{"capture", func(s *Server) { s.registerCapture(); s.registerSheet(); s.registerRenderAnimation() }, false},
 	{"physics", (*Server).registerPhysics, false},
 	{"shapes", (*Server).registerShapes, false},
 	{"checks", (*Server).registerChecks, false},
@@ -154,6 +154,7 @@ type renderSettingsIn struct {
 	FPS                  int    `json:"fps,omitempty"`
 	Samples              int    `json:"samples,omitempty" jsonschema:"render samples for the engine in use (Cycles samples or EEVEE TAA samples)"`
 	FilmTransparent      *bool  `json:"film_transparent,omitempty" jsonschema:"render the background transparent"`
+	Device               string `json:"device,omitempty" jsonschema:"CPU or GPU: the device Cycles renders on (the scene's setting; GPU needs a GPU ticked in Preferences > System, which this does not change)"`
 }
 
 const scenePath = "bpy.context.scene"
@@ -322,7 +323,7 @@ func (s *Server) registerScene() {
 
 	add(s, &mcp.Tool{
 		Name:        "blender_set_render_settings",
-		Description: "Render engine, resolution, frame rate, samples and transparent background.",
+		Description: "Render engine, Cycles device (CPU/GPU), resolution, frame rate, samples and transparent background. The result's cycles_device says which device Cycles will actually render on.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in renderSettingsIn) (any, error) {
 		// The original's bounds (fps 1-240, resolution 1 or more). Here a
 		// negative value was silently skipped and fps 1000 accepted.
@@ -337,6 +338,13 @@ func (s *Server) registerScene() {
 		vals := map[string]any{}
 		if in.Engine != "" {
 			vals["render.engine"] = strings.ToUpper(in.Engine)
+		}
+		if in.Device != "" {
+			d := strings.ToUpper(strings.TrimSpace(in.Device))
+			if d != "CPU" && d != "GPU" {
+				return nil, fmt.Errorf("device %q: want CPU or GPU", in.Device)
+			}
+			vals["cycles.device"] = d
 		}
 		if in.ResolutionX > 0 {
 			vals["render.resolution_x"] = in.ResolutionX
@@ -362,26 +370,28 @@ func (s *Server) registerScene() {
 			"film_transparent":      "render.film_transparent",
 		})
 		res, err := s.batch(ctx, req, "render settings", bridge.Set(scenePath, vals), summary)
-		if err != nil || in.Samples <= 0 {
-			if err != nil {
-				return nil, err
-			}
-			return json.RawMessage(res[1]), nil
+		if err != nil {
+			return nil, err
 		}
-		// Samples live on the engine's own settings, so which property
-		// depends on the engine this call may just have set.
 		got, err := decode[map[string]any](res[1])
 		if err != nil {
 			return nil, err
 		}
-		prop := "eevee.taa_render_samples"
-		if got["engine"] == "CYCLES" {
-			prop = "cycles.samples"
+		if in.Samples > 0 {
+			// Samples live on the engine's own settings, so which property
+			// depends on the engine this call may just have set.
+			prop := "eevee.taa_render_samples"
+			if got["engine"] == "CYCLES" {
+				prop = "cycles.samples"
+			}
+			if _, err := s.batch(ctx, req, "render samples", bridge.Set(scenePath, map[string]any{prop: in.Samples})); err != nil {
+				return nil, err
+			}
+			got["samples"] = in.Samples
 		}
-		if _, err := s.batch(ctx, req, "render samples", bridge.Set(scenePath, map[string]any{prop: in.Samples})); err != nil {
-			return nil, err
+		if d, err := s.cyclesDevice(ctx, req); err == nil {
+			got["cycles_device"] = d
 		}
-		got["samples"] = in.Samples
 		return got, nil
 	})
 }
@@ -436,38 +446,20 @@ func (s *Server) registerCapture() {
 			return nil, nil, err
 		}
 		in.Engine = eng
-		if in.ResolutionX < 0 || in.ResolutionY < 0 || in.ResolutionX > 16384 || in.ResolutionY > 16384 {
-			return nil, nil, fmt.Errorf("resolution %dx%d: want 1-16384 pixels a side", in.ResolutionX, in.ResolutionY)
+		restore, err := s.overrideResolution(ctx, req, in.ResolutionX, in.ResolutionY)
+		if err != nil {
+			return nil, nil, err
 		}
-		if in.ResolutionX > 0 || in.ResolutionY > 0 {
-			res, err := s.batch(ctx, req, "", bridge.Get(scenePath+".render", "resolution_x", "resolution_y"))
-			if err != nil {
-				return nil, nil, err
-			}
-			was, err := decode[struct {
-				X int `json:"resolution_x"`
-				Y int `json:"resolution_y"`
-			}](res[0])
-			if err != nil {
-				return nil, nil, err
-			}
-			set := map[string]any{}
-			if in.ResolutionX > 0 {
-				set["resolution_x"] = in.ResolutionX
-			}
-			if in.ResolutionY > 0 {
-				set["resolution_y"] = in.ResolutionY
-			}
-			if _, err := s.batch(ctx, req, "", bridge.Set(scenePath+".render", set)); err != nil {
-				return nil, nil, err
-			}
-			defer s.batch(context.WithoutCancel(ctx), req, "", bridge.Set(scenePath+".render", map[string]any{"resolution_x": was.X, "resolution_y": was.Y}))
+		defer restore()
+		caption := "render"
+		if d := s.engineDevice(ctx, req, in.Engine); d != "" {
+			caption = "render, Cycles on " + d
 		}
 		var out captureOut
 		if err := s.call(ctx, req, "render", in, &out); err != nil {
 			return nil, nil, err
 		}
-		res, err := imageResult(out.Path, in.Path != "", "render")
+		res, err := imageResult(out.Path, in.Path != "", caption)
 		return res, nil, err
 	})
 

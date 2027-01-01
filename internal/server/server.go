@@ -136,8 +136,8 @@ func (s *Server) call(ctx context.Context, req *mcp.CallToolRequest, command str
 	if err != nil {
 		return err
 	}
-	var onProgress func(bridge.Progress)
-	if req != nil && req.Params != nil && req.Session != nil {
+	onProgress, _ := ctx.Value(progressHookKey{}).(func(bridge.Progress))
+	if onProgress == nil && req != nil && req.Params != nil && req.Session != nil {
 		if token := req.Params.GetProgressToken(); token != nil {
 			n := 0.0
 			onProgress = func(p bridge.Progress) {
@@ -165,6 +165,17 @@ func (s *Server) call(ctx context.Context, req *mcp.CallToolRequest, command str
 		return nil
 	}
 	return json.Unmarshal(raw, out)
+}
+
+type progressHookKey struct{}
+
+// withProgress routes the add-on's progress lines for calls made under ctx
+// to fn instead of straight to the client. A tool that makes many long
+// calls (render_animation: one render per frame) uses it to fold each
+// call's progress into its own, so the figure the client sees keeps rising
+// across calls rather than restarting at every one.
+func withProgress(ctx context.Context, fn func(bridge.Progress)) context.Context {
+	return context.WithValue(ctx, progressHookKey{}, fn)
 }
 
 // batch runs steps in one main-thread hop and returns each step's result.

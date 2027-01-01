@@ -276,6 +276,8 @@ Klaudia's tool search, pay neither up front.
 
 - **Scene & file**: `status` (and `check_connection`, the original's name for it), `get_scene_info`,
   `list_objects`, `new_file`, `open_file`, `save_file`, `set_frame`, `set_render_settings`
+  (engine, Cycles `device` CPU or GPU, resolution, samples; its `cycles_device` says which device
+  Cycles will actually render on, and whether a GPU enabled in Preferences is going unused)
 - **Objects**: `create_object` (14 primitives, empties, text, curves),
   `create_mesh` (from vertices/faces), `get_object_info`, `delete_object`,
   `duplicate_object`, `set_transform`, `set_name`, `set_parent`, `select_objects`,
@@ -322,9 +324,12 @@ Klaudia's tool search, pay neither up front.
 - **Godot & I/O**: `export_gltf` (whole scene, or just the `objects` named; textures embedded),
   `export_selected_gltf`, `set_godot_custom_properties`,
   `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import` (`target_size` scales an asset to metres)
-- **See it**: `viewport_capture` (with shading and view angle), `render`, `contact_sheet` (labelled
-  front/right/top/three-quarter views in one image, and `frames` to see an animation or turntable
-  as one sheet; works headless)
+- **See it**: `viewport_capture` (with shading and view angle), `render` (its caption names the
+  Cycles device), `render_animation` (a frame range to `f0001.png ...` in a directory with
+  progress per frame; frames already there are skipped, so a rerun resumes; `mp4` also encodes
+  `animation.mp4` with Blender's own FFmpeg; the scene's frame, camera and output settings are put
+  back), `contact_sheet` (labelled front/right/top/three-quarter views in one image, and `frames`
+  to see an animation or turntable as one sheet; works headless)
 - **Reference**: `compare_to_reference` (render from a camera and score it against a region of a
   reference image: outline overlap, colour error, which way to move, and a red/blue difference
   image) for iterating a model towards a turnaround sheet; `project_texture` (paint a material

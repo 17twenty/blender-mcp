@@ -290,7 +290,13 @@ Klaudia's tool search, pay neither up front.
 - **Modifiers**: `add_modifier`, `set_modifier`, `get_modifier`, `apply_modifier`, `remove_modifier`
 - **Materials**: `create_material`, `assign_material`, `set_material_color`,
   `set_material_pbr`, `list_materials`, `add_texture` (colour, roughness, metallic, normal or
-  alpha maps, with colour spaces set; meshes using the material get UVs if they have none)
+  alpha maps, with colour spaces set; meshes using the material get UVs if they have none).
+  A `transmission` above 0 (glass, a cornea) also turns on the material's
+  `use_raytrace_refraction`, but EEVEE and Material Preview still show only the world through it
+  (a mirror ball) unless the scene has Ray Tracing on (`scene.eevee.use_raytracing`, with
+  `ray_tracing_options.screen_trace_thickness` larger than the gap to what is behind, e.g. 2.0,
+  when looking straight through) or a Sphere light probe sits inside the object, between its
+  surface and what is behind it. The tool result warns about this; Cycles needs neither
 - **Nodes** (materials, world, geometry nodes): `list_nodes`, `get_node`,
   `add_node`, `set_node`, `link_nodes`, `remove_node`
 - **Camera, light, world**: `create_camera`, `create_light`, `look_at`, `set_world` (colour or HDRI),

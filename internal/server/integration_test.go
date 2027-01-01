@@ -753,6 +753,124 @@ for o in (bpy.data.objects["HairRigGroom"], bpy.data.objects["HairRigTop"]):
 			}
 			t.Logf("chain 0 tips moved %.3f..%.3f m; far chain %s tips at most %.4f m", slices.Min(own), slices.Max(own), farChain, slices.Max(farMoves))
 		}},
+		// replace: rerig 6 chains of 3 as 6 chains of 5. Bystanders that
+		// must survive: a bone of another prefix (hairline_0_0), a bone
+		// sharing the prefix outside the naming contract (hair_extra, keyed),
+		// and a vertex group of the user's (keep_me).
+		{tool: "blender_execute_python", args: map[string]any{"code": `a = bpy.data.objects["HairArm"]
+bpy.context.view_layer.objects.active = a
+bpy.ops.object.mode_set(mode="EDIT")
+for n in ("hairline_0_0", "hair_extra"):
+    b = a.data.edit_bones.new(n)
+    b.head, b.tail = (0, 0.1, 1.7), (0, 0.1, 1.8)
+    b.parent = a.data.edit_bones["head"]
+bpy.ops.object.mode_set(mode="OBJECT")
+bpy.data.objects["HairRigGroom"].vertex_groups.new(name="keep_me")`}},
+		{tool: "blender_pose_bone", args: map[string]any{"armature": "HairArm", "bone": "hair_0_0", "rotation": []float64{0, 0, 0}}},
+		{tool: "blender_animate", args: map[string]any{"object": "HairArm", "bone": "hair_0_1", "keyframes": []map[string]any{
+			{"frame": 1, "value": []float64{0, 0, 0}}, {"frame": 10, "value": []float64{20, 0, 0}}}}},
+		{tool: "blender_animate", args: map[string]any{"object": "HairArm", "bone": "hair_2_2", "keyframes": []map[string]any{
+			{"frame": 1, "value": []float64{0, 0, 0}}, {"frame": 10, "value": []float64{0, 15, 0}}}}},
+		{tool: "blender_animate", args: map[string]any{"object": "HairArm", "bone": "hair_extra", "keyframes": []map[string]any{
+			{"frame": 1, "value": []float64{0, 0, 0}}, {"frame": 10, "value": []float64{5, 0, 0}}}}},
+		{tool: "blender_set_frame", args: map[string]any{"current": 1}},
+		{tool: "blender_hair_rig", args: map[string]any{"mesh": []string{"HairRigGroom", "HairRigTop"}, "armature": "HairArm", "chains": 6, "bones_per_chain": 5, "replace": true, "max_blend_distance": 0.5}, check: func(t *testing.T, r result) {
+			if num(r.json["max_blend_distance"]) != 0.5 {
+				t.Errorf("max_blend_distance not reported: %.300s", r.text)
+			}
+			chains, _ := r.json["chains"].([]any)
+			if len(chains) != 6 || num(r.json["bones"]) != 30 {
+				t.Fatalf("got %.400s", r.text)
+			}
+			for i, c := range chains {
+				names := toStrings(c)
+				for j, n := range names {
+					if want := fmt.Sprintf("hair_%d_%d", i, j); n != want || len(names) != 5 {
+						t.Errorf("chain %d: %v", i, names)
+					}
+				}
+			}
+			rm, _ := r.json["removed"].(map[string]any)
+			if rm == nil || len(toStrings(rm["bones"])) != 18 || num(rm["vertex_groups"]) != 2*18 || num(rm["armature_modifiers"]) != 2 || num(rm["fcurves"]) != 6 {
+				t.Errorf("removed: want 18 bones, 36 vertex groups, 2 modifiers, 6 F-curves (2 bones x XYZ): %s", r.text)
+			}
+		}},
+		{tool: "blender_execute_python", args: map[string]any{"code": `a = bpy.data.objects["HairArm"]
+act = a.animation_data.action
+cb = act.layers[0].strips[0].channelbag(a.animation_data.action_slot) if act.is_action_layered else act
+obs = (bpy.data.objects["HairRigGroom"], bpy.data.objects["HairRigTop"])
+dg = bpy.context.evaluated_depsgraph_get()
+_result = {"bones": sorted(b.name for b in a.data.bones), "fcurves": sorted({f.data_path for f in cb.fcurves}),
+    "groups": [sorted(g.name for g in o.vertex_groups) for o in obs], "mods": [[m.type for m in o.modifiers] for o in obs], "pos": []}
+for o in obs:
+    e = o.evaluated_get(dg)
+    _result["pos"] += [list(e.matrix_world @ v.co) for v in e.data.vertices]`}, check: func(t *testing.T, r result) {
+			res := r.json["result"].(map[string]any)
+			var want []string
+			for c := range 6 {
+				for j := range 5 {
+					want = append(want, fmt.Sprintf("hair_%d_%d", c, j))
+				}
+			}
+			bones := toStrings(res["bones"])
+			for _, n := range append([]string{"head", "neck", "hairline_0_0", "hair_extra"}, want...) {
+				if !slices.Contains(bones, n) {
+					t.Errorf("bone %s missing: %v", n, bones)
+				}
+			}
+			if len(bones) != 4+30 {
+				t.Errorf("stale bones: %v", bones)
+			}
+			if fc := toStrings(res["fcurves"]); !slices.Equal(fc, []string{`pose.bones["hair_extra"].rotation_euler`}) {
+				t.Errorf("F-curves after replace %v, want only hair_extra's", fc)
+			}
+			gs, _ := res["groups"].([]any)
+			for i, g := range gs {
+				names := toStrings(g)
+				wantG := append([]string{"head"}, want...)
+				if i == 0 {
+					wantG = append(wantG, "keep_me")
+				}
+				slices.Sort(wantG)
+				if !slices.Equal(names, wantG) {
+					t.Errorf("mesh %d vertex groups %v, want %v", i, names, wantG)
+				}
+			}
+			if m := fmt.Sprint(res["mods"]); m != "[[ARMATURE] [ARMATURE]]" {
+				t.Errorf("modifiers %s, want one Armature each", m)
+			}
+			pos, _ := res["pos"].([]any)
+			worst := 0.0
+			for i, p := range pos {
+				v := vec(p)
+				for k := range 3 {
+					worst = math.Max(worst, math.Abs(v[k]-hairRest[i][k]))
+				}
+			}
+			if len(pos) != len(hairRest) || worst > 1e-5 {
+				t.Errorf("after replace the rest hair moved by up to %.2g m (%d vertices)", worst, len(pos))
+			}
+			t.Logf("after replace: rest hair within %.2g m of the original", worst)
+		}},
+		// the new chains drive the hair: posing the new root bone of chain 0 moves some of it
+		{tool: "blender_pose_bone", args: map[string]any{"armature": "HairArm", "bone": "hair_0_0", "rotation": []float64{30, 0, 0}}},
+		{tool: "blender_execute_python", args: map[string]any{"code": `dg = bpy.context.evaluated_depsgraph_get()
+_result = []
+for o in (bpy.data.objects["HairRigGroom"], bpy.data.objects["HairRigTop"]):
+    e = o.evaluated_get(dg)
+    _result += [list(e.matrix_world @ v.co) for v in e.data.vertices]`}, check: func(t *testing.T, r result) {
+			pos, _ := r.json["result"].([]any)
+			most := 0.0
+			for i, p := range pos {
+				v := vec(p)
+				most = math.Max(most, math.Hypot(math.Hypot(v[0]-hairRest[i][0], v[1]-hairRest[i][1]), v[2]-hairRest[i][2]))
+			}
+			if most < 0.01 {
+				t.Errorf("posing the new hair_0_0 moved the hair by at most %.3g m: the new weights do not drive it", most)
+			}
+		}},
+		{tool: "blender_pose_bone", args: map[string]any{"armature": "HairArm", "bone": "hair_0_0", "rotation": []float64{0, 0, 0}}},
+		{tool: "blender_hair_rig", args: map[string]any{"mesh": "HairRigGroom", "armature": "HairArm", "chains": 2, "max_blend_distance": -1, "replace": true}, wantErr: "max_blend_distance"},
 		{tool: "blender_delete_object", args: map[string]any{"name": "HairRigGroom"}},
 		{tool: "blender_delete_object", args: map[string]any{"name": "HairRigTop"}},
 		{tool: "blender_delete_object", args: map[string]any{"name": "HairSkull"}},

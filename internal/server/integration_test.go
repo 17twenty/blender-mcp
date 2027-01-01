@@ -1415,6 +1415,15 @@ v.targets[0].data_path = 'bones["hi"].head_radius'`}},
 				t.Errorf("want a 2500 px silhouette and no figure: %s", r.text)
 			}
 		}},
+		// The full behaviour is in intersect_blender_test.go; here only that
+		// it runs in the shared scene: a cube far from BakeMe is clean.
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "FarBox", "location": []float64{50, 50, 0}, "size": 1}},
+		{tool: "blender_check_intersections", args: map[string]any{"objects": []string{"BakeMe"}, "against": []string{"FarBox"}}, check: func(t *testing.T, r result) {
+			if r.json["clean"] != true {
+				t.Errorf("want BakeMe clear of FarBox: %s", r.text)
+			}
+		}},
+		{tool: "blender_delete_object", args: map[string]any{"name": "FarBox"}},
 		{tool: "blender_assign_material", args: map[string]any{"object": "BakeMe", "material": "Steel"}},
 		// unwrap: the primitive cube already has UVs, and is unwrapped afresh anyway
 		{tool: "blender_bake_texture", args: map[string]any{"objects": []string{"BakeMe"}, "dir": filepath.Join(dir, "baked"), "size": 64, "samples": 2, "unwrap": true}, check: func(t *testing.T, r result) {

@@ -740,6 +740,13 @@ func (s *Server) unwrapUsersWithoutUVs(ctx context.Context, req *mcp.CallToolReq
 // ensureUVs smart-projects those of objects that are meshes with no UV
 // map, and returns their names.
 func (s *Server) ensureUVs(ctx context.Context, req *mcp.CallToolRequest, objects []string) ([]string, error) {
+	return s.unwrapMeshes(ctx, req, objects, false)
+}
+
+// unwrapMeshes smart-projects meshes among objects: those with no UV map,
+// or all of them when force is set (a modelled UV map can be too stretched
+// to bake into: the hill-climb head's put one eye across half the image).
+func (s *Server) unwrapMeshes(ctx context.Context, req *mcp.CallToolRequest, objects []string, force bool) ([]string, error) {
 	var done []string
 	for _, o := range objects {
 		res, err := s.batch(ctx, req, "", bridge.Get(bridge.Obj(o)).Props(map[string]string{"type": "type"}))
@@ -765,7 +772,7 @@ func (s *Server) ensureUVs(ctx context.Context, req *mcp.CallToolRequest, object
 		if err != nil {
 			return nil, err
 		}
-		if len(st.UVs) > 0 {
+		if len(st.UVs) > 0 && !force {
 			continue
 		}
 		// pack_islands after: smart_project alone packed a lone quad into

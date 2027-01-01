@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -24,6 +25,7 @@ type bakeIn struct {
 	Size    int      `json:"size,omitempty" jsonschema:"image size in pixels, square (default 2048)"`
 	Margin  int      `json:"margin,omitempty" jsonschema:"pixels of padding grown past each UV island, so seams do not show (default 16)"`
 	Samples int      `json:"samples,omitempty" jsonschema:"Cycles samples for the bake (default 16; colour needs few)"`
+	Unwrap  bool     `json:"unwrap,omitempty" jsonschema:"smart-project fresh UVs even where the mesh has them (a modelled UV map may be too stretched to bake into)"`
 	Keep    bool     `json:"keep_nodes,omitempty" jsonschema:"keep the nodes that only fed Base Color (by default they are removed: the image replaces them)"`
 }
 
@@ -80,7 +82,7 @@ func (s *Server) registerBake() {
 		var out []bakedObject
 		for i, o := range in.Objects {
 			s.progress(ctx, req, float64(i), float64(len(in.Objects)), "baking "+o)
-			b, err := s.bakeObject(ctx, req, o, dir, size, margin, in.Keep)
+			b, err := s.bakeObject(ctx, req, o, dir, size, margin, in.Unwrap, in.Keep)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", o, err)
 			}
@@ -163,7 +165,7 @@ func (s *Server) bakeSetup(ctx context.Context, req *mcp.CallToolRequest, object
 	return restore, err
 }
 
-func (s *Server) bakeObject(ctx context.Context, req *mcp.CallToolRequest, o, dir string, size, margin int, keep bool) (bakedObject, error) {
+func (s *Server) bakeObject(ctx context.Context, req *mcp.CallToolRequest, o, dir string, size, margin int, unwrap, keep bool) (bakedObject, error) {
 	b := bakedObject{Object: o}
 	obj := bridge.Obj(o)
 	res, err := s.batch(ctx, req, "", bridge.Get(obj, "type"), bridge.List(obj+".material_slots").Props(map[string]string{"material": "material.name"}))
@@ -188,7 +190,7 @@ func (s *Server) bakeObject(ctx context.Context, req *mcp.CallToolRequest, o, di
 	if len(slots) == 0 {
 		return b, fmt.Errorf("has no materials to bake")
 	}
-	done, err := s.ensureUVs(ctx, req, []string{o})
+	done, err := s.unwrapMeshes(ctx, req, []string{o}, unwrap)
 	if err != nil {
 		return b, err
 	}
@@ -229,15 +231,31 @@ func (s *Server) bakeObject(ctx context.Context, req *mcp.CallToolRequest, o, di
 		copyName := src
 		if !strings.HasPrefix(src, o+" ") {
 			copyName = o + " " + src
-			r, err := s.batch(ctx, req, "copy material",
-				bridge.Call(matPath(src)+".copy"),
-				bridge.Set("$0", map[string]any{"name": copyName}),
-				bridge.Get("$0", "name"),
-				bridge.Set(fmt.Sprintf("%s.material_slots[%d]", obj, i), map[string]any{"material": bridge.Ref("$0")}))
+			// A rebake (after reassigning the source material to re-project
+			// it) replaces this object's old copy rather than adding
+			// "<object> <material>.001" beside it.
+			r0, err := s.batch(ctx, req, "", bridge.List("bpy.data.materials", "name"))
 			if err != nil {
 				return b, err
 			}
-			if copyName, err = nameOf(r[2]); err != nil {
+			mats, err := names(r0[0])
+			if err != nil {
+				return b, err
+			}
+			var pre []bridge.Step
+			if slices.Contains(mats, copyName) {
+				pre = append(pre, bridge.Call("bpy.data.materials.remove", bridge.Ref(matPath(copyName))))
+			}
+			k := len(pre)
+			r, err := s.batch(ctx, req, "copy material", append(pre,
+				bridge.Call(matPath(src)+".copy"),
+				bridge.Set(fmt.Sprintf("$%d", k), map[string]any{"name": copyName}),
+				bridge.Get(fmt.Sprintf("$%d", k), "name"),
+				bridge.Set(fmt.Sprintf("%s.material_slots[%d]", obj, i), map[string]any{"material": bridge.Ref(fmt.Sprintf("$%d", k))}))...)
+			if err != nil {
+				return b, err
+			}
+			if copyName, err = nameOf(r[k+2]); err != nil {
 				return b, err
 			}
 		}

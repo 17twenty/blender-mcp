@@ -80,6 +80,11 @@ func TestBakeTextureFollowsTheMesh(t *testing.T) {
 	if !hasBoth(baked, color.NRGBA{0, 0, 255, 255}, color.NRGBA{255, 0, 0, 255}) {
 		t.Error("the baked image should hold both the blue and the red half")
 	}
+	// Rebaking after putting the source material back replaces the copy.
+	s.must("blender_assign_material", map[string]any{"object": "Baked", "material": "World"})
+	if r := s.must("blender_bake_texture", map[string]any{"objects": []string{"Baked"}, "dir": dir, "size": 128, "samples": 4}); !strings.Contains(r.text, `"Baked World"`) || strings.Contains(r.text, "Baked World.001") {
+		t.Errorf("a rebake should reuse the name Baked World: %s", r.text)
+	}
 	// The original material is untouched: the twin still uses it.
 	if nodes := s.must("blender_list_nodes", map[string]any{"material": "World"}).text; !strings.Contains(nodes, `"Split"`) {
 		t.Errorf("the source material lost its nodes: %.300s", nodes)

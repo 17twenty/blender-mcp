@@ -1002,7 +1002,11 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 		// Bake the projected Steel onto a cube's own UV image (TestBakeTextureFollowsTheMesh checks it moves with the mesh).
 		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "BakeMe", "location": []float64{40, 0, 1}, "size": 0.5}},
 		{tool: "blender_assign_material", args: map[string]any{"object": "BakeMe", "material": "Steel"}},
-		{tool: "blender_bake_texture", args: map[string]any{"objects": []string{"BakeMe"}, "dir": filepath.Join(dir, "baked"), "size": 64, "samples": 2}, check: func(t *testing.T, r result) {
+		// unwrap: the primitive cube already has UVs, and is unwrapped afresh anyway
+		{tool: "blender_bake_texture", args: map[string]any{"objects": []string{"BakeMe"}, "dir": filepath.Join(dir, "baked"), "size": 64, "samples": 2, "unwrap": true}, check: func(t *testing.T, r result) {
+			if !strings.Contains(r.text, `"unwrapped":true`) {
+				t.Errorf("unwrap should re-unwrap a mesh that has UVs: %s", r.text)
+			}
 			if !strings.Contains(r.text, `"BakeMe Steel"`) {
 				t.Errorf("want the material copied per object: %s", r.text)
 			}

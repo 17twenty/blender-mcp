@@ -23,6 +23,7 @@ type projView struct {
 	Origin  []float64 `json:"origin" jsonschema:"[px, py]: pixel (y down) of the world origin in this view, e.g. between the feet; blender_reference_image returns it"`
 	Scale   float64   `json:"scale,omitempty" jsonschema:"metres per pixel for this view's image (default: the shared scale), e.g. a face close-up mixed with a turnaround"`
 	Region  []int     `json:"region,omitempty" jsonschema:"[x, y, w, h] pixels: only this part of the image belongs to the view (a turnaround's front figure); outside it the material's own colour shows"`
+	Match   *[][]int  `json:"match,omitempty" jsonschema:"this view's own match colours, replacing the call's (give [] for none: a face close-up lit differently from the turnaround)"`
 	Feather float64   `json:"feather,omitempty" jsonschema:"pixels over which the region's edges fade into the material's own colour, instead of a hard line (e.g. where a face close-up ends at the neck)"`
 }
 
@@ -91,6 +92,15 @@ func projectGraph(in projectIn, sizes map[string]image.Point) (nodes []projNode,
 	for _, c := range in.Match {
 		if len(c) != 3 {
 			return nil, nil, "", fmt.Errorf("match colours must be [r, g, b] 0-255, got %v", c)
+		}
+	}
+	for _, v := range in.Views {
+		if v.Match != nil {
+			for _, c := range *v.Match {
+				if len(c) != 3 {
+					return nil, nil, "", fmt.Errorf("view %s: match colours must be [r, g, b] 0-255, got %v", v.View, c)
+				}
+			}
 		}
 	}
 	if len(in.Views) == 0 {
@@ -220,14 +230,18 @@ func projectGraph(in projectIn, sizes map[string]image.Point) (nodes []projNode,
 			}
 			cov, covOut = prev, prevOut
 		}
-		if len(in.Background) == 3 || len(in.Match) > 0 {
+		match := in.Match
+		if v.Match != nil {
+			match = *v.Match
+		}
+		if len(in.Background) == 3 || len(match) > 0 {
 			// Compare in display (sRGB-like) values, as colours are picked.
 			node(title+" Display", "ShaderNodeGamma", map[string]any{"Gamma": 1 / 2.2}, nil)
 			link(title, "Color", title+" Display", "Color")
 		}
-		if len(in.Match) > 0 {
+		if len(match) > 0 {
 			var hit, hitOut string
-			for k, c := range in.Match {
+			for k, c := range match {
 				col := []float64{float64(c[0]) / 255, float64(c[1]) / 255, float64(c[2]) / 255}
 				d := fmt.Sprintf("%s Match Dist %d", title, k)
 				node(d, "ShaderNodeVectorMath", map[string]any{"1": col}, map[string]any{"operation": "DISTANCE"})

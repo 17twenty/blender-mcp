@@ -217,3 +217,26 @@ func TestProjectGraphFeather(t *testing.T) {
 		t.Error("a negative feather should fail")
 	}
 }
+
+// A view's own match replaces the call's; [] turns matching off for it
+// (a face close-up is lit differently from the turnaround the skin colours
+// were sampled from, and matching it rejected most of the face).
+func TestProjectGraphPerViewMatch(t *testing.T) {
+	sizes := map[string]image.Point{"sheet.png": {300, 100}, "face.png": {100, 200}}
+	none := [][]int{}
+	in := projectIn{Image: "sheet.png", Scale: 0.01, Match: [][]int{{200, 160, 130}}, Views: []projView{
+		{View: "FRONT", Image: "face.png", Origin: []float64{50, 100}, Match: &none},
+		{View: "LEFT", Origin: []float64{150, 50}},
+	}}
+	nodes, _, _, err := projectGraph(in, sizes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := map[string]bool{}
+	for _, n := range nodes {
+		has[strings.TrimPrefix(n.Name, projPrefix)] = true
+	}
+	if has["Front Match 0"] || !has["Left Match 0"] {
+		t.Errorf("want matching on the side view only: front %v, left %v", has["Front Match 0"], has["Left Match 0"])
+	}
+}

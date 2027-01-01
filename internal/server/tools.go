@@ -117,6 +117,8 @@ func (s *Server) register() {
 			g.register(s)
 		}
 	}
+	// Whatever groups are on: it only runs the tools that are.
+	s.registerBatch()
 }
 
 // ---------------------------------------------------------------------------

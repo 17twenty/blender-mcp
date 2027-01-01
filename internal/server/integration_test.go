@@ -937,6 +937,16 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 			}
 		}},
 		{tool: "blender_render", args: map[string]any{"engine": "VRAY"}, wantErr: "want CYCLES, EEVEE or WORKBENCH"},
+		// The full behaviour is in batch_integration_test.go; here only
+		// that a batch runs in the shared scene and a reference resolves.
+		{tool: "blender_batch", args: map[string]any{"calls": []map[string]any{
+			{"tool": "create_object", "args": map[string]any{"type": "CUBE", "name": "Batched", "location": []float64{30, 0, 0}}, "as": "cube"},
+			{"tool": "set_name", "args": map[string]any{"name": map[string]any{"$result": "cube.name"}, "new_name": "Batched Renamed"}},
+		}}, check: func(t *testing.T, r result) {
+			if r.json["ok"] != true || !strings.Contains(r.text, "Batched Renamed") {
+				t.Errorf("want both calls to run and the rename reported: %s", r.text)
+			}
+		}},
 		{tool: "blender_render", args: map[string]any{"resolution_percentage": 50, "path": filepath.Join(dir, "render.png")}, check: func(t *testing.T, r result) {
 			if r.image == nil {
 				t.Fatalf("no image: %s", r.text)

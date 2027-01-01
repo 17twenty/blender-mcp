@@ -329,7 +329,10 @@ Klaudia's tool search, pay neither up front.
 - **Checks**: `mesh_check` (duplicate vertices, non-manifold, loose, interior and zero-area faces,
   flipped normals, n-gons), `mesh_repair` (reports the check before and after),
   `check_game_ready` (triangle and texture budgets, unapplied scale, origin, UVs, materials, bone
-  influences); every problem names the tool that fixes it
+  influences), `check_intersections` (over a frame range, how far the animated, deformed `objects`
+  poke into the `against` meshes: per-frame count and depth, the worst frames with their deepest
+  vertex, per-mesh totals; `sample` tests every Nth vertex, `tolerance` ignores shallow contact;
+  open meshes get a warning); every problem names the tool that fixes it
 - **Animation & rigging**: `animate` (many keys in one call; with `bone` it keys a pose bone, rotation
   in degrees, switching a quaternion bone to XYZ Euler so 0 to 360 is a full spin), `set_keyframe`,
   `list_actions`, `create_armature`, `add_bones`, `pose_bone`, `rig_mechanical` (one bone per hard-surface part at

@@ -103,6 +103,7 @@ var Groups = []struct {
 		s.registerInflate()
 		s.registerMeasure()
 		s.registerProjectionFit()
+		s.registerIntersections()
 	}, false},
 	{"generic", func(s *Server) { s.registerGeneric(); s.registerDocs() }, false},
 	{"assets", (*Server).registerAssets, true},

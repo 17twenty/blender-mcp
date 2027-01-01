@@ -218,6 +218,15 @@ func TestProjectTextureFallback(t *testing.T) {
 				want color.NRGBA
 				what string
 			}{{20, 45, grey, "inside the region"}, {50, 45, blue, "the next figure, outside the region"}}},
+		// match: only red photo pixels paint; the backdrop and the green
+		// neighbour both fall back, with no region or background given
+		// (at 0.02 m/px the 2 m cube spans sheet x 25..125: red, backdrop, green)
+		{"match", map[string]any{"scale": 0.02, "views": []map[string]any{{"view": "FRONT", "origin": []float64{75, 10}}}, "match": [][]int{{255, 0, 0}}},
+			[]struct {
+				x, y int
+				want color.NRGBA
+				what string
+			}{{14, 45, red, "a matching pixel"}, {32, 45, blue, "backdrop grey, not matched"}, {50, 45, blue, "neighbour green, not matched"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := map[string]any{"material": "Own", "image": sheetPath, "scale": 0.04}

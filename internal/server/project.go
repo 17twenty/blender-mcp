@@ -18,11 +18,12 @@ import (
 // that graph, planned in Go and sent as one batch.
 
 type projView struct {
-	View   string    `json:"view" jsonschema:"FRONT (camera at -Y), BACK (+Y), LEFT (-X) or RIGHT (+X)"`
-	Image  string    `json:"image,omitempty" jsonschema:"image for this view (default: the shared image)"`
-	Origin []float64 `json:"origin" jsonschema:"[px, py]: pixel (y down) of the world origin in this view, e.g. between the feet; blender_reference_image returns it"`
-	Scale  float64   `json:"scale,omitempty" jsonschema:"metres per pixel for this view's image (default: the shared scale), e.g. a face close-up mixed with a turnaround"`
-	Region []int     `json:"region,omitempty" jsonschema:"[x, y, w, h] pixels: only this part of the image belongs to the view (a turnaround's front figure); outside it the material's own colour shows"`
+	View    string    `json:"view" jsonschema:"FRONT (camera at -Y), BACK (+Y), LEFT (-X) or RIGHT (+X)"`
+	Image   string    `json:"image,omitempty" jsonschema:"image for this view (default: the shared image)"`
+	Origin  []float64 `json:"origin" jsonschema:"[px, py]: pixel (y down) of the world origin in this view, e.g. between the feet; blender_reference_image returns it"`
+	Scale   float64   `json:"scale,omitempty" jsonschema:"metres per pixel for this view's image (default: the shared scale), e.g. a face close-up mixed with a turnaround"`
+	Region  []int     `json:"region,omitempty" jsonschema:"[x, y, w, h] pixels: only this part of the image belongs to the view (a turnaround's front figure); outside it the material's own colour shows"`
+	Feather float64   `json:"feather,omitempty" jsonschema:"pixels over which the region's edges fade into the material's own colour, instead of a hard line (e.g. where a face close-up ends at the neck)"`
 }
 
 type projectIn struct {
@@ -34,6 +35,8 @@ type projectIn struct {
 	SideBlend      []float64  `json:"side_blend,omitempty" jsonschema:"[from, to] |normal X| range over which the front or back fades into the side view (default [0.6, 0.9])"`
 	Background     []int      `json:"background,omitempty" jsonschema:"[r, g, b] 0-255: the photo's backdrop. Where a view samples it (the model is wider than the photo), the material's own colour shows instead"`
 	Tolerance      float64    `json:"tolerance,omitempty" jsonschema:"how far (RGB distance, 0-441) a pixel must be from background to count as subject (default 30)"`
+	Match          [][]int    `json:"match,omitempty" jsonschema:"[[r, g, b], ...] 0-255: only project photo pixels near one of these colours (the material's own, e.g. the shirt's charcoal), so a sleeve does not take skin or hair where the model and the photo differ"`
+	MatchTolerance float64    `json:"match_tolerance,omitempty" jsonschema:"RGB distance (0-441) within which a pixel matches (default 60)"`
 }
 
 type projNode struct {
@@ -77,6 +80,18 @@ func projectGraph(in projectIn, sizes map[string]image.Point) (nodes []projNode,
 	}
 	if tol < 0 || tol > 441 {
 		return nil, nil, "", fmt.Errorf("tolerance is an RGB distance, 0-441, got %g", tol)
+	}
+	mtol := in.MatchTolerance
+	if mtol == 0 {
+		mtol = 60
+	}
+	if mtol < 0 || mtol > 441 {
+		return nil, nil, "", fmt.Errorf("match_tolerance is an RGB distance, 0-441, got %g", mtol)
+	}
+	for _, c := range in.Match {
+		if len(c) != 3 {
+			return nil, nil, "", fmt.Errorf("match colours must be [r, g, b] 0-255, got %v", c)
+		}
 	}
 	if len(in.Views) == 0 {
 		return nil, nil, "", fmt.Errorf("give at least one view")
@@ -176,25 +191,65 @@ func projectGraph(in projectIn, sizes map[string]image.Point) (nodes []projNode,
 			v0, v1 := 1-float64(r[1]+r[3])/h, 1-float64(r[1])/h
 			node(title+" UVs", "ShaderNodeSeparateXYZ", nil, nil)
 			link(title+" Map", "Vector", title+" UVs", "Vector")
+			if v.Feather < 0 {
+				return nil, nil, "", fmt.Errorf("view %s: feather must be 0 or more pixels, got %g", name, v.Feather)
+			}
+			fu, fv := v.Feather/w, v.Feather/h
 			prev, prevOut := cov, covOut
 			for j, c := range []struct {
 				axis, op string
-				at       float64
-			}{{"X", "GREATER_THAN", u0}, {"X", "LESS_THAN", u1}, {"Y", "GREATER_THAN", v0}, {"Y", "LESS_THAN", v1}} {
+				at, f    float64
+			}{{"X", "GREATER_THAN", u0, fu}, {"X", "LESS_THAN", u1, fu}, {"Y", "GREATER_THAN", v0, fv}, {"Y", "LESS_THAN", v1, fv}} {
 				n := fmt.Sprintf("%s In %d", title, j)
-				node(n, "ShaderNodeMath", map[string]any{"1": c.at}, map[string]any{"operation": c.op})
+				out := "Value"
+				if c.f > 0 {
+					// a ramp across the feather, inside the region's edge
+					lo, hi, toLo, toHi := c.at, c.at+c.f, 0.0, 1.0
+					if c.op == "LESS_THAN" {
+						lo, hi, toLo, toHi = c.at-c.f, c.at, 1.0, 0.0
+					}
+					node(n, "ShaderNodeMapRange", map[string]any{"From Min": lo, "From Max": hi, "To Min": toLo, "To Max": toHi}, nil)
+					out = "Result"
+				} else {
+					node(n, "ShaderNodeMath", map[string]any{"1": c.at}, map[string]any{"operation": c.op})
+				}
 				link(title+" UVs", c.axis, n, "0")
 				m := fmt.Sprintf("%s Cov %d", title, j)
-				multiply(m, prev, prevOut, n, "Value")
+				multiply(m, prev, prevOut, n, out)
 				prev, prevOut = m, "Value"
 			}
 			cov, covOut = prev, prevOut
 		}
-		if len(in.Background) == 3 {
-			// Compare in display (sRGB-like) values, as the backdrop was picked.
-			bg := []float64{float64(in.Background[0]) / 255, float64(in.Background[1]) / 255, float64(in.Background[2]) / 255}
+		if len(in.Background) == 3 || len(in.Match) > 0 {
+			// Compare in display (sRGB-like) values, as colours are picked.
 			node(title+" Display", "ShaderNodeGamma", map[string]any{"Gamma": 1 / 2.2}, nil)
 			link(title, "Color", title+" Display", "Color")
+		}
+		if len(in.Match) > 0 {
+			var hit, hitOut string
+			for k, c := range in.Match {
+				col := []float64{float64(c[0]) / 255, float64(c[1]) / 255, float64(c[2]) / 255}
+				d := fmt.Sprintf("%s Match Dist %d", title, k)
+				node(d, "ShaderNodeVectorMath", map[string]any{"1": col}, map[string]any{"operation": "DISTANCE"})
+				link(title+" Display", "Color", d, "0")
+				near := fmt.Sprintf("%s Match %d", title, k)
+				node(near, "ShaderNodeMapRange", map[string]any{"From Min": mtol / 255 * 0.5, "From Max": mtol / 255, "To Min": 1.0, "To Max": 0.0}, nil)
+				link(d, "Value", near, "Value")
+				if hit == "" {
+					hit, hitOut = near, "Result"
+					continue
+				}
+				m := fmt.Sprintf("%s Match Any %d", title, k)
+				node(m, "ShaderNodeMath", nil, map[string]any{"operation": "MAXIMUM"})
+				link(hit, hitOut, m, "0")
+				link(near, "Result", m, "1")
+				hit, hitOut = m, "Value"
+			}
+			multiply(title+" Cov Match", cov, covOut, hit, hitOut)
+			cov, covOut = title+" Cov Match", "Value"
+		}
+		if len(in.Background) == 3 {
+			bg := []float64{float64(in.Background[0]) / 255, float64(in.Background[1]) / 255, float64(in.Background[2]) / 255}
 			node(title+" BG Dist", "ShaderNodeVectorMath", map[string]any{"1": bg}, map[string]any{"operation": "DISTANCE"})
 			link(title+" Display", "Color", title+" BG Dist", "0")
 			node(title+" Subject", "ShaderNodeMapRange", map[string]any{"From Min": tol / 255 * 0.5, "From Max": tol / 255}, nil)

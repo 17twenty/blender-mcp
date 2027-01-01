@@ -47,7 +47,7 @@ Thanks to the original for the idea.
 | several agent sessions  | -                                   | any number of clients at once                            |
 | no Blender open         | fails                               | starts a headless Blender itself                         |
 | seeing the scene        | -                                   | viewport capture and renders as images (≤ 2000 px)       |
-| tools                   | 21                                  | 85, in groups you can switch on and off, plus 2 opt-in Poly Haven tools |
+| tools                   | 21                                  | 97, in groups you can switch on and off, plus 2 opt-in Poly Haven tools |
 | undo                    | -                                   | each tool call is one Ctrl-Z in the GUI                  |
 | install                 | copy a file, enable by hand         | `blender-mcp install`                                    |
 | glTF export on Blender 4.2+ | fails (`export_colors` was removed) | works                                                |

@@ -62,19 +62,27 @@ func unwrapParams(next mcp.MethodHandler) mcp.MethodHandler {
 		if !ok || call.Params == nil {
 			return next(ctx, method, req)
 		}
-		if len(call.Params.Arguments) > 0 {
-			var outer map[string]json.RawMessage
-			if json.Unmarshal(call.Params.Arguments, &outer) == nil && len(outer) == 1 {
-				if inner, ok := outer["params"]; ok && len(bytes.TrimSpace(inner)) > 0 && bytes.TrimSpace(inner)[0] == '{' {
-					call.Params.Arguments = inner
-				}
-			}
-			if call.Params.Name == "blender_link_nodes" {
-				call.Params.Arguments = socketIndexesAsStrings(call.Params.Arguments)
-			}
-		}
+		call.Params.Arguments = normalizeArgs(call.Params.Name, call.Params.Arguments)
 		return next(ctx, method, req)
 	}
+}
+
+// normalizeArgs is unwrapParams' rewrite of one call's arguments, shared
+// with blender_batch so its up-front check sees what the tool will.
+func normalizeArgs(tool string, args json.RawMessage) json.RawMessage {
+	if len(args) == 0 {
+		return args
+	}
+	var outer map[string]json.RawMessage
+	if json.Unmarshal(args, &outer) == nil && len(outer) == 1 {
+		if inner, ok := outer["params"]; ok && len(bytes.TrimSpace(inner)) > 0 && bytes.TrimSpace(inner)[0] == '{' {
+			args = inner
+		}
+	}
+	if tool == "blender_link_nodes" {
+		args = socketIndexesAsStrings(args)
+	}
+	return args
 }
 
 // socketIndexesAsStrings turns from_socket: 0 into "0". Sockets are named

@@ -355,7 +355,56 @@ Klaudia's tool search, pay neither up front.
   are imported (`target_size` scales them), each tagged with its source and licence. Downloads
   are cached and MD5-checked. Powered by [Poly Haven](https://polyhaven.com).
 
+- **Batch**: `batch` runs many of the tools above in one call (see below).
+
 All tool names carry a `blender_` prefix.
+
+### Batch
+
+`blender_batch` runs a list of tool calls in order in one MCP call, so a long build does not cost
+an agent turn per call and a page of output per result. Each call goes through the same path as a
+normal call (the tool's schema validation, the input checks, the result size cap); `tool` can be
+given with or without the `blender_` prefix.
+
+```json
+{"calls": [
+  {"tool": "create_object", "args": {"type": "CUBE", "name": "Thing"}, "as": "a"},
+  {"tool": "create_object", "args": {"type": "CUBE", "name": "Thing"}, "as": "b"},
+  {"tool": "set_transform", "args": {"name": {"$result": "b.name"}, "location": [3, 0, 0]}},
+  {"tool": "render", "args": {"resolution_x": 640, "resolution_y": 480}, "as": "shot"}
+ ],
+ "return": ["b"]}
+```
+
+- **Checked first.** Every call's tool name, arguments (against that tool's schema), labels and
+  references are checked before anything runs; if any is wrong the batch is refused with all the
+  problems listed and nothing changed.
+- **References.** `{"$result": "label.path"}` anywhere in `args` is replaced, just before that call
+  runs, by part of an earlier call's result: `b.name` above is `Thing.001`, the name Blender gave
+  the second cube. A bare label is the whole result; list items are numbered (`objs.objects.0`).
+  A path that is not in the result fails that call.
+- **No rollback.** It stops at the first failing call. Calls before it stay done. The result is a
+  normal (non-error) result whose first fields are `"ok": false` and a `status` such as
+  `FAILED at call 3 of 5 (blender_set_transform): ... calls 1-2 took effect and were NOT undone;
+  calls 4-5 did not run`, then a summary per completed call, the failing call's `index`
+  (1-based), `tool`, `args` and full `error`, and `not_run`.
+- **Quiet results.** Each call reports just its tool, label and short output (its `name`,
+  `created`, `deleted`, `path`... fields, or the first 200 characters). `return: ["label", ...]`
+  (or `["*"]`) gives those calls' full results.
+- **Images.** A batch returns no images. `render` and `compare_to_reference` are saved to their
+  `path` (a temporary file when none is given) and the path reported; `viewport_capture` and
+  `contact_sheet`, which cannot save to a path, are refused inside a batch.
+- **Refused inside a batch**: `batch` itself, `open_file`, `new_file`, and `call_operator` with an
+  operator that opens, reloads, resets or quits the file (`wm.open_mainfile`, `wm.read_homefile`,
+  `wm.revert_mainfile`, `wm.quit_blender`...): a file switch mid-batch leaves every later name
+  pointing at a scene that is gone. `execute_python` is allowed, and can do anything.
+- **Long calls.** Progress that inner calls report (a render's samples, a simulation's frames) is
+  forwarded as the batch's progress, prefixed `call 3/5 blender_render:`, when the client asks for
+  progress; nothing on the server times a batch out. A client that times out a call regardless of
+  progress will still time out a long batch: split it, or keep renders out of it.
+- **Undo.** In the GUI each inner call pushes its own undo step, as it would on its own; a batch
+  is not one undo step.
+- Up to 500 calls per batch. It is removed with the other editing tools in read-only mode.
 
 ## Security
 

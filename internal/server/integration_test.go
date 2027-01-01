@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
@@ -124,6 +125,29 @@ func TestHeadlessIntegration(t *testing.T) {
 	var unrigData string
 	var unrigSkirtDims []float64
 	var unrigSkirt []any
+	// blender_hair_rig: the groom's world vertices before rigging, and the
+	// chain root heads (armature space) after.
+	var hairRest [][]float64
+	hairRoots := map[string][]float64{}
+	hairMoves := func(t *testing.T, r result) (pos [][]float64, groups []map[string]float64) {
+		t.Helper()
+		res, _ := r.json["result"].(map[string]any)
+		ps, _ := res["pos"].([]any)
+		gs, _ := res["groups"].([]any)
+		if len(ps) != len(hairRest) || len(gs) != len(hairRest) {
+			t.Fatalf("%d positions, %d weight lists, want %d: %.300s", len(ps), len(gs), len(hairRest), r.text)
+		}
+		for i := range ps {
+			pos = append(pos, vec(ps[i]))
+			m := map[string]float64{}
+			for _, g := range gs[i].([]any) {
+				pair := g.([]any)
+				m[pair[0].(string)] = num(pair[1])
+			}
+			groups = append(groups, m)
+		}
+		return pos, groups
+	}
 	steps := []struct {
 		tool    string
 		args    map[string]any
@@ -559,6 +583,180 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 			"skull": map[string]any{"center": []float64{20, 0, 1.5}, "radii": []float64{0.08, 0.1, 0.09}}, "front_z": 1.55, "side_z": 1.49, "back_z": 1.45}, wantErr: "part_cover_fraction"},
 		{tool: "blender_delete_object", args: map[string]any{"name": "Groom2"}},
 		{tool: "blender_delete_object", args: map[string]any{"name": "Groom"}},
+		// blender_hair_rig: two grooms (base and top) bone-parented to a
+		// two-bone armature's head share 6 chains of 3 bones.
+		{tool: "blender_create_armature", args: map[string]any{"name": "HairArm", "location": []float64{40, 0, 0}, "bones": []map[string]any{
+			{"name": "neck", "head": []float64{0, 0, 1.2}, "tail": []float64{0, 0, 1.4}},
+			{"name": "head", "head": []float64{0, 0, 1.4}, "tail": []float64{0, 0, 1.7}, "parent": "neck", "connected": true},
+		}}},
+		{tool: "blender_create_object", args: map[string]any{"type": "UV_SPHERE", "name": "HairSkull", "size": 0.1, "location": []float64{40, 0, 1.5}}},
+		{tool: "blender_hair_strands", args: map[string]any{"name": "HairRigGroom", "count": 60, "segments": 8, "length": 0.3,
+			"skull":   map[string]any{"center": []float64{40, 0, 1.5}, "radii": []float64{0.1, 0.1, 0.1}},
+			"front_z": 1.55, "side_z": 1.49, "back_z": 1.45, "seed": 3}},
+		{tool: "blender_hair_strands", args: map[string]any{"name": "HairRigTop", "count": 30, "segments": 8, "length": 0.25,
+			"skull":   map[string]any{"center": []float64{40, 0, 1.5}, "radii": []float64{0.102, 0.102, 0.102}},
+			"front_z": 1.56, "side_z": 1.52, "back_z": 1.5, "seed": 5}},
+		{tool: "blender_set_parent", args: map[string]any{"child": "HairRigGroom", "parent": "HairArm", "bone": "head"}},
+		{tool: "blender_set_parent", args: map[string]any{"child": "HairRigTop", "parent": "HairArm", "bone": "head"}},
+		{tool: "blender_execute_python", args: map[string]any{"code": `_result = [list(o.matrix_world @ v.co) for o in (bpy.data.objects["HairRigGroom"], bpy.data.objects["HairRigTop"]) for v in o.data.vertices]`}, check: func(t *testing.T, r result) {
+			res, _ := r.json["result"].([]any)
+			for _, p := range res {
+				hairRest = append(hairRest, vec(p))
+			}
+			if len(hairRest) != 90*16 {
+				t.Fatalf("%d vertices", len(hairRest))
+			}
+		}},
+		{tool: "blender_hair_rig", args: map[string]any{"mesh": "HairRigGroom", "armature": "HairArm", "parent_bone": "nope"}, wantErr: "no bone"},
+		{tool: "blender_hair_rig", args: map[string]any{"mesh": "HairSkull", "armature": "HairArm"}, wantErr: "hair_root_tip"},
+		{tool: "blender_hair_rig", args: map[string]any{"mesh": []string{"HairRigGroom", "HairRigTop"}, "armature": "HairArm", "chains": 6, "bones_per_chain": 3}, check: func(t *testing.T, r result) {
+			chains, _ := r.json["chains"].([]any)
+			if len(chains) != 6 || num(r.json["bones"]) != 18 || num(r.json["strands"]) != 90 || num(r.json["vertices"]) != 1440 {
+				t.Fatalf("got %.400s", r.text)
+			}
+			for i, c := range chains {
+				names := toStrings(c)
+				for j, n := range names {
+					if want := fmt.Sprintf("hair_%d_%d", i, j); n != want || len(names) != 3 {
+						t.Errorf("chain %d: %v", i, names)
+					}
+				}
+			}
+		}},
+		{tool: "blender_hair_rig", args: map[string]any{"mesh": "HairRigGroom", "armature": "HairArm"}, wantErr: "already has an Armature modifier"},
+		// Hierarchy: segment 0 hangs (unconnected) from head, each next
+		// segment is parented and connected to the one before.
+		{tool: "blender_execute_python", args: map[string]any{"code": `a = bpy.data.objects["HairArm"].data
+_result = [[b.name, b.parent.name if b.parent else "", b.use_connect, list(b.head_local)] for b in a.bones if b.name.startswith("hair_")]`}, check: func(t *testing.T, r result) {
+			res, _ := r.json["result"].([]any)
+			if len(res) != 18 {
+				t.Fatalf("%d hair bones: %.300s", len(res), r.text)
+			}
+			for _, b := range res {
+				f := b.([]any)
+				name, parent, conn := f[0].(string), f[1].(string), f[2].(bool)
+				var c, j int
+				fmt.Sscanf(name, "hair_%d_%d", &c, &j)
+				want := "head"
+				if j > 0 {
+					want = fmt.Sprintf("hair_%d_%d", c, j-1)
+				}
+				if parent != want || conn != (j > 0) {
+					t.Errorf("%s: parent %q connected %v, want %q %v", name, parent, conn, want, j > 0)
+				}
+				if j == 0 {
+					hairRoots[name] = vec(f[3])
+				}
+			}
+		}},
+		// At rest the skinned hair is exactly where it was, it is now the
+		// armature's child, and every vertex's weights sum to 1 over at
+		// most 4 groups (the weights come back rounded to 6 digits), roots on
+		// head only.
+		{tool: "blender_execute_python", args: map[string]any{"code": `obs = (bpy.data.objects["HairRigGroom"], bpy.data.objects["HairRigTop"])
+dg = bpy.context.evaluated_depsgraph_get()
+_result = {"pos": [], "groups": [], "parent": [o.parent.name for o in obs], "parent_type": [o.parent_type for o in obs], "mods": [m.type for o in obs for m in o.modifiers]}
+for o in obs:
+    e = o.evaluated_get(dg)
+    names = {g.index: g.name for g in o.vertex_groups}
+    _result["pos"] += [list(e.matrix_world @ v.co) for v in e.data.vertices]
+    _result["groups"] += [[[names[g.group], g.weight] for g in v.groups] for v in o.data.vertices]`}, check: func(t *testing.T, r result) {
+			pos, groups := hairMoves(t, r)
+			res := r.json["result"].(map[string]any)
+			if p := toStrings(res["parent"]); len(p) != 2 || p[0] != "HairArm" || p[1] != "HairArm" || !slices.Equal(toStrings(res["parent_type"]), []string{"OBJECT", "OBJECT"}) || !slices.Equal(toStrings(res["mods"]), []string{"ARMATURE", "ARMATURE"}) {
+				t.Errorf("parent %v %v, modifiers %v", res["parent"], res["parent_type"], res["mods"])
+			}
+			worst := 0.0
+			for i, p := range pos {
+				for k := range 3 {
+					worst = math.Max(worst, math.Abs(p[k]-hairRest[i][k]))
+				}
+				sum := 0.0
+				for _, w := range groups[i] {
+					sum += w
+				}
+				if math.Abs(sum-1) > 1e-5 || len(groups[i]) > 4 || len(groups[i]) == 0 {
+					t.Fatalf("vertex %d weights %v", i, groups[i])
+				}
+				if i%16 < 2 && (len(groups[i]) != 1 || groups[i]["head"] != 1) {
+					t.Errorf("root vertex %d weights %v, want all head", i, groups[i])
+				}
+			}
+			if worst > 1e-5 {
+				t.Errorf("rest pose moved the hair by up to %.2g m", worst)
+			}
+			t.Logf("rest pose: hair within %.2g m of the original", worst)
+		}},
+		// Swinging chain 0's root segment 30° swings its strands' tips a
+		// long way, leaves every root in place, and barely touches the
+		// strands of the chain furthest from it.
+		{tool: "blender_pose_bone", args: map[string]any{"armature": "HairArm", "bone": "hair_0_0", "rotation": []float64{30, 0, 0}}},
+		{tool: "blender_execute_python", args: map[string]any{"code": `dg = bpy.context.evaluated_depsgraph_get()
+_result = {"pos": [], "groups": []}
+for o in (bpy.data.objects["HairRigGroom"], bpy.data.objects["HairRigTop"]):
+    e = o.evaluated_get(dg)
+    names = {g.index: g.name for g in o.vertex_groups}
+    _result["pos"] += [list(e.matrix_world @ v.co) for v in e.data.vertices]
+    _result["groups"] += [[[names[g.group], g.weight] for g in v.groups] for v in o.data.vertices]`}, check: func(t *testing.T, r result) {
+			pos, groups := hairMoves(t, r)
+			far, fd := "", -1.0
+			for n, h := range hairRoots {
+				if d := math.Hypot(math.Hypot(h[0]-hairRoots["hair_0_0"][0], h[1]-hairRoots["hair_0_0"][1]), h[2]-hairRoots["hair_0_0"][2]); d > fd {
+					far, fd = n, d
+				}
+			}
+			farChain := strings.TrimSuffix(far, "_0")
+			// each strand's dominant chain at its tip
+			dominant := func(g map[string]float64) string {
+				best, bw := "", 0.0
+				per := map[string]float64{}
+				for n, w := range g {
+					if i := strings.LastIndex(n, "_"); strings.HasPrefix(n, "hair_") && i > 0 {
+						per[n[:i]] += w
+					}
+				}
+				for c, w := range per {
+					if w > bw {
+						best, bw = c, w
+					}
+				}
+				return best
+			}
+			move := func(i int) float64 {
+				return math.Hypot(math.Hypot(pos[i][0]-hairRest[i][0], pos[i][1]-hairRest[i][1]), pos[i][2]-hairRest[i][2])
+			}
+			var own, farMoves []float64
+			for s := 0; s < 90; s++ {
+				root, tip := s*16, s*16+15
+				if m := move(root); m > 1e-5 {
+					t.Errorf("strand %d root moved %.2g m", s, m)
+				}
+				switch dominant(groups[tip]) {
+				case "hair_0":
+					own = append(own, move(tip))
+				case farChain:
+					farMoves = append(farMoves, move(tip))
+				}
+			}
+			if len(own) == 0 || len(farMoves) == 0 {
+				t.Fatalf("no strands on chain 0 (%d) or on the far chain %s (%d)", len(own), farChain, len(farMoves))
+			}
+			for _, m := range own {
+				if m < 0.04 {
+					t.Errorf("a chain-0 strand tip moved only %.3f m", m)
+				}
+			}
+			for _, m := range farMoves {
+				if m > 0.005 {
+					t.Errorf("a %s strand tip moved %.3f m", farChain, m)
+				}
+			}
+			t.Logf("chain 0 tips moved %.3f..%.3f m; far chain %s tips at most %.4f m", slices.Min(own), slices.Max(own), farChain, slices.Max(farMoves))
+		}},
+		{tool: "blender_delete_object", args: map[string]any{"name": "HairRigGroom"}},
+		{tool: "blender_delete_object", args: map[string]any{"name": "HairRigTop"}},
+		{tool: "blender_delete_object", args: map[string]any{"name": "HairSkull"}},
+		{tool: "blender_delete_object", args: map[string]any{"name": "HairArm"}},
 		// Soft deform works in world space through the object's transform:
 		// a ball scaled 2x and moved to x 30 gets its front (-Y) pushed out
 		// 5 cm, mirrored ears pulled out sideways, and nothing else moves.

@@ -338,7 +338,11 @@ Klaudia's tool search, pay neither up front.
   the current pose: applies its Armature modifiers, bakes the deform of meshes parented with
   parent type Armature (`applied_parent_deform`), unparents its children where they stand,
   deletes it, and reports any constraint, modifier or driver variable that still pointed at it
-  or its armature data)
+  or its armature data), `hair_rig` (rig a `hair_strands` groom so it can move: clusters the
+  strands into `chains` of `bones_per_chain` bones named `<prefix>_<chain>_<segment>` off
+  `parent_bone`, and weights the hair to them, fully on the head below `root_weight` and blended
+  between the two nearest chains, so the rest pose is unchanged; drive the chains with keys or a
+  spring bake)
 - **Godot & I/O**: `export_gltf` (whole scene, or just the `objects` named; textures embedded),
   `export_selected_gltf`, `set_godot_custom_properties`,
   `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import` (`target_size` scales an asset to metres)

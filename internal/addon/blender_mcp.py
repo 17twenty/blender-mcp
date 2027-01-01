@@ -785,9 +785,13 @@ def cmd_batch(params, job):
     # reads it after a step that moved something sees the old value: a
     # re-parent "kept" a pre-move matrix and snapped the object back.
     stale = True
+    # "update": false is for batches of pure writes (keyframe inserts, say)
+    # that read nothing derived: the update per step re-evaluated the whole
+    # scene (a skinned mesh) after every key, the bulk of a spring bake.
+    update = params.get("update", True)
     for i, step in enumerate(params.get("steps") or []):
         try:
-            if stale:
+            if stale and (update or i == 0):
                 bpy.context.view_layer.update()
             r = _run_step(step, results)
             results.append(r)

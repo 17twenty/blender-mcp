@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -292,6 +294,37 @@ _result = q`})
 			}
 		}
 	})
+
+	// G36 A: a bake cancelled before its write phase leaves the scene as it
+	// was: the previous bake's keys intact and the scene frame put back.
+	for _, phase := range []string{"read", "sim"} {
+		t.Run("cancel at "+phase+" keeps old keys", func(t *testing.T) {
+			s.must("blender_spring_bake", map[string]any{"armature": "Rig", "bones": []string{"c0"}, "frame_start": 1, "frame_end": 60})
+			s.must("blender_set_frame", map[string]any{"current": 23})
+			snap := `from bpy_extras import anim_utils
+o = bpy.data.objects["Rig"]
+ad = o.animation_data
+cb = anim_utils.action_get_channelbag_for_slot(ad.action, ad.action_slot)
+_result = {"frame": bpy.context.scene.frame_current, "keys": {fc.data_path + "[%d]" % fc.array_index: [list(k.co) for k in fc.keyframe_points] for fc in cb.fcurves if fc.data_path.startswith('pose.bones["c')}}`
+			before := s.must("blender_execute_python", map[string]any{"code": snap}).json["result"]
+			springBakeHook = func(p string, cancel context.CancelFunc) {
+				if p == phase {
+					cancel()
+				}
+			}
+			r := s.call("blender_spring_bake", map[string]any{"armature": "Rig", "bones": []string{"c0"}, "frame_start": 1, "frame_end": 60, "stiffness": 0.9})
+			springBakeHook = nil
+			if !r.isErr {
+				t.Fatalf("cancelled bake succeeded: %s", r.text)
+			}
+			after := s.must("blender_execute_python", map[string]any{"code": snap}).json["result"]
+			if !reflect.DeepEqual(before, after) {
+				b, _ := json.Marshal(before)
+				a, _ := json.Marshal(after)
+				t.Errorf("cancelled bake changed the scene:\nbefore %.300s\nafter  %.300s", b, a)
+			}
+		})
+	}
 }
 
 // G34: springPoseAt carries each sim bone's animated world rotation, with

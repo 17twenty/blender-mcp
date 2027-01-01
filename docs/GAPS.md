@@ -35,6 +35,7 @@ the queue for the next fix round; fixed ones name the commit.
 | G24: only joints collided, so bones cut through the shoulder (hair up to 9.6 cm inside the shirt) | whole-bone segment collision with a `margin` (`1bad310`) |
 | G25: colliders were typed in by hand and too small | `blender_fit_colliders` (`5232731`): least-volume ellipsoids per bone from the skinned body, in spring_bake's shape |
 | G26: `hair_rig` could not re-rig and blended across the shoulder | `replace: true` and `max_blend_distance` (`37d3ba2`) |
+| G28: `check_intersections` gave deep false positives (2.4–2.6 cm) against a mesh with non-manifold edges (the Head) | meshes that are not closed are decided by 5-ray parity, 4 votes to count as inside (`51a4d8c`); on the character the remaining 735 sampled hair points are really 1–7 mm under the scalp (roots), confirmed by a brute-force winding number |
 | G2: nothing could smooth a region of a mesh (the wrist step) | `soft_deform` `smooth` op (`9971ee3`); curvature smoothing by default so a limb does not thin |
 | G3: front hair strands came out as long as the back | `hair_strands` `front_length` / `side_length` (`99e81de`) |
 | G4: `part_cover` erased the parting | `part_cover_fraction`, default 0.2, a quota per distance band (`99e81de`); the default drops from the old 0.5 share |

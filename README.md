@@ -290,7 +290,9 @@ Klaudia's tool search, pay neither up front.
   lengths for face-framing strands, and part cover that leaves a visible parting, with
   root-to-tip attributes and a HairUV map for shading; `shading: {}` also builds and assigns a
   hair material: anisotropic highlights along the strands, per-strand colour and roughness
-  variation, darker roots), `soft_deform` (proportional edits: move,
+  variation, darker roots; EEVEE, which has no anisotropy, gets its own output with a dimmer,
+  less specular copy so it renders the same brown as Cycles instead of a lighter grey sheen),
+  `soft_deform` (proportional edits: move,
   scale or smooth the vertices in a soft region, mirrored if asked, to sculpt existing geometry;
   `smooth` (0-1, with `iterations`, default 20) evens out the curvature by default, so a hard step
   such as a wrist turns into a ramp without thinning the limb, or `smooth_method: LAPLACIAN`

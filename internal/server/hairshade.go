@@ -35,6 +35,14 @@ func orDefault(p *float64, d float64) float64 {
 	return *p
 }
 
+// eeveeValue and eeveeSpecular scale the EEVEE branch's brightness and
+// Specular IOR Level (Principled default 0.5) so its mean colour matches
+// the Cycles branch's.
+const (
+	eeveeValue    = 0.8
+	eeveeSpecular = 0.3
+)
+
 // hairGraph plans the shading nodes and links, and the values for the
 // Principled BSDF (linked by the caller under the name "BSDF").
 func hairGraph(sh hairShading) (nodes []projNode, links []projLink, bsdf map[string]any, err error) {
@@ -98,6 +106,24 @@ func hairGraph(sh hairShading) (nodes []projNode, links []projLink, bsdf map[str
 	link("Colour", "Color", "BSDF", "Base Color")
 	link("Strand Roughness", "Result", "BSDF", "Roughness")
 	link("Tangent", "Tangent", "BSDF", "Tangent")
+	// EEVEE has no anisotropic GGX (Anisotropic and Tangent change nothing
+	// there) and its shadow maps cannot shade one ribbon from the next, so
+	// the graph above renders lighter and greyer in it than in Cycles: an
+	// isotropic sheen over the whole groom instead of a band, on diffuse
+	// that is never shadowed between strands. The Cycles output above is
+	// kept for Cycles only; EEVEE gets its own BSDF on the same colour with
+	// the brightness and the specular scaled down to match Cycles' mean
+	// colour (measured in the hair shading EEVEE test and on a character).
+	node("EEVEE Value", "ShaderNodeMath", map[string]any{"1": eeveeValue}, map[string]any{"operation": "MULTIPLY"})
+	link("Value", "Value", "EEVEE Value", "0")
+	node("EEVEE Colour", "ShaderNodeHueSaturation", map[string]any{"Color": []float64{base[0], base[1], base[2], 1}}, nil)
+	link("Strand Hue", "Result", "EEVEE Colour", "Hue")
+	link("EEVEE Value", "Value", "EEVEE Colour", "Value")
+	node("EEVEE BSDF", "ShaderNodeBsdfPrincipled", map[string]any{"IOR": 1.55, "Specular IOR Level": eeveeSpecular}, nil)
+	link("EEVEE Colour", "Color", "EEVEE BSDF", "Base Color")
+	link("Strand Roughness", "Result", "EEVEE BSDF", "Roughness")
+	node("EEVEE Output", "ShaderNodeOutputMaterial", nil, map[string]any{"target": "EEVEE"})
+	link("EEVEE BSDF", "BSDF", "EEVEE Output", "Surface")
 	bsdf = nodeValues(map[string]any{"Anisotropic": aniso, "Anisotropic Rotation": 0.0, "IOR": 1.55}, nil)
 	return nodes, links, bsdf, nil
 }
@@ -121,7 +147,9 @@ func (s *Server) buildHairMaterial(ctx context.Context, req *mcp.CallToolRequest
 		return "", err
 	}
 	tree := matPath(name) + ".node_tree"
-	steps := []bridge.Step{bridge.Set(bsdf, vals)}
+	// The Principled BSDF's output node renders Cycles only; hairGraph
+	// adds the EEVEE one.
+	steps := []bridge.Step{bridge.Set(bsdf, vals), bridge.Set(bsdf+".outputs[0].links[0].to_node", map[string]any{"target": "CYCLES"})}
 	for i, n := range nodes {
 		idx := len(steps)
 		v := map[string]any{"name": n.Name, "label": strings.TrimPrefix(n.Name, hairPrefix),

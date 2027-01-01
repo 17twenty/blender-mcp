@@ -203,3 +203,112 @@ func TestHairShading(t *testing.T) {
 		t.Errorf("per-strand variation: across-strand contrast %.3f, want >= 1.3x no-variation %.3f and along-strand %.3f", va, fa, vl)
 	}
 }
+
+// hairColour is the mean display colour of the pixels that show hair
+// (brighter than the black world), as CIE L*a*b*, with the saturation
+// and hue (0-1) of that mean and the pixel count.
+func hairColour(img image.Image) (lab [3]float64, sat, hue float64, n int) {
+	b := img.Bounds()
+	var sum [3]float64
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			r, g, bb, _ := img.At(x, y).RGBA()
+			c := [3]float64{float64(r) / 65535, float64(g) / 65535, float64(bb) / 65535}
+			if 0.2126*c[0]+0.7152*c[1]+0.0722*c[2] < 0.03 {
+				continue
+			}
+			for i := range c {
+				sum[i] += c[i]
+			}
+			n++
+		}
+	}
+	if n == 0 {
+		return lab, 0, 0, 0
+	}
+	var m, lin [3]float64
+	for i := range sum {
+		m[i] = sum[i] / float64(n)
+		if lin[i] = m[i] / 12.92; m[i] > 0.04045 {
+			lin[i] = math.Pow((m[i]+0.055)/1.055, 2.4)
+		}
+	}
+	xyz := [3]float64{
+		(0.4124*lin[0] + 0.3576*lin[1] + 0.1805*lin[2]) / 0.9505,
+		0.2126*lin[0] + 0.7152*lin[1] + 0.0722*lin[2],
+		(0.0193*lin[0] + 0.1192*lin[1] + 0.9505*lin[2]) / 1.089,
+	}
+	var f [3]float64
+	for i, v := range xyz {
+		if f[i] = 7.787*v + 16.0/116; v > 0.008856 {
+			f[i] = math.Cbrt(v)
+		}
+	}
+	lab = [3]float64{116*f[1] - 16, 500 * (f[0] - f[1]), 200 * (f[1] - f[2])}
+	hi, lo := max(m[0], m[1], m[2]), min(m[0], m[1], m[2])
+	if hi > 0 {
+		sat = (hi - lo) / hi
+	}
+	if d := hi - lo; d > 0 {
+		switch hi {
+		case m[0]:
+			hue = math.Mod((m[1]-m[2])/d/6+1, 1)
+		case m[1]:
+			hue = ((m[2]-m[0])/d + 2) / 6
+		default:
+			hue = ((m[0]-m[1])/d + 4) / 6
+		}
+	}
+	return lab, sat, hue, n
+}
+
+// TestHairShadingEEVEE renders the built hair material on a groom (the
+// head removed, so only hair is lit against the black world) in Cycles
+// and in EEVEE. EEVEE has no anisotropic GGX (the Anisotropic input
+// changes nothing there) nor the strands' shadowing of each other, so the
+// Cycles graph alone renders lighter and greyer in it; the material must
+// still read as the same brown: mean colour within ΔE 3 of Cycles (about
+// one just-noticeable step for a flat patch is ~2.3), saturation at least
+// 0.9x Cycles', hue within 0.03 of the base colour's.
+func TestHairShadingEEVEE(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	s := newSession(t, ctx)
+	dir := t.TempDir()
+	if d := os.Getenv("HAIRSHADE_KEEP"); d != "" {
+		dir = d
+	}
+	for _, o := range []string{"Cube", "Camera", "Light"} {
+		s.call("blender_delete_object", map[string]any{"name": o})
+	}
+	s.must("blender_set", map[string]any{"path": "bpy.context.scene.view_settings", "values": map[string]any{"view_transform": "Standard", "look": "None"}})
+	s.must("blender_set_world", map[string]any{"color": []float64{0, 0, 0}, "strength": 0})
+	s.must("blender_create_object", map[string]any{"type": "UV_SPHERE", "name": "Head", "size": 0.1})
+	s.must("blender_create_light", map[string]any{"type": "AREA", "name": "Key", "location": []float64{0.2, 0.4, 0.35}, "energy": 20, "size": 0.2})
+	s.must("blender_create_light", map[string]any{"type": "AREA", "name": "Fill", "location": []float64{-0.4, 0.3, 0.1}, "energy": 6, "size": 0.4})
+	s.must("blender_create_camera", map[string]any{"name": "Back", "location": []float64{0, 0.55, 0.05}, "look_at": []float64{0, 0, -0.02}, "lens": 50})
+	base := []float64{0.1, 0.055, 0.03}
+	s.must("blender_hair_strands", map[string]any{"name": "Groom", "count": 3000, "segments": 12, "length": 0.12,
+		"skull":   map[string]any{"center": []float64{0, 0, 0}, "radii": []float64{0.1, 0.1, 0.1}},
+		"front_z": 0.03, "side_z": 0.0, "back_z": -0.03, "part_width": 0.004, "seed": 1,
+		"shading": map[string]any{"base_color": base, "roughness": 0.45, "anisotropic": 0.8}})
+	s.must("blender_delete_object", map[string]any{"name": "Head"})
+
+	measure := func(engine string, samples int) ([3]float64, float64, float64) {
+		s.must("blender_set_render_settings", map[string]any{"engine": engine, "samples": samples, "resolution_x": 96, "resolution_y": 96, "resolution_percentage": 100})
+		lab, sat, hue, n := hairColour(renderPixels(t, s, "Back", filepath.Join(dir, "hair_"+engine+".png")))
+		t.Logf("%s: hair mean L*a*b* (%.1f, %.1f, %.1f), saturation %.3f, hue %.3f over %d px", engine, lab[0], lab[1], lab[2], sat, hue, n)
+		if n < 500 {
+			t.Fatalf("%s: only %d hair pixels", engine, n)
+		}
+		return lab, sat, hue
+	}
+	cl, cs, _ := measure("CYCLES", 32)
+	el, es, eh := measure("BLENDER_EEVEE", 32)
+	de := math.Sqrt((cl[0]-el[0])*(cl[0]-el[0]) + (cl[1]-el[1])*(cl[1]-el[1]) + (cl[2]-el[2])*(cl[2]-el[2]))
+	baseHue := (base[1] - base[2]) / (base[0] - base[2]) / 6 // red is the max
+	t.Logf("EEVEE vs Cycles: ΔE %.1f, saturation ratio %.2f; base hue %.3f", de, es/cs, baseHue)
+	if de > 3 || es < 0.9*cs || math.Abs(eh-baseHue) > 0.03 {
+		t.Errorf("EEVEE hair ΔE %.1f from Cycles (want <= 3), saturation %.3f vs Cycles %.3f (want >= 0.9x), hue %.3f vs base %.3f (want within 0.03)", de, es, cs, eh, baseHue)
+	}
+}

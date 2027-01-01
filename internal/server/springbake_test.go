@@ -255,4 +255,41 @@ _result = {fc.data_path + "[%d]" % fc.array_index: len(fc.keyframe_points) for f
 			}
 		}
 	})
+
+	// G29 test 4: consecutive baked quaternions stay on one hemisphere, so
+	// interpolating between keys never swings the long way round.
+	t.Run("baked quaternions are continuous", func(t *testing.T) {
+		s.must("blender_spring_bake", map[string]any{"armature": "Rig", "bones": []string{"c0"}, "frame_start": 1, "frame_end": 60})
+		r := s.must("blender_execute_python", map[string]any{"code": `from bpy_extras import anim_utils
+o = bpy.data.objects["Rig"]
+ad = o.animation_data
+cb = anim_utils.action_get_channelbag_for_slot(ad.action, ad.action_slot)
+q = {}
+for fc in cb.fcurves:
+    if fc.data_path.startswith('pose.bones["c') and fc.data_path.endswith('rotation_quaternion'):
+        q.setdefault(fc.data_path, [[], [], [], []])[fc.array_index] = [k.co[1] for k in fc.keyframe_points]
+_result = q`})
+		q, _ := r.json["result"].(map[string]any)
+		if len(q) != 4 {
+			t.Fatalf("quaternion curves %v, want c0..c3", q)
+		}
+		for path, v := range q {
+			ch, _ := v.([]any)
+			comp := make([][]any, 4)
+			for i := range comp {
+				comp[i], _ = ch[i].([]any)
+			}
+			for f := 1; f < len(comp[0]); f++ {
+				dot := 0.0
+				for i := range comp {
+					a, _ := comp[i][f-1].(float64)
+					b, _ := comp[i][f].(float64)
+					dot += a * b
+				}
+				if dot < 0 {
+					t.Errorf("%s: keys %d and %d have dot %.3f, a sign flip", path, f, f+1, dot)
+				}
+			}
+		}
+	})
 }

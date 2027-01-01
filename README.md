@@ -357,9 +357,13 @@ Klaudia's tool search, pay neither up front.
   overshoots on fast moves; 1 follows rigidly), `damping` (default 0.25: a swing settles to within
   5% of the chain length about 0.8 s after the motion stops at 24 fps), `drag`, `max_angle`, a
   settling `preroll` (critically damped) and ellipsoid `colliders` riding on animated bones that
-  every bone clears along its whole length by `margin` (default 0.005 m); keys quaternion
+  every bone clears along its whole length by `margin` (default 0.005 m); contacts are inelastic
+  with friction, so hair resting on a shoulder or in the crease between two colliders stays still,
+  and a collider sweeping through a chain pushes it rather than flinging it; keys quaternion
   rotations over the frame range, replacing the chain's earlier keys on a rerun, and reports each
-  chain's `max_tip_lag` and any bone left more than 0.5 mm inside a collider), `fit_colliders`
+  chain's `max_tip_lag` and any bone left more than 0.5 mm inside a collider. High stiffness with
+  low damping rings: stiffness 0.8 with damping 0.4 is about 0.13 of critical, an 8 Hz ring at 24
+  fps), `fit_colliders`
   (ellipsoid colliders fitted to the body instead of typed in: for one or more meshes (body,
   shirt, trousers) skinned or bone-parented to `armature`, groups each bone's rest-pose world
   vertices (weight at least `min_weight`, default 0.5, or only the strongest bone with

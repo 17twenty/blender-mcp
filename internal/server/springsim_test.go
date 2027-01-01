@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -309,4 +310,191 @@ func TestSpringSimTiming(t *testing.T) {
 	res := simulateSprings(bones, poses, prm, 1)
 	el := time.Since(start)
 	t.Logf("%d bones, %d colliders, %d frames (+%d preroll): %v, %.2f ms per frame, %d unresolved", len(bones), len(prm.colliders), len(poses), prm.preroll, el, el.Seconds()*1000/float64(len(poses)), len(res.unresolved))
+}
+
+// The character's hair settings (G29): stiffness 0.8, damping 0.4, drag
+// 0.05, max_angle 50, 4 substeps.
+func hairSpringParams(t *testing.T) springParams {
+	t.Helper()
+	st, dm, dr, ma, ss := 0.8, 0.4, 0.05, 50.0, 4
+	prm, err := springParamsFrom(springBakeIn{Stiffness: &st, Damping: &dm, Drag: &dr, MaxAngle: &ma, Substeps: &ss})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prm.fps = 24
+	return prm
+}
+
+// strand is an 8-bone chain of 5 cm bones from root along dir.
+func strand(root, dir vec3) ([]springBone, springPose) {
+	const l = 0.05
+	dir = dir.unit()
+	var bones []springBone
+	var p springPose
+	for i := 0; i < 8; i++ {
+		bones = append(bones, springBone{idx: i, parent: i - 1, name: fmt.Sprintf("s%d", i), leaf: i == 7})
+		p.head = append(p.head, root.add(dir.scale(l*float64(i))))
+		p.tail = append(p.tail, root.add(dir.scale(l*float64(i+1))))
+	}
+	return bones, p
+}
+
+func identityMat() mat4 {
+	var m mat4
+	m[0], m[5], m[10], m[15] = 1, 1, 1, 1
+	return m
+}
+
+func sphere(c vec3, r float64) springEllipsoid {
+	return springEllipsoid{center: c, radii: vec3{r, r, r}, rest: identityMat()}
+}
+
+// jitter is the largest frame-to-frame move of any joint over frames
+// [from, len).
+func jitter(res springResult, from int) (float64, int) {
+	worst, at := 0.0, -1
+	for f := from; f < len(res.tail); f++ {
+		for i := range res.tail[f] {
+			if d := res.tail[f][i].sub(res.tail[f-1][i]).len(); d > worst {
+				worst, at = d, f
+			}
+		}
+	}
+	return worst, at
+}
+
+func staticPoses(p springPose, n int) []springPose {
+	poses := make([]springPose, n)
+	for f := range poses {
+		poses[f] = p
+	}
+	return poses
+}
+
+// G29 test 1: hair draped over a static shoulder sphere, its animated
+// shape running into the sphere, must come to rest, not buzz.
+func TestSpringSimRestsOnSphere(t *testing.T) {
+	for name, c := range map[string][2]vec3{
+		"shallow": {{-0.02, 0, 0.105}, {1, 0, -0.6}},
+		"deep":    {{-0.02, 0, 0.105}, {1, 0, -1.5}},
+		"through": {{0.03, 0.02, 0.11}, {0.1, 0.05, -1}},
+	} {
+		bones, p := strand(c[0], c[1])
+		prm := hairSpringParams(t)
+		prm.colliders = []springEllipsoid{sphere(vec3{}, 0.1)}
+		p.coll = []mat4{identityMat()}
+		res := simulateSprings(bones, staticPoses(p, 200), prm, 1)
+		if j, f := jitter(res, 60); j > 0.0005 {
+			t.Errorf("%s: joints still move %.5f m/frame at frame %d after settling, want < 0.0005", name, j, f)
+		} else {
+			t.Logf("%s: settled, max joint motion %.6f m/frame after frame 60", name, j)
+		}
+	}
+}
+
+// G29 test 3: two overlapping ellipsoids (the shoulder and upper-arm
+// pair) with hair draped across the crease and hanging into the notch.
+func TestSpringSimRestsInCrease(t *testing.T) {
+	cols := []springEllipsoid{
+		{center: vec3{-0.07, 0, 0}, radii: vec3{0.1, 0.08, 0.09}, rest: identityMat()},
+		{center: vec3{0.07, 0, 0.01}, radii: vec3{0.09, 0.1, 0.1}, rest: identityMat()},
+	}
+	for name, c := range map[string][2]vec3{
+		"across": {{-0.12, 0, 0.11}, {1, 0, -0.25}},
+		"notch":  {{0, 0, 0.3}, {0, 0, -1}},
+		"slant":  {{0.02, 0.03, 0.2}, {-0.1, 0.2, -1}},
+	} {
+		bones, p := strand(c[0], c[1])
+		prm := hairSpringParams(t)
+		prm.colliders = cols
+		p.coll = []mat4{identityMat(), identityMat()}
+		res := simulateSprings(bones, staticPoses(p, 200), prm, 1)
+		if j, f := jitter(res, 60); j > 0.0005 {
+			t.Errorf("%s: joints still move %.5f m/frame at frame %d after settling, want < 0.0005", name, j, f)
+		} else {
+			t.Logf("%s: settled, max joint motion %.6f m/frame after frame 60", name, j)
+		}
+	}
+}
+
+// G29 test 2: a sphere sweeps fast through a hanging strand and stops
+// inside it. The strand's energy peaks during the contact and then only
+// decays; its tip never outruns the sphere by more than a fall explains.
+func TestSpringSimSweepThenStop(t *testing.T) {
+	bones, p := strand(vec3{}, vec3{0, 0, -1})
+	prm := hairSpringParams(t)
+	const r, speed, moving = 0.08, 0.08, 5 // m, m/frame, frames
+	c0 := vec3{-0.4, 0, -0.25}
+	prm.colliders = []springEllipsoid{sphere(c0, r)}
+	var poses []springPose
+	for f := 0; f <= 150; f++ {
+		q := p
+		m := identityMat()
+		m[12] = speed * math.Min(float64(f), moving)
+		q.coll = []mat4{m}
+		poses = append(poses, q)
+	}
+	res := simulateSprings(bones, poses, prm, 1)
+	g := prm.gravity.len()
+	fps := prm.fps
+	energy := make([]float64, len(poses))
+	kinetic := make([]float64, len(poses))
+	peak, peakAt := 0.0, 0
+	for f := 1; f < len(poses); f++ {
+		ke, pe := 0.0, 0.0
+		for i := range bones {
+			v := res.tail[f][i].sub(res.tail[f-1][i]).scale(fps)
+			ke += 0.5 * v.dot(v)
+			pe += g * res.tail[f][i][2]
+		}
+		energy[f] = ke + pe
+		kinetic[f] = ke
+		if ke > peak {
+			peak, peakAt = ke, f
+		}
+	}
+	if peakAt > moving+2 {
+		t.Errorf("kinetic energy peaks at frame %d (%.4f), after the collider stopped at frame %d", peakAt, peak, moving)
+	}
+	// Kinetic plus gravity energy leaves out the bend the stiffness holds:
+	// the hit bends the strand, and its release (an underdamped spring at
+	// ω = fps·sqrt(k/(1-k)), 48 rad/s for k = 0.8) swaps energy with
+	// motion for a few frames, and a strand pressed against a sphere on its
+	// own rest line slowly trades that bend for height. So the total is no
+	// proof; what must not happen is motion from nowhere. Once the ringing
+	// is damped, a second after the stop, kinetic energy stays within what
+	// the resting jitter the check below allows (3 mm/frame per joint):
+	// n·½(0.003·fps)².
+	k := prm.stiffness
+	omega := fps * math.Sqrt(k/(1-k))
+	allow := float64(len(bones)) * 0.5 * math.Pow(0.003*fps, 2)
+	for f := moving + int(fps); f < len(poses); f++ {
+		if kinetic[f] > allow {
+			t.Errorf("frame %d: kinetic energy %.5f after the collider stopped, more than resting jitter explains (%.4f)", f, kinetic[f], allow)
+			break
+		}
+	}
+	tip := len(bones) - 1
+	// The bend the tip may release: its distance at the stop from where
+	// it comes to rest, at most ω times that in speed.
+	bend := res.tail[moving][tip].sub(res.tail[len(poses)-1][tip]).len()
+	zmax := math.Inf(-1)
+	for f := 1; f < len(poses); f++ {
+		zmax = math.Max(zmax, res.tail[f-1][tip][2])
+		v := res.tail[f][tip].sub(res.tail[f-1][tip]).len() * fps
+		vc := speed * fps // the chain may keep the speed it was hit with
+		limit := vc + math.Sqrt(2*g*math.Max(0, zmax-res.tail[f][tip][2])) + 0.1
+		if f > moving {
+			limit += omega * bend
+		}
+		if v > limit {
+			t.Errorf("frame %d: tip at %.2f m/s, more than the collider's %.2f, a fall and the bend's release explain (limit %.2f)", f, v, vc, limit)
+		}
+	}
+	// Resting against a collider that sits on its animated line, the
+	// strand comes to rest instead of being pulled along it forever.
+	if j, f := jitter(res, 60); j > 0.003 {
+		t.Errorf("frame %d: strand still moving %.4f m/frame against the stopped collider", f, j)
+	}
+	t.Logf("kinetic energy peak %.4f at frame %d, bend %.3f m, ω %.0f rad/s", peak, peakAt, bend, omega)
 }

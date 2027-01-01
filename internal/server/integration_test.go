@@ -937,6 +937,18 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 			}
 		}},
 		{tool: "blender_render", args: map[string]any{"engine": "VRAY"}, wantErr: "want CYCLES, EEVEE or WORKBENCH"},
+		// The full behaviour (resume, mp4, scene restored) is in
+		// TestRenderAnimation; here only that it runs in the shared scene.
+		{tool: "blender_render_animation", args: map[string]any{"directory": filepath.Join(dir, "anim"), "frame_start": 1, "frame_end": 2, "engine": "WORKBENCH", "resolution_x": 16, "resolution_y": 16}, check: func(t *testing.T, r result) {
+			if num(r.json["rendered"]) != 2 {
+				t.Errorf("want 2 frames rendered: %s", r.text)
+			}
+			for _, f := range []string{"f0001.png", "f0002.png"} {
+				if _, err := os.Stat(filepath.Join(dir, "anim", f)); err != nil {
+					t.Errorf("frame missing: %v", err)
+				}
+			}
+		}},
 		{tool: "blender_render", args: map[string]any{"resolution_percentage": 50, "path": filepath.Join(dir, "render.png")}, check: func(t *testing.T, r result) {
 			if r.image == nil {
 				t.Fatalf("no image: %s", r.text)

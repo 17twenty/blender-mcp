@@ -344,8 +344,12 @@ Klaudia's tool search, pay neither up front.
   or its armature data), `hair_rig` (rig a `hair_strands` groom so it can move: clusters the
   strands into `chains` of `bones_per_chain` bones named `<prefix>_<chain>_<segment>` off
   `parent_bone`, and weights the hair to them, fully on the head below `root_weight` and blended
-  between the two nearest chains, so the rest pose is unchanged; drive the chains with keys or a
-  spring bake), `spring_bake` (secondary motion for bone chains such as hair and tails:
+  between the two nearest chains, so the rest pose is unchanged; `max_blend_distance` (metres)
+  fades out a second chain farther than that from the strand, so chains that part (in front of
+  and beside a shoulder) do not share strands; `replace: true` rerigs, e.g. at more bones per
+  chain, removing the `<prefix>_<chain>_<segment>` bones, their vertex groups and F-curves and
+  the meshes' Armature modifier for this armature first (other bones, prefixes and groups are
+  left) and reporting what went; drive the chains with keys or a spring bake), `spring_bake` (secondary motion for bone chains such as hair and tails:
   simulates each chain root and its descendants following the animation under gravity, with
   `stiffness` (default 0.1), `damping` (default 0.25: a swing settles to within 5% of the chain
   length about 0.8 s after the motion stops at 24 fps), `drag`, `max_angle`, a settling

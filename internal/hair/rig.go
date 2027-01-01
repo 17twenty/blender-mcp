@@ -12,6 +12,10 @@ type RigParams struct {
 	Chains        int     // number of bone chains (clusters of strands)
 	BonesPerChain int     // segments per chain
 	RootWeight    float64 // hair_root_tip below which a vertex is all on the parent bone
+	// MaxBlendDistance, if positive, caps cross-chain blending: a chain
+	// farther than this (mean distance along the strand at rest, metres)
+	// gets no weight from the strand. 0 blends between the nearest two.
+	MaxBlendDistance float64
 }
 
 // Influence is one vertex-group weight. Group 0 is the parent bone; group
@@ -158,7 +162,7 @@ func RigGroom(strands []Strand, rootTip []float32, p RigParams) (Rig, error) {
 	// weights
 	rig.Weights = make([][]Influence, len(rootTip))
 	for i, s := range strands {
-		chainW := chainBlend(paths[i], means)
+		chainW := chainBlend(paths[i], means, p.MaxBlendDistance)
 		for _, v := range s.Verts {
 			rig.Weights[v] = vertexWeights(float64(rootTip[v]), chainW, p)
 		}
@@ -272,8 +276,11 @@ func kmeans(paths [][]Vec, k int) []int {
 // chainBlend weights a strand between its nearest two chains by its
 // distance to each at rest: u = 1/d - 1/d3, with d3 the third nearest, so
 // a weight reaches 0 just where that chain stops being among the nearest
-// two and neighbouring strands blend without a seam.
-func chainBlend(path []Vec, chains [][]Vec) []Influence {
+// two and neighbouring strands blend without a seam. With maxDist > 0
+// the cutoff is min(d3, maxDist): a second chain's weight falls to 0 as
+// its distance reaches maxDist, still without a seam, and a strand with no
+// chain nearer than maxDist is all on its nearest.
+func chainBlend(path []Vec, chains [][]Vec, maxDist float64) []Influence {
 	type cd struct {
 		c int
 		d float64
@@ -286,12 +293,19 @@ func chainBlend(path []Vec, chains [][]Vec) []Influence {
 	if len(ds) == 1 || ds[0].d < 1e-9 {
 		return []Influence{{ds[0].c, 1}}
 	}
-	inv3 := 0.0
+	cut := math.Inf(1)
 	if len(ds) > 2 {
-		inv3 = 1 / ds[2].d
+		cut = ds[2].d
 	}
+	if maxDist > 0 {
+		if ds[0].d >= maxDist {
+			return []Influence{{ds[0].c, 1}}
+		}
+		cut = math.Min(cut, maxDist)
+	}
+	inv3 := 1 / cut
 	u1, u2 := 1/ds[0].d-inv3, 1/ds[1].d-inv3
-	if u2 <= 0 { // ties with the third
+	if u2 <= 0 { // ties with the third, or past maxDist
 		return []Influence{{ds[0].c, 1}}
 	}
 	return []Influence{{ds[0].c, u1 / (u1 + u2)}, {ds[1].c, u2 / (u1 + u2)}}

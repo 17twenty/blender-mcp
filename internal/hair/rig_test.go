@@ -117,12 +117,69 @@ func TestChainBlendContinuous(t *testing.T) {
 		}
 		return 0
 	}
-	prev := chainBlend(line(0), chains)
+	prev := chainBlend(line(0), chains, 0)
 	for x := 0.001; x <= 3; x += 0.001 {
-		cur := chainBlend(line(x), chains)
+		cur := chainBlend(line(x), chains, 0)
 		for c := range chains {
 			if d := math.Abs(weightOf(cur, c) - weightOf(prev, c)); d > 0.02 {
 				t.Fatalf("chain %d weight jumps by %.3f at x=%.3f", c, d, x)
+			}
+		}
+		prev = cur
+	}
+}
+
+// max_blend_distance: a strand over the shoulder, 2 cm from the chain in
+// front and 8 cm (mean) from the one at the side, blends onto both by
+// default but stays on the front chain alone with a 5 cm cap; a strand
+// 3 cm from each of two chains still blends; a strand farther than the cap
+// from every chain goes all on its nearest; the weights still vary without
+// a seam as a strand slides between chains under 2x the cap apart; and
+// between chains farther apart the strands part (the shoulder split).
+func TestChainBlendMaxDistance(t *testing.T) {
+	line := func(x float64) []Vec {
+		out := make([]Vec, pathSamples)
+		for i := range out {
+			out[i] = Vec{x, 0, -float64(i) * 0.01}
+		}
+		return out
+	}
+	front, side := line(0), line(0.1)
+	other := line(1)
+	weightOf := func(ws []Influence, c int) float64 {
+		for _, w := range ws {
+			if w.Group == c {
+				return w.Weight
+			}
+		}
+		return 0
+	}
+	chains := [][]Vec{front, side, other}
+	if w := weightOf(chainBlend(line(0.02), chains, 0), 1); w < 0.05 {
+		t.Fatalf("uncapped: the side chain should get some weight, got %.3f", w)
+	}
+	ws := chainBlend(line(0.02), chains, 0.05)
+	if len(ws) != 1 || ws[0].Group != 0 || ws[0].Weight != 1 {
+		t.Errorf("capped at 5 cm: want all on the front chain, got %v", ws)
+	}
+	mid := chainBlend(line(0.05-0.03), [][]Vec{line(-0.01), line(0.05), other}, 0.05)
+	if len(mid) != 2 {
+		t.Errorf("3 and 3 cm from two chains under a 5 cm cap: want a blend, got %v", mid)
+	}
+	far := chainBlend(line(0.5), chains, 0.05)
+	if len(far) != 1 || far[0].Group != 1 {
+		t.Errorf("past the cap from every chain: want all on the nearest (1), got %v", far)
+	}
+	if a, b := chainBlend(line(0.049), chains, 0.05), chainBlend(line(0.051), chains, 0.05); len(a) != 1 || a[0].Group != 0 || len(b) != 1 || b[0].Group != 1 {
+		t.Errorf("chains 10 cm apart under a 5 cm cap: want the strands to part at 5 cm, got %v and %v", a, b)
+	}
+	close := [][]Vec{front, line(0.08), other}
+	prev := chainBlend(line(0), close, 0.05)
+	for x := 0.0005; x <= 0.08; x += 0.0005 {
+		cur := chainBlend(line(x), close, 0.05)
+		for c := range chains {
+			if d := math.Abs(weightOf(cur, c) - weightOf(prev, c)); d > 0.05 {
+				t.Fatalf("capped: chain %d weight jumps by %.3f at x=%.4f", c, d, x)
 			}
 		}
 		prev = cur

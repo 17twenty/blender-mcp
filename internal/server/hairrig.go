@@ -2,7 +2,11 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
+	"regexp"
+	"slices"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -11,13 +15,15 @@ import (
 )
 
 type hairRigIn struct {
-	Mesh          any      `json:"mesh" jsonschema:"the hair mesh (made by blender_hair_strands), or a list of them (e.g. [\"Hair Base\", \"Hair Top\"]) to share one set of chains"`
-	Armature      string   `json:"armature"`
-	ParentBone    string   `json:"parent_bone,omitempty" jsonschema:"bone the chains hang from and the roots stay on (default head)"`
-	Chains        int      `json:"chains,omitempty" jsonschema:"bone chains, one per cluster of strands (default 12)"`
-	BonesPerChain int      `json:"bones_per_chain,omitempty" jsonschema:"segments per chain (default 4)"`
-	Prefix        string   `json:"prefix,omitempty" jsonschema:"bone name prefix: bones are <prefix>_<chain>_<segment> (default hair)"`
-	RootWeight    *float64 `json:"root_weight,omitempty" jsonschema:"hair_root_tip up to which the hair stays fully on parent_bone, 0..1 (default 0.15)"`
+	Mesh             any      `json:"mesh" jsonschema:"the hair mesh (made by blender_hair_strands), or a list of them (e.g. [\"Hair Base\", \"Hair Top\"]) to share one set of chains"`
+	Armature         string   `json:"armature"`
+	ParentBone       string   `json:"parent_bone,omitempty" jsonschema:"bone the chains hang from and the roots stay on (default head)"`
+	Chains           int      `json:"chains,omitempty" jsonschema:"bone chains, one per cluster of strands (default 12)"`
+	BonesPerChain    int      `json:"bones_per_chain,omitempty" jsonschema:"segments per chain (default 4)"`
+	Prefix           string   `json:"prefix,omitempty" jsonschema:"bone name prefix: bones are <prefix>_<chain>_<segment> (default hair)"`
+	RootWeight       *float64 `json:"root_weight,omitempty" jsonschema:"hair_root_tip up to which the hair stays fully on parent_bone, 0..1 (default 0.15)"`
+	Replace          bool     `json:"replace,omitempty" jsonschema:"rerig: first remove the <prefix>_<chain>_<segment> bones, their vertex groups on these meshes, these meshes' Armature modifier for this armature and the removed bones' F-curves, then rig afresh (default false: refuse a rigged mesh or an existing prefix)"`
+	MaxBlendDistance *float64 `json:"max_blend_distance,omitempty" jsonschema:"metres: a strand blends onto a second chain only while it is nearer than this (mean distance along the strand at rest), fading to 0 at it; set it so chains that part (in front of and beside a shoulder) do not share strands. Default unlimited"`
 }
 
 // hairRigWeightBatch caps the vertex indices sent in one batch of
@@ -107,6 +113,12 @@ func (s *Server) registerHairRig() {
 		if p.RootWeight < 0 || p.RootWeight >= 1 {
 			return nil, fmt.Errorf("root_weight must be in [0, 1), got %g", p.RootWeight)
 		}
+		if in.MaxBlendDistance != nil {
+			if *in.MaxBlendDistance <= 0 || math.IsNaN(*in.MaxBlendDistance) || math.IsInf(*in.MaxBlendDistance, 0) {
+				return nil, fmt.Errorf("max_blend_distance must be a positive distance in metres, got %g", *in.MaxBlendDistance)
+			}
+			p.MaxBlendDistance = *in.MaxBlendDistance
+		}
 		parent := or(in.ParentBone, "head")
 		prefix := or(in.Prefix, "hair")
 		arm := bridge.Obj(in.Armature)
@@ -132,7 +144,7 @@ func (s *Server) registerHairRig() {
 		for _, m := range meshes {
 			o := bridge.Obj(m)
 			steps = append(steps, bridge.List(o+".data.attributes", "name", "domain", "data_type"),
-				bridge.List(o+".modifiers", "type"), bridge.List(o+".vertex_groups", "name"))
+				bridge.List(o+".modifiers", "type", "name", "object"), bridge.List(o+".vertex_groups", "name"))
 		}
 		if res, err = s.batch(ctx, req, "hair rig", steps...); err != nil {
 			return nil, err
@@ -142,8 +154,18 @@ func (s *Server) registerHairRig() {
 			return nil, err
 		}
 		have := map[string]bool{}
+		chainBone := regexp.MustCompile(`^` + regexp.QuoteMeta(prefix) + `_\d+_\d+$`)
+		old := map[string]bool{} // this prefix's chain bones, removed on replace
+		oldBones := []string{}
 		for _, b := range bones {
 			have[b.Name] = true
+			if in.Replace && chainBone.MatchString(b.Name) && b.Name != parent {
+				old[b.Name] = true
+				oldBones = append(oldBones, b.Name)
+			}
+		}
+		for n := range old {
+			delete(have, n)
 		}
 		if !have[parent] {
 			return nil, fmt.Errorf("armature %q has no bone %q for parent_bone", in.Armature, parent)
@@ -155,6 +177,7 @@ func (s *Server) registerHairRig() {
 			return nil, err
 		}
 		groups := make([][]string, len(meshes))
+		oldMods := make([][]string, len(meshes))
 		for i, m := range meshes {
 			attrs, err := decode[[]struct{ Name, Domain, DataType string }](res[2+3*i])
 			if err != nil {
@@ -167,14 +190,24 @@ func (s *Server) registerHairRig() {
 			if !ok {
 				return nil, fmt.Errorf("%q has no hair_root_tip attribute: rig a groom made by blender_hair_strands", m)
 			}
-			mods, err := decode[[]struct{ Type string }](res[3+3*i])
+			mods, err := decode[[]struct {
+				Type, Name string
+				Object     *struct{ Name string }
+			}](res[3+3*i])
 			if err != nil {
 				return nil, err
 			}
 			for _, md := range mods {
-				if md.Type == "ARMATURE" {
-					return nil, fmt.Errorf("%q already has an Armature modifier; remove it (blender_remove_modifier) before rigging it again", m)
+				if md.Type != "ARMATURE" {
+					continue
 				}
+				if !in.Replace {
+					return nil, fmt.Errorf("%q already has an Armature modifier; pass replace: true to rerig it, or remove it (blender_remove_modifier)", m)
+				}
+				if md.Object == nil || md.Object.Name != in.Armature {
+					return nil, fmt.Errorf("%q has an Armature modifier %q for another armature; remove it (blender_remove_modifier) first, replace only removes %q's", m, md.Name, in.Armature)
+				}
+				oldMods[i] = append(oldMods[i], md.Name)
 			}
 			vgs, err := decode[[]struct{ Name string }](res[4+3*i])
 			if err != nil {
@@ -262,6 +295,49 @@ func (s *Server) registerHairRig() {
 			return nil, err
 		}
 
+		// replace: clear the old chains before the new ones go in
+		removed := map[string]any{}
+		if in.Replace {
+			fcurves, err := s.hairRigDropCurves(ctx, req, arm, old)
+			if err != nil {
+				return nil, err
+			}
+			nGroups, nMods := 0, 0
+			for i, m := range meshes {
+				o := bridge.Obj(m)
+				var steps []bridge.Step
+				for _, md := range oldMods[i] {
+					steps = append(steps, bridge.Call(o+".modifiers.remove", bridge.Ref(bridge.Item(o+".modifiers", md))))
+					nMods++
+				}
+				for _, g := range groups[i] {
+					if old[g] {
+						steps = append(steps, bridge.Call(o+".vertex_groups.remove", bridge.Ref(bridge.Item(o+".vertex_groups", g))))
+						nGroups++
+					}
+				}
+				if len(steps) > 0 {
+					if _, err := s.batch(ctx, req, "hair rig replace", steps...); err != nil {
+						return nil, err
+					}
+				}
+				groups[i] = slices.DeleteFunc(groups[i], func(g string) bool { return old[g] })
+			}
+			if len(oldBones) > 0 {
+				eb := arm + ".data.edit_bones"
+				sel := selection(in.Armature, nil)
+				steps := []bridge.Step{bridge.Op("object.mode_set", map[string]any{"mode": "EDIT"}).Ctx(sel)}
+				for _, n := range oldBones {
+					steps = append(steps, bridge.Call(eb+".remove", bridge.Ref(bridge.Item(eb, n))))
+				}
+				steps = append(steps, bridge.Op("object.mode_set", map[string]any{"mode": "OBJECT"}).Ctx(sel))
+				if _, err := s.batch(ctx, req, "hair rig replace", steps...); err != nil {
+					return nil, err
+				}
+			}
+			removed = map[string]any{"bones": oldBones, "vertex_groups": nGroups, "armature_modifiers": nMods, "fcurves": fcurves}
+		}
+
 		// bones
 		b := p.BonesPerChain
 		names := []string{parent}
@@ -339,14 +415,119 @@ func (s *Server) registerHairRig() {
 				}
 			}
 		}
-		return map[string]any{
+		out := map[string]any{
 			"armature": in.Armature, "meshes": meshes, "parent_bone": parent, "chains": chains,
 			"chain_count": len(chains), "bones_per_chain": b, "bones": len(chains) * b,
 			"strands": rig.Strands, "vertices": len(co), "max_influences": hair.MaxInfluences,
 			"parented":    "child of " + in.Armature + " (parent type OBJECT) with an Armature modifier",
 			"root_weight": p.RootWeight,
-		}, nil
+		}
+		if p.MaxBlendDistance > 0 {
+			out["max_blend_distance"] = p.MaxBlendDistance
+		}
+		if in.Replace {
+			out["removed"] = removed
+		}
+		return out, nil
 	})
 }
 
 func vec6(v hair.Vec) []float64 { return []float64{round6(v[0]), round6(v[1]), round6(v[2])} }
+
+// hairRigDropCurves removes id's F-curves (and their now empty action
+// groups) that animate a bone in bones, and returns how many curves went.
+// A Blender 5.x layered action keeps them in the channelbag of id's slot,
+// as keyInterpolation reads them.
+func (s *Server) hairRigDropCurves(ctx context.Context, req *mcp.CallToolRequest, id string, bones map[string]bool) (int, error) {
+	if len(bones) == 0 {
+		return 0, nil
+	}
+	res, err := s.batch(ctx, req, "", bridge.Get(id, "animation_data"))
+	if err != nil {
+		return 0, err
+	}
+	var ad map[string]json.RawMessage
+	if _ = json.Unmarshal(res[0], &ad); len(ad["animation_data"]) == 0 || string(ad["animation_data"]) == "null" {
+		return 0, nil
+	}
+	if res, err = s.batch(ctx, req, "", bridge.Get(id+".animation_data", "action", "action_slot")); err != nil {
+		return 0, err
+	}
+	var a map[string]json.RawMessage
+	_ = json.Unmarshal(res[0], &a)
+	if len(a["action"]) == 0 || string(a["action"]) == "null" {
+		return 0, nil
+	}
+	action := id + ".animation_data.action"
+	if res, err = s.batch(ctx, req, "", bridge.Dir(action)); err != nil {
+		return 0, err
+	}
+	var names []string
+	_ = json.Unmarshal(res[0], &names)
+	layered := !slices.Contains(names, "fcurves")
+	if slices.Contains(names, "is_action_layered") && !layered {
+		if res, err = s.batch(ctx, req, "", bridge.Get(action, "is_action_layered")); err != nil {
+			return 0, err
+		}
+		var l struct {
+			Layered bool `json:"is_action_layered"`
+		}
+		_ = json.Unmarshal(res[0], &l)
+		layered = l.Layered
+	}
+	owner := bridge.Get(action)
+	if layered {
+		if len(a["action_slot"]) == 0 || string(a["action_slot"]) == "null" {
+			return 0, nil
+		}
+		if res, err = s.batch(ctx, req, "", bridge.List(action+".layers", "name")); err != nil {
+			return 0, err
+		}
+		if string(res[0]) == "[]" {
+			return 0, nil
+		}
+		owner = bridge.Call(action+".layers[0].strips[0].channelbag", bridge.Ref(id+".animation_data.action_slot"))
+	}
+	if res, err = s.batch(ctx, req, "", owner, bridge.List("$0.fcurves", "data_path"), bridge.List("$0.groups", "name")); err != nil {
+		if layered { // no channelbag for the slot: nothing keyed
+			return 0, nil
+		}
+		return 0, err
+	}
+	var curves, groups []struct {
+		DataPath string `json:"data_path"`
+		Name     string `json:"name"`
+	}
+	_ = json.Unmarshal(res[1], &curves)
+	_ = json.Unmarshal(res[2], &groups)
+	poseBone := regexp.MustCompile(`^pose\.bones\[["'](.*?)["']\]`)
+	steps := []bridge.Step{owner}
+	for i := len(curves) - 1; i >= 0; i-- { // from the end: indices stay valid
+		if m := poseBone.FindStringSubmatch(curves[i].DataPath); m != nil && bones[m[1]] {
+			steps = append(steps, bridge.Call("$0.fcurves.remove", bridge.Ref(fmt.Sprintf("$0.fcurves[%d]", i))))
+		}
+	}
+	n := len(steps) - 1
+	if n > 0 {
+		if _, err := s.batch(ctx, req, "hair rig replace keys", steps...); err != nil {
+			return 0, err
+		}
+		// Blender may drop a group with its last curve; remove the rest.
+		if res, err = s.batch(ctx, req, "", owner, bridge.List("$0.groups", "name")); err != nil {
+			return 0, err
+		}
+		_ = json.Unmarshal(res[1], &groups)
+	}
+	steps = []bridge.Step{owner}
+	for _, g := range groups {
+		if bones[g.Name] {
+			steps = append(steps, bridge.Call("$0.groups.remove", bridge.Ref(bridge.Item("$0.groups", g.Name))))
+		}
+	}
+	if len(steps) > 1 {
+		if _, err := s.batch(ctx, req, "hair rig replace keys", steps...); err != nil {
+			return 0, err
+		}
+	}
+	return n, nil
+}

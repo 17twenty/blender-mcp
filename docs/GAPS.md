@@ -8,11 +8,7 @@ the queue for the next fix round; fixed ones name the commit.
 
 | # | Gap | Seen in | Suggested fix |
 |---|---|---|---|
-| G1 (part) | Glass in EEVEE: no material setting alone shows what is behind a transmissive surface. It takes scene ray tracing with a `screen_trace_thickness` larger than the gap behind the glass (default 0.2 fails, 2.0 worked), or a Sphere light probe between the glass and what is behind it. Scene ray tracing made hair and cloth noisy in Material Preview. The tools now set the material flag and warn (`e4a275d`); they do not place a probe | close-up of the final character's face | a helper that places a light probe inside an eye, or an eye cornea that needs neither; check in Material Preview, which the headless tests cannot capture |
-| G5 | Hair shading: a bright strip along the part and a broad highlight on the back | final | anisotropic shading along the strand UV that `hair_strands` already writes; needs a look at the material the tool sets up |
-| G6 | Projecting a photo onto the hands needs the hand pose to line up with the photo, and nothing helps line them up: the arm projection had to stop at the wrists | final | a registration aid: report where the mesh's silhouette and the image's outline disagree for a view, or fit a 2D offset/scale per region |
-| G8 | The connected MCP (the shared install) does not list `blender_measure` or the other hill-climb tools: they are only in the worktree build, so a session using the shared server falls back to `blender_get` expressions | unrigging walkthrough | update the shared install once the PRs are merged (needs Nick's approval) |
-| G14 | `blender_unrig` does not report a mesh parented with parent type ARMATURE but no Armature modifier (it loses its deformation silently), or a child linked to the rig only by a driver | writing G9 | report both under `still_referring` |
+| G8 | The connected MCP (the shared install) does not list `blender_measure` or the other hill-climb tools: they are only in the worktree build, so a session using the shared server falls back to `blender_get` expressions | unrigging walkthrough | update the shared install (approved; after round 2) |
 
 ## Asset fixes, not tool gaps
 
@@ -22,6 +18,10 @@ the queue for the next fix round; fixed ones name the commit.
 
 | Gap | Fix |
 |---|---|
+| G1: glass showed only the world in EEVEE (the cornea) | the material flag plus a warning (`e4a275d`); `blender_create_light_probe` with `inside` placement between the glass and what is behind it, with a small near clip (`4e2cf34`). Works without scene ray tracing at 1 m and cornea scale; not yet checked in Material Preview |
+| G5: hair shaded as a blotchy highlight and a bright part strip | `hair_strands` `shading: {}` builds an anisotropic material along HairUV with per-strand variation (`bb8a33b`); Cycles measured, EEVEE not |
+| G6: nothing measured how a reference view lines up with the mesh | `blender_projection_fit` (`7f3202e`): IoU, centroid and box offsets, and a fitted origin/scale to feed back into `project_texture`, with a diff overlay |
+| G14: `unrig` missed armature-parented meshes and driver links | bakes ARMATURE-parent deform, reports drivers (`2928ebb`) |
 | G2: nothing could smooth a region of a mesh (the wrist step) | `soft_deform` `smooth` op (`9971ee3`); curvature smoothing by default so a limb does not thin |
 | G3: front hair strands came out as long as the back | `hair_strands` `front_length` / `side_length` (`99e81de`) |
 | G4: `part_cover` erased the parting | `part_cover_fraction`, default 0.2, a quota per distance band (`99e81de`); the default drops from the old 0.5 share |

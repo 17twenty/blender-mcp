@@ -306,7 +306,10 @@ Klaudia's tool search, pay neither up front.
   (a mirror ball) unless the scene has Ray Tracing on (`scene.eevee.use_raytracing`, with
   `ray_tracing_options.screen_trace_thickness` larger than the gap to what is behind, e.g. 2.0,
   when looking straight through) or a Sphere light probe sits inside the object, between its
-  surface and what is behind it: `create_light_probe` with `inside` places one (below). The tool result warns about this; Cycles needs neither
+  surface and what is behind it: `create_light_probe` with `inside` places one (below). For an
+  eye's cornea use `create_material` with `eye_cornea: true` instead (Fresnel-weighted glossy over
+  Transparent: the iris shows in EEVEE and Cycles; no magnification), since a probe there sees only
+  the pupil straight behind it. The tool result warns about this; Cycles needs neither
 - **Nodes** (materials, world, geometry nodes): `list_nodes`, `get_node`,
   `add_node`, `set_node`, `link_nodes`, `remove_node`
 - **Camera, light, world**: `create_camera`, `create_light`, `look_at`, `set_world` (colour or HDRI),

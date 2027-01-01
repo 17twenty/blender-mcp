@@ -498,3 +498,80 @@ func TestSpringSimSweepThenStop(t *testing.T) {
 	}
 	t.Logf("kinetic energy peak %.4f at frame %d, bend %.3f m, ω %.0f rad/s", peak, peakAt, bend, omega)
 }
+
+// longChain is an n-bone connected chain of 0.08 m bones from root along
+// dir, with each bone's animated world rotation turning Blender's bone +Y
+// onto dir: one of the character's long hair chains.
+func longChain(root, dir vec3, n int) ([]springBone, springPose) {
+	const l = 0.08
+	dir = dir.unit()
+	rot := quatFromTo(vec3{0, 1, 0}, dir)
+	var bones []springBone
+	var p springPose
+	for i := 0; i < n; i++ {
+		bones = append(bones, springBone{idx: i, parent: i - 1, name: fmt.Sprintf("l%d", i), leaf: i == n-1})
+		p.head = append(p.head, root.add(dir.scale(l*float64(i))))
+		p.tail = append(p.tail, root.add(dir.scale(l*float64(i+1))))
+		p.rot = append(p.rot, rot)
+	}
+	return bones, p
+}
+
+// rotated is p turned by r about pivot.
+func rotated(p springPose, r quat, pivot vec3) springPose {
+	q := springPose{}
+	for i := range p.head {
+		q.head = append(q.head, pivot.add(r.rot(p.head[i].sub(pivot))))
+		q.tail = append(q.tail, pivot.add(r.rot(p.tail[i].sub(pivot))))
+		q.rot = append(q.rot, r.mul(p.rot[i]))
+	}
+	return q
+}
+
+// G34: after the preroll at the default settings a long chain starts in
+// its groomed shape, hanging or held out horizontally: the per-joint sag
+// no longer compounds into a tip 8-22 cm off its groom.
+func TestSpringSimLongChainRest(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		dir  vec3
+		max  float64
+	}{
+		{"hanging", vec3{0.3, 0, -1}, 0.01},
+		{"hanging, steep", vec3{0.1, 0.05, -1}, 0.01},
+		{"horizontal", vec3{1, 0, 0}, 0.015},
+		{"raised", vec3{1, 0, 0.5}, 0.015},
+	} {
+		bones, p := longChain(vec3{}, c.dir, 8)
+		res := simulateSprings(bones, []springPose{p}, defaultSpringParams(t, 4), 1)
+		d := res.tail[0][7].sub(p.tail[7]).len()
+		t.Logf("%s: tip %.4f m from its groomed rest after the preroll", c.name, d)
+		if d > c.max {
+			t.Errorf("%s: 0.64 m chain's tip sits %.4f m from rest after the preroll, want under %.3f", c.name, d, c.max)
+		}
+	}
+}
+
+// G34: gravity still acts: tipping the parent 90° at frame 10 swings the
+// chain, which then hangs toward gravity relative to its tipped groom.
+func TestSpringSimLongChainTilt(t *testing.T) {
+	bones, p := longChain(vec3{}, vec3{0.3, 0, -1}, 8)
+	var poses []springPose
+	for f := 0; f <= 72; f++ {
+		u := math.Max(0, math.Min(float64(f-10)/6, 1))
+		a := math.Pi / 2 * u * u * (3 - 2*u) / 2 // half angle about +Y
+		poses = append(poses, rotated(p, quat{math.Cos(a), 0, math.Sin(a), 0}, vec3{}))
+	}
+	res := simulateSprings(bones, poses, defaultSpringParams(t, 4), 1)
+	rest := res.tail[0][7].sub(poses[0].tail[7]).len()
+	var peak float64
+	for f := 10; f < len(poses); f++ {
+		peak = math.Max(peak, res.tail[f][7].sub(poses[f].tail[7]).len())
+	}
+	last := len(poses) - 1
+	end := res.tail[last][7].sub(poses[last].tail[7])
+	t.Logf("tip %.4f m off before the tilt, peak %.4f m, %.4f m off (z %.4f) at frame %d", rest, peak, end.len(), end[2], last+1)
+	if end.len() < 0.05 || end[2] > -0.03 {
+		t.Errorf("tilted chain's tip hangs %v m from its tilted groom, want at least 0.05 m and downward", end)
+	}
+}

@@ -9,6 +9,7 @@ the queue for the next fix round; fixed ones name the commit.
 | # | Gap | Seen in | Suggested fix |
 |---|---|---|---|
 | G8 | The connected MCP (the shared install) does not list `blender_measure` or the other hill-climb tools: they are only in the worktree build, so a session using the shared server falls back to `blender_get` expressions | unrigging walkthrough | update the shared install (approved; after round 2) |
+| G18 | Nothing in the MCP can paint out part of a reference image (the photo's eyes, which projected onto the lids as pink rims). Done outside with a script on a copy (`hillclimb/run/ref_clean.py`, with Nick's approval) | cleaning the face reference | a per-view `exclude` list of ellipses/rects in `project_texture` that fills from the surrounding projected colour, so the reference stays untouched |
 
 ## Asset fixes, not tool gaps
 
@@ -22,6 +23,9 @@ the queue for the next fix round; fixed ones name the commit.
 | G5: hair shaded as a blotchy highlight and a bright part strip | `hair_strands` `shading: {}` builds an anisotropic material along HairUV with per-strand variation (`bb8a33b`); Cycles measured, EEVEE not |
 | G6: nothing measured how a reference view lines up with the mesh | `blender_projection_fit` (`7f3202e`): IoU, centroid and box offsets, and a fitted origin/scale to feed back into `project_texture`, with a diff overlay |
 | G14: `unrig` missed armature-parented meshes and driver links | bakes ARMATURE-parent deform, reports drivers (`2928ebb`) |
+| G15: strands shortened by `front_length` bent as sharply as a long strand over a third of the distance, so face-framing strands dropped over the eyes | shortened strands follow the full-length path and end sooner (`e19215f`) |
+| G16: a glass cornea showed the iris in no EEVEE setup (the probe is looked up by direction only, so it sees the pupil behind) | `create_material eye_cornea` (`8b1d356`): Fresnel glossy over Transparent, iris shows in EEVEE and Cycles |
+| G17: the hair material was a lighter, greyer brown in EEVEE (EEVEE ignores anisotropy and strand self-shadowing) | a separate EEVEE output in the hair material (`9b303e8`); EEVEE within ΔE 1–2 of Cycles, Cycles unchanged; no highlight band in EEVEE |
 | G2: nothing could smooth a region of a mesh (the wrist step) | `soft_deform` `smooth` op (`9971ee3`); curvature smoothing by default so a limb does not thin |
 | G3: front hair strands came out as long as the back | `hair_strands` `front_length` / `side_length` (`99e81de`) |
 | G4: `part_cover` erased the parting | `part_cover_fraction`, default 0.2, a quota per distance band (`99e81de`); the default drops from the old 0.5 share |

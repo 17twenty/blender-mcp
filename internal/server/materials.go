@@ -25,7 +25,7 @@ type pbr struct {
 	IOR              *float64  `json:"ior,omitempty"`
 	Emission         []float64 `json:"emission,omitempty" jsonschema:"emission colour [r, g, b]"`
 	EmissionStrength *float64  `json:"emission_strength,omitempty"`
-	Transmission     *float64  `json:"transmission,omitempty" jsonschema:"0-1, glass-like"`
+	Transmission     *float64  `json:"transmission,omitempty" jsonschema:"0-1, glass-like. EEVEE shows what is behind it only with ray tracing or a light probe; the result says what to turn on"`
 	Coat             *float64  `json:"coat,omitempty" jsonschema:"clear-coat weight 0-1"`
 	Subsurface       *float64  `json:"subsurface,omitempty" jsonschema:"subsurface weight 0-1 (skin, wax)"`
 	SpecularIOR      *float64  `json:"specular,omitempty" jsonschema:"specular IOR level 0-1 (default 0.5)"`
@@ -201,10 +201,41 @@ func (s *Server) applyPBR(ctx context.Context, req *mcp.CallToolRequest, materia
 		// glTF exporter writes alphaMode OPAQUE, so Godot ignores it too.
 		steps = append(steps, bridge.Set(matPath(material), map[string]any{"surface_render_method": "BLENDED"}))
 	}
+	if p.Transmission != nil && *p.Transmission > 0 {
+		// EEVEE's only way to show what is behind a transmissive surface
+		// is a ray-traced refraction, and it needs this flag on the
+		// material as well as ray tracing on the scene (measured in
+		// TestIntegrationTransmissionEEVEE).
+		steps = append(steps, bridge.Set(matPath(material), map[string]any{"use_raytrace_refraction": true}))
+		updated["use_raytrace_refraction"] = true
+	}
 	if _, err := s.batch(ctx, req, "material "+material, steps...); err != nil {
 		return nil, err
 	}
 	return updated, nil
+}
+
+// transmissionWarning is what EEVEE still needs, beyond the material, to
+// show what lies behind a transmissive material. Measured in Blender 5.3
+// (a red sphere inside a glass one, the centre pixel of an EEVEE render):
+// use_raytrace_refraction, BLENDED, DITHERED and the Thickness output
+// change nothing on their own; without ray tracing, refraction shows
+// only the world or the nearest sphere light probe, so the glass looks
+// like a mirror ball. Cycles needs none of this.
+const transmissionWarning = "EEVEE (and Material Preview) shows what is behind a transmissive material only with ray tracing or a light probe; " +
+	"no material setting does it, so as it stands the surface looks like a mirror ball of the world. Cycles is unaffected. " +
+	"Either turn on Render Properties > Ray Tracing (scene.eevee.use_raytracing, scene-wide, can make other materials noisier; " +
+	"when looking straight through, scene.eevee.ray_tracing_options.screen_trace_thickness must exceed the gap to the object behind, " +
+	"e.g. 2.0 instead of 0.2), or, with no ray tracing, add a Sphere light probe inside the transmissive object, " +
+	"between its surface and what is behind it (e.g. between a cornea and the iris). This material has use_raytrace_refraction on for the ray-traced case."
+
+// pbrResult adds transmissionWarning to a tool's result when it set a
+// transmission.
+func pbrResult(out map[string]any, p pbr) map[string]any {
+	if p.Transmission != nil && *p.Transmission > 0 {
+		out["warning"] = transmissionWarning
+	}
+	return out
 }
 
 func (s *Server) registerMaterials() {
@@ -240,7 +271,7 @@ func (s *Server) registerMaterials() {
 			return nil, err
 		}
 		updated, err := s.applyPBR(ctx, req, name, in.pbr)
-		return map[string]any{"created": name, "set": updated}, err
+		return pbrResult(map[string]any{"created": name, "set": updated}, in.pbr), err
 	})
 
 	add(s, &mcp.Tool{
@@ -268,7 +299,7 @@ func (s *Server) registerMaterials() {
 		Description: "Set a material's PBR properties: colour, metallic, roughness, alpha, IOR, emission, transmission, coat, subsurface, specular.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in materialPBRIn) (any, error) {
 		updated, err := s.applyPBR(ctx, req, in.Material, in.pbr)
-		return map[string]any{"material": in.Material, "set": updated}, err
+		return pbrResult(map[string]any{"material": in.Material, "set": updated}, in.pbr), err
 	})
 }
 

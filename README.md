@@ -319,7 +319,10 @@ Klaudia's tool search, pay neither up front.
   view can keep to its own region with feathered edges, skip the backdrop, or take only pixels
   near the material's own colours, and the material's previous colour shows everywhere else);
   `bake_texture` (bake each object's Base Color, projections included, into its own UV image in
-  the rest pose, on per-object copies of its materials, so the colour moves with the rig);
+  the rest pose, on per-object copies of its materials, so the colour moves with the rig;
+  `maps: ["albedo", "normal"]` also bakes procedural bump into a Non-Color tangent-space
+  `<object>_normal.png` wired through a Normal Map node, so it survives glTF export and stops
+  aliasing in Material Preview);
   `reference_image` (measure a turnaround sheet: scale, per-view origin and region, matching
   orthographic cameras, outline width at given heights); `inflate_silhouette` (a rounded,
   closed solid from an outline polygon or an image region, for hands, ears and leaves);

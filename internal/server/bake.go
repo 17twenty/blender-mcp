@@ -18,34 +18,78 @@ import (
 // A world-space projection stays where it is while the rig moves the mesh
 // through it: posing the hill-climb character's arm slid the photo's skin
 // onto its shirt. Baked, the colour belongs to the surface.
+//
+// A normal map does the same for procedural bump: the trousers' weave of
+// Wave Textures into a Bump node aliased into moiré stripes in Material
+// Preview, and glTF export drops a Bump node entirely. Baked to a
+// tangent-space image behind a Normal Map node, it exports and filters.
 
 type bakeIn struct {
 	Objects []string `json:"objects" jsonschema:"mesh objects to bake; each gets its own copy of its materials and its own image"`
-	Dir     string   `json:"dir" jsonschema:"folder for the baked PNGs (created if missing); one <object>_albedo.png each"`
+	Dir     string   `json:"dir" jsonschema:"folder for the baked PNGs (created if missing); one <object>_albedo.png (and <object>_normal.png) each"`
+	Maps    []string `json:"maps,omitempty" jsonschema:"what to bake: albedo (Base Color) and/or normal (a tangent-space normal map of the Normal input, e.g. procedural bump, wired back through a Normal Map node). Default [albedo]"`
 	Size    int      `json:"size,omitempty" jsonschema:"image size in pixels, square (default 2048)"`
 	Margin  int      `json:"margin,omitempty" jsonschema:"pixels of padding grown past each UV island, so seams do not show (default 16)"`
 	Samples int      `json:"samples,omitempty" jsonschema:"Cycles samples for the bake (default 16; colour needs few)"`
 	Unwrap  bool     `json:"unwrap,omitempty" jsonschema:"smart-project fresh UVs even where the mesh has them (a modelled UV map may be too stretched to bake into)"`
-	Keep    bool     `json:"keep_nodes,omitempty" jsonschema:"keep the nodes that only fed Base Color (by default they are removed: the image replaces them)"`
+	Keep    bool     `json:"keep_nodes,omitempty" jsonschema:"keep the nodes that only fed the baked inputs (by default they are removed: the images replace them)"`
 }
 
 type bakedObject struct {
-	Object    string   `json:"object"`
-	Image     string   `json:"image"`
-	Path      string   `json:"path"`
-	Materials []string `json:"materials"`
-	Unwrapped bool     `json:"unwrapped,omitempty"`
-	Pruned    int      `json:"pruned_nodes"`
+	Object string `json:"object"`
+	Image  string `json:"image,omitempty"`
+	Path   string `json:"path,omitempty"`
+	// NormalImage and NormalPath are set when maps includes normal.
+	NormalImage string   `json:"normal_image,omitempty"`
+	NormalPath  string   `json:"normal_path,omitempty"`
+	Materials   []string `json:"materials"`
+	Unwrapped   bool     `json:"unwrapped,omitempty"`
+	Pruned      int      `json:"pruned_nodes"`
 }
 
-const bakeNode = "Baked Albedo"
+const (
+	bakeNode       = "Baked Albedo"
+	normalNode     = "Baked Normal"
+	normalMapNode  = "Baked Normal Map"
+	mapAlbedo      = "albedo"
+	mapNormal      = "normal"
+	bakeDefaultMap = mapAlbedo
+)
+
+// bakeMap is one image baked per object: albedo into Base Color, normal
+// through a Normal Map node into Normal.
+type bakeMap struct {
+	kind  string // albedo or normal
+	image string // "<object> Albedo"
+	path  string
+	node  string // the Image Texture node in each material copy
+}
+
+func bakeMaps(maps []string) (albedo, normal bool, err error) {
+	if len(maps) == 0 {
+		maps = []string{bakeDefaultMap}
+	}
+	for _, m := range maps {
+		switch strings.ToLower(m) {
+		case mapAlbedo:
+			albedo = true
+		case mapNormal:
+			normal = true
+		default:
+			return false, false, fmt.Errorf("maps: %q is not albedo or normal", m)
+		}
+	}
+	return albedo, normal, nil
+}
 
 func (s *Server) registerBake() {
 	add(s, &mcp.Tool{
 		Name: "blender_bake_texture",
 		Description: "Bake each object's Base Color (projections, procedural masks, any node graph) into a UV image in the rest pose, " +
 			"and rewire copies of its materials to read it, so the colour moves with the mesh when rigged or posed. " +
-			"Objects without UVs are unwrapped first. The rest of each material (roughness, bump, subsurface) is kept.",
+			"With maps [albedo, normal] it also bakes the Normal input (procedural bump, which aliases in Material Preview and glTF drops) " +
+			"into a tangent-space normal map, Non-Color, wired through a Normal Map node. " +
+			"Objects without UVs are unwrapped first. The rest of each material (roughness, subsurface, and bump unless baked) is kept.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in bakeIn) (any, error) {
 		if len(in.Objects) == 0 {
 			return nil, fmt.Errorf("objects: name at least one mesh to bake")
@@ -73,6 +117,10 @@ func (s *Server) registerBake() {
 		if size < 16 || size > 16384 {
 			return nil, fmt.Errorf("size must be 16-16384 pixels, got %d", size)
 		}
+		albedo, normal, err := bakeMaps(in.Maps)
+		if err != nil {
+			return nil, err
+		}
 
 		restore, err := s.bakeSetup(ctx, req, in.Objects, samples)
 		defer restore()
@@ -82,7 +130,7 @@ func (s *Server) registerBake() {
 		var out []bakedObject
 		for i, o := range in.Objects {
 			s.progress(ctx, req, float64(i), float64(len(in.Objects)), "baking "+o)
-			b, err := s.bakeObject(ctx, req, o, dir, size, margin, in.Unwrap, in.Keep)
+			b, err := s.bakeObject(ctx, req, o, dir, size, margin, albedo, normal, in.Unwrap, in.Keep)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", o, err)
 			}
@@ -165,7 +213,7 @@ func (s *Server) bakeSetup(ctx context.Context, req *mcp.CallToolRequest, object
 	return restore, err
 }
 
-func (s *Server) bakeObject(ctx context.Context, req *mcp.CallToolRequest, o, dir string, size, margin int, unwrap, keep bool) (bakedObject, error) {
+func (s *Server) bakeObject(ctx context.Context, req *mcp.CallToolRequest, o, dir string, size, margin int, albedo, normal, unwrap, keep bool) (bakedObject, error) {
 	b := bakedObject{Object: o}
 	obj := bridge.Obj(o)
 	res, err := s.batch(ctx, req, "", bridge.Get(obj, "type"), bridge.List(obj+".material_slots").Props(map[string]string{"material": "material.name"}))
@@ -196,10 +244,18 @@ func (s *Server) bakeObject(ctx context.Context, req *mcp.CallToolRequest, o, di
 	}
 	b.Unwrapped = len(done) > 0
 
-	// The image, then per slot a copy of the material (shared materials
-	// would otherwise all read this object's image) with a bake target.
-	b.Image = o + " Albedo"
-	b.Path = filepath.Join(dir, strings.ReplaceAll(o, " ", "_")+"_albedo.png")
+	// The images, then per slot a copy of the material (shared materials
+	// would otherwise all read this object's image) with bake targets.
+	file := filepath.Join(dir, strings.ReplaceAll(o, " ", "_"))
+	var maps []bakeMap
+	if albedo {
+		maps = append(maps, bakeMap{kind: mapAlbedo, image: o + " Albedo", path: file + "_albedo.png", node: bakeNode})
+		b.Image, b.Path = maps[len(maps)-1].image, maps[len(maps)-1].path
+	}
+	if normal {
+		maps = append(maps, bakeMap{kind: mapNormal, image: o + " Normal", path: file + "_normal.png", node: normalNode})
+		b.NormalImage, b.NormalPath = maps[len(maps)-1].image, maps[len(maps)-1].path
+	}
 	// A rerun replaces the old image rather than adding "<object> Albedo.001".
 	r0, err := s.batch(ctx, req, "", bridge.List("bpy.data.images", "name"))
 	if err != nil {
@@ -209,20 +265,23 @@ func (s *Server) bakeObject(ctx context.Context, req *mcp.CallToolRequest, o, di
 	if err != nil {
 		return b, err
 	}
-	var mk []bridge.Step
-	for _, n := range imgs {
-		if n == b.Image {
-			mk = append(mk, bridge.Call("bpy.data.images.remove", bridge.Ref(bridge.Item("bpy.data.images", n))))
+	for _, m := range maps {
+		var mk []bridge.Step
+		if slices.Contains(imgs, m.image) {
+			mk = append(mk, bridge.Call("bpy.data.images.remove", bridge.Ref(bridge.Item("bpy.data.images", m.image))))
+		}
+		k := len(mk)
+		mk = append(mk,
+			bridge.Call("bpy.data.images.new", m.image, size, size).KW(map[string]any{"alpha": false}),
+			bridge.Set(fmt.Sprintf("$%d", k), map[string]any{"filepath_raw": m.path, "file_format": "PNG"}))
+		if m.kind == mapNormal {
+			// A normal map is data: sRGB decoding would bend every normal.
+			mk = append(mk, bridge.Set(fmt.Sprintf("$%d", k), map[string]any{"colorspace_settings.name": "Non-Color"}))
+		}
+		if _, err := s.batch(ctx, req, "bake image", mk...); err != nil {
+			return b, err
 		}
 	}
-	k := len(mk)
-	mk = append(mk,
-		bridge.Call("bpy.data.images.new", b.Image, size, size).KW(map[string]any{"alpha": false}),
-		bridge.Set(fmt.Sprintf("$%d", k), map[string]any{"filepath_raw": b.Path, "file_format": "PNG"}))
-	if _, err := s.batch(ctx, req, "bake image", mk...); err != nil {
-		return b, err
-	}
-	img := bridge.Item("bpy.data.images", b.Image)
 	for i, sl := range slots {
 		if sl.Material == nil {
 			continue
@@ -270,30 +329,47 @@ func (s *Server) bakeObject(ctx context.Context, req *mcp.CallToolRequest, o, di
 		}
 		var steps []bridge.Step
 		for _, n := range existing {
-			if n == bakeNode {
+			// Only the requested maps' nodes are replaced: an earlier
+			// normal bake stays wired when a rerun bakes albedo alone.
+			if (albedo && n == bakeNode) || (normal && (n == normalNode || n == normalMapNode)) {
 				steps = append(steps, bridge.Call(tree+".nodes.remove", bridge.Ref(bridge.Item(tree+".nodes", n))))
 			}
 		}
-		k := len(steps)
-		steps = append(steps,
-			bridge.Call(tree+".nodes.new", "ShaderNodeTexImage"),
-			bridge.Set(fmt.Sprintf("$%d", k), map[string]any{"name": bakeNode, "label": bakeNode, "image": bridge.Ref(img), "location": []float64{-300, 400}}),
-			bridge.Set(tree+".nodes", map[string]any{"active": bridge.Ref(fmt.Sprintf("$%d", k))}))
+		for i, m := range maps {
+			k := len(steps)
+			steps = append(steps,
+				bridge.Call(tree+".nodes.new", "ShaderNodeTexImage"),
+				bridge.Set(fmt.Sprintf("$%d", k), map[string]any{"name": m.node, "label": m.node,
+					"image": bridge.Ref(bridge.Item("bpy.data.images", m.image)), "location": []float64{-300, 400 - 300*float64(i)}}))
+		}
 		if _, err := s.batch(ctx, req, "bake target", steps...); err != nil {
 			return b, err
 		}
 		b.Materials = append(b.Materials, copyName)
 	}
 
+	// Each map bakes into the active Image Texture node of every material,
+	// so each pass makes its own node active first. All passes run before
+	// any rewiring: the normal pass reads the procedural bump.
 	sel := selection(o, []string{o})
-	if _, err := s.batch(ctx, req, "bake",
-		bridge.Op("object.bake", map[string]any{
-			"type": "DIFFUSE", "pass_filter": bridge.Ref("{" + bridge.Py("COLOR") + "}"),
-			"margin": margin, "use_clear": true, "target": "IMAGE_TEXTURES",
-		}).Ctx(sel),
-		bridge.Call(img+".save"),
-	); err != nil {
-		return b, err
+	for _, m := range maps {
+		var steps []bridge.Step
+		for _, mat := range b.Materials {
+			tree := matPath(mat) + ".node_tree"
+			steps = append(steps, bridge.Set(tree+".nodes", map[string]any{"active": bridge.Ref(bridge.Item(tree+".nodes", m.node))}))
+		}
+		args := map[string]any{"margin": margin, "use_clear": true, "target": "IMAGE_TEXTURES"}
+		if m.kind == mapNormal {
+			args["type"], args["normal_space"] = "NORMAL", "TANGENT"
+		} else {
+			args["type"], args["pass_filter"] = "DIFFUSE", bridge.Ref("{"+bridge.Py("COLOR")+"}")
+		}
+		steps = append(steps,
+			bridge.Op("object.bake", args).Ctx(sel),
+			bridge.Call(bridge.Item("bpy.data.images", m.image)+".save"))
+		if _, err := s.batch(ctx, req, "bake "+m.kind, steps...); err != nil {
+			return b, err
+		}
 	}
 
 	for _, m := range b.Materials {
@@ -302,9 +378,28 @@ func (s *Server) bakeObject(ctx context.Context, req *mcp.CallToolRequest, o, di
 			return b, err
 		}
 		tree := matPath(m) + ".node_tree"
-		if _, err := s.batch(ctx, req, "use baked image", bridge.Call(tree+".links.new",
-			bridge.Ref(bridge.Item(tree+".nodes", bakeNode)+`.outputs["Color"]`),
-			bridge.Ref(bsdf+`.inputs["Base Color"]`))); err != nil {
+		nodes := tree + ".nodes"
+		var wire []bridge.Step
+		if albedo {
+			wire = append(wire, bridge.Call(tree+".links.new",
+				bridge.Ref(bridge.Item(nodes, bakeNode)+`.outputs["Color"]`),
+				bridge.Ref(bsdf+`.inputs["Base Color"]`)))
+		}
+		if normal {
+			// Linking into Normal replaces the Bump link; pruning below
+			// then removes the procedural chain that fed it.
+			k := len(wire)
+			wire = append(wire,
+				bridge.Call(nodes+".new", "ShaderNodeNormalMap"),
+				bridge.Set(fmt.Sprintf("$%d", k), map[string]any{"name": normalMapNode, "label": normalMapNode, "location": []float64{0, -200}}),
+				bridge.Call(tree+".links.new",
+					bridge.Ref(bridge.Item(nodes, normalNode)+`.outputs["Color"]`),
+					bridge.Ref(fmt.Sprintf(`$%d.inputs["Color"]`, k))),
+				bridge.Call(tree+".links.new",
+					bridge.Ref(fmt.Sprintf(`$%d.outputs["Normal"]`, k)),
+					bridge.Ref(bsdf+`.inputs["Normal"]`)))
+		}
+		if _, err := s.batch(ctx, req, "use baked images", wire...); err != nil {
 			return b, err
 		}
 		if !keep {

@@ -105,6 +105,7 @@ var Groups = []struct {
 		s.registerUnrig()
 		s.registerHairRig()
 		s.registerFitColliders()
+		s.registerPaintRegion()
 	}, false},
 	// Matching a model to reference images, as the T-pose build needed.
 	{"reference", func(s *Server) {

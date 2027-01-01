@@ -338,6 +338,12 @@ Klaudia's tool search, pay neither up front.
   from front/side/back views projected in world space and blended by facing, no UVs needed; each
   view can keep to its own region with feathered edges, skip the backdrop, or take only pixels
   near the material's own colours, and the material's previous colour shows everywhere else);
+  `projection_fit` (check one view before projecting it: with the same view, origin, scale and
+  region, the meshes' orthographic silhouette is rasterised in the image's pixels and compared
+  with the image's figure: IoU over the image and the region, centroid and bounding-box
+  differences in pixels and metres, a fitted `origin` and `scale` to feed back into
+  `project_texture`, and an optional red (mesh only) / blue (image only) difference PNG; keep
+  the region to the parts that should agree, e.g. without arms posed differently);
   `bake_texture` (bake each object's Base Color, projections included, into its own UV image in
   the rest pose, on per-object copies of its materials, so the colour moves with the rig;
   `maps: ["albedo", "normal"]` also bakes procedural bump into a Non-Color tangent-space

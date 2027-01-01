@@ -1141,6 +1141,14 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 		{tool: "blender_project_texture", args: map[string]any{"material": "Steel", "image": filepath.Join(dir, "blank.png"), "scale": 0.01, "views": []map[string]any{{"view": "TOP", "origin": []float64{0, 0}}}}, wantErr: "not FRONT, BACK, LEFT or RIGHT"},
 		// Bake the projected Steel onto a cube's own UV image (TestBakeTextureFollowsTheMesh checks it moves with the mesh).
 		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "BakeMe", "location": []float64{40, 0, 1}, "size": 0.5}},
+		// Projection fit (TestProjectionFitRecoversShiftAndScale checks the
+		// fit): the 0.5 m cube at x 40, z 1 is a 50x50 px square in the
+		// blank image's frame, and the blank image has no figure to fit.
+		{tool: "blender_projection_fit", args: map[string]any{"image": filepath.Join(dir, "blank.png"), "view": "FRONT", "origin": []float64{-3920, 160}, "scale": 0.01, "objects": []string{"BakeMe"}}, check: func(t *testing.T, r result) {
+			if num(r.json["mesh_pixels"]) != 2500 || !strings.Contains(r.text, "no figure") {
+				t.Errorf("want a 2500 px silhouette and no figure: %s", r.text)
+			}
+		}},
 		{tool: "blender_assign_material", args: map[string]any{"object": "BakeMe", "material": "Steel"}},
 		// unwrap: the primitive cube already has UVs, and is unwrapped afresh anyway
 		{tool: "blender_bake_texture", args: map[string]any{"objects": []string{"BakeMe"}, "dir": filepath.Join(dir, "baked"), "size": 64, "samples": 2, "unwrap": true}, check: func(t *testing.T, r result) {

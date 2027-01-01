@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -242,4 +243,146 @@ func TestProjectTextureFallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestProjectTextureExclude projects a skin-coloured photo with a dark
+// "eye" ellipse and a darker brow bar onto a cube's front. Without exclude
+// the eye shows; with exclude over the eye and the surround fill it comes
+// out skin, and every pixel clear of it matches the unexcluded render; with
+// the fallback fill the material's own blue shows there instead.
+func TestProjectTextureExclude(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	s := newSession(t, ctx)
+	dir := t.TempDir()
+	skin, eye, brow := color.NRGBA{220, 170, 140, 255}, color.NRGBA{40, 20, 20, 255}, color.NRGBA{90, 60, 40, 255}
+	blue := color.NRGBA{0, 0, 255, 255}
+	// 100x100 at 0.04 m/px: 4 m of photo over the 2 m cube, centred.
+	const cx, cy, rx, ry = 50.0, 50.0, 20.0, 12.0
+	photo := image.NewNRGBA(image.Rect(0, 0, 100, 100))
+	for y := 0; y < 100; y++ {
+		for x := 0; x < 100; x++ {
+			c := skin
+			if fx, fy := (float64(x)+0.5-cx)/rx, (float64(y)+0.5-cy)/ry; fx*fx+fy*fy < 1 {
+				c = eye
+			} else if x >= 30 && x < 70 && y >= 26 && y < 31 {
+				c = brow
+			}
+			photo.SetNRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, photo); err != nil {
+		t.Fatal(err)
+	}
+	photoPath := filepath.Join(dir, "face.png")
+	if err := os.WriteFile(photoPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range []string{"Cube", "Light", "Camera"} {
+		s.call("blender_delete_object", map[string]any{"name": o})
+	}
+	s.must("blender_create_object", map[string]any{"type": "cube", "name": "Box", "size": 2})
+	s.must("blender_create_material", map[string]any{"name": "Own", "color": []float64{0, 0, 1}})
+	s.must("blender_assign_material", map[string]any{"object": "Box", "material": "Own"})
+	s.must("blender_add_node", map[string]any{"material": "Own", "type": "ShaderNodeEmission", "name": "Glow"})
+	s.must("blender_link_nodes", map[string]any{"material": "Own", "from_node": "Glow", "from_socket": "Emission", "to_node": "Material Output", "to_socket": "Surface"})
+	s.must("blender_set", map[string]any{"path": "bpy.context.scene.view_settings", "values": map[string]any{"view_transform": "Standard", "look": "None"}})
+	s.must("blender_set_render_settings", map[string]any{"engine": "CYCLES", "samples": 4, "resolution_x": 64, "resolution_y": 64, "resolution_percentage": 100})
+	s.must("blender_create_camera", map[string]any{"name": "FrontCam", "location": []float64{0, -10, 0}, "look_at_object": "Box", "ortho_scale": 3})
+
+	project := func(name string, view map[string]any) image.Image {
+		view["view"], view["origin"] = "FRONT", []float64{cx, cy}
+		r := s.must("blender_project_texture", map[string]any{"material": "Own", "image": photoPath, "scale": 0.04, "views": []map[string]any{view}})
+		s.must("blender_link_nodes", map[string]any{"material": "Own", "from_node": r.json["output_node"], "from_socket": r.json["output_socket"], "to_node": "Glow", "to_socket": "Color"})
+		path := filepath.Join(dir, name+".png")
+		s.must("blender_render", map[string]any{"camera": "FrontCam", "path": path})
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return img
+	}
+	at := func(img image.Image, x, y int) color.NRGBA {
+		return color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+	}
+	// each render pixel on the cube's face, with its radius in the eye
+	// ellipse measured in photo pixels (render: 3 m over 64 px)
+	type px struct {
+		x, y int
+		r    float64
+	}
+	var face []px
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			wx, wz := (float64(x)+0.5-32)*3/64, (32-float64(y)-0.5)*3/64
+			if math.Abs(wx) > 0.93 || math.Abs(wz) > 0.93 {
+				continue
+			}
+			ix, iy := cx+wx/0.04, cy-wz/0.04
+			face = append(face, px{x, y, math.Hypot((ix-cx)/rx, (iy-cy)/ry)})
+		}
+	}
+	// the ellipse's core: clear of the edge by more than a render pixel
+	// (1.17 photo px) and the render filter's spread
+	const core, clear = 0.85, 1.35
+	plain := project("plain", map[string]any{})
+	inside := 0
+	for _, p := range face {
+		if p.r < core {
+			inside++
+			if got := at(plain, p.x, p.y); !closeColour(got, eye, 40) {
+				t.Fatalf("without exclude (%d, %d) is %v, want the eye %v", p.x, p.y, got, eye)
+			}
+		}
+	}
+	if inside < 50 {
+		t.Fatalf("only %d render pixels in the eye's core", inside)
+	}
+	ellipse := []map[string]any{{"ellipse": []float64{cx, cy, rx, ry}}}
+
+	t.Run("surround", func(t *testing.T) {
+		img := project("surround", map[string]any{"exclude": ellipse})
+		worstIn, worstOut := 0, 0
+		for _, p := range face {
+			got := at(img, p.x, p.y)
+			switch {
+			case p.r < core:
+				worstIn = max(worstIn, colourDist(got, skin))
+				if !closeColour(got, skin, 12) {
+					t.Errorf("excluded eye at (%d, %d) is %v, want skin %v", p.x, p.y, got, skin)
+				}
+			case p.r > clear:
+				worstOut = max(worstOut, colourDist(got, at(plain, p.x, p.y)))
+				if !closeColour(got, at(plain, p.x, p.y), 4) {
+					t.Errorf("outside the eye (%d, %d) is %v, was %v without exclude", p.x, p.y, got, at(plain, p.x, p.y))
+				}
+			}
+		}
+		t.Logf("largest channel difference: %d from skin inside the eye, %d from the plain render outside", worstIn, worstOut)
+	})
+	t.Run("fallback", func(t *testing.T) {
+		img := project("fallback", map[string]any{"exclude": ellipse, "exclude_fill": "fallback"})
+		for _, p := range face {
+			got := at(img, p.x, p.y)
+			if p.r < core && !closeColour(got, blue, 12) {
+				t.Errorf("excluded eye at (%d, %d) is %v, want the material's blue", p.x, p.y, got)
+			}
+			if p.r > clear && !closeColour(got, at(plain, p.x, p.y), 4) {
+				t.Errorf("outside the eye (%d, %d) is %v, was %v without exclude", p.x, p.y, got, at(plain, p.x, p.y))
+			}
+		}
+	})
+}
+
+func colourDist(a, b color.NRGBA) int {
+	d := 0
+	for _, c := range [][2]uint8{{a.R, b.R}, {a.G, b.G}, {a.B, b.B}} {
+		d = max(d, int(max(c[0], c[1])-min(c[0], c[1])))
+	}
+	return d
 }

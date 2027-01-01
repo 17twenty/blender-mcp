@@ -18,13 +18,23 @@ import (
 // that graph, planned in Go and sent as one batch.
 
 type projView struct {
-	View    string    `json:"view" jsonschema:"FRONT (camera at -Y), BACK (+Y), LEFT (-X) or RIGHT (+X)"`
-	Image   string    `json:"image,omitempty" jsonschema:"image for this view (default: the shared image)"`
-	Origin  []float64 `json:"origin" jsonschema:"[px, py]: pixel (y down) of the world origin in this view, e.g. between the feet; blender_reference_image returns it"`
-	Scale   float64   `json:"scale,omitempty" jsonschema:"metres per pixel for this view's image (default: the shared scale), e.g. a face close-up mixed with a turnaround"`
-	Region  []int     `json:"region,omitempty" jsonschema:"[x, y, w, h] pixels: only this part of the image belongs to the view (a turnaround's front figure); outside it the material's own colour shows"`
-	Match   *[][]int  `json:"match,omitempty" jsonschema:"this view's own match colours, replacing the call's (give [] for none: a face close-up lit differently from the turnaround)"`
-	Feather float64   `json:"feather,omitempty" jsonschema:"pixels over which the region's edges fade into the material's own colour, instead of a hard line (e.g. where a face close-up ends at the neck)"`
+	View    string        `json:"view" jsonschema:"FRONT (camera at -Y), BACK (+Y), LEFT (-X) or RIGHT (+X)"`
+	Image   string        `json:"image,omitempty" jsonschema:"image for this view (default: the shared image)"`
+	Origin  []float64     `json:"origin" jsonschema:"[px, py]: pixel (y down) of the world origin in this view, e.g. between the feet; blender_reference_image returns it"`
+	Scale   float64       `json:"scale,omitempty" jsonschema:"metres per pixel for this view's image (default: the shared scale), e.g. a face close-up mixed with a turnaround"`
+	Region  []int         `json:"region,omitempty" jsonschema:"[x, y, w, h] pixels: only this part of the image belongs to the view (a turnaround's front figure); outside it the material's own colour shows"`
+	Match   *[][]int      `json:"match,omitempty" jsonschema:"this view's own match colours, replacing the call's (give [] for none: a face close-up lit differently from the turnaround)"`
+	Feather float64       `json:"feather,omitempty" jsonschema:"pixels over which the region's edges fade into the material's own colour, instead of a hard line (e.g. where a face close-up ends at the neck)"`
+	Exclude []projExclude `json:"exclude,omitempty" jsonschema:"areas of this view's image (pixels, y down) it must not project, e.g. a photo's eye openings and lash lines that would paint rims on the model's lids"`
+	// ExcludeFill: what shows inside an exclude area.
+	ExcludeFill string `json:"exclude_fill,omitempty" jsonschema:"what shows in the exclude areas: surround (default) fills each from the photo just outside its edge, sampling the image at the point pushed out along the ray from the area's centre (the reference image is untouched); fallback shows the material's previous colour, as outside a region"`
+}
+
+// projExclude is one area a view leaves out: an ellipse or a rectangle.
+type projExclude struct {
+	Ellipse []float64 `json:"ellipse,omitempty" jsonschema:"[cx, cy, rx, ry] pixels: centre and semi-axes"`
+	Rect    []float64 `json:"rect,omitempty" jsonschema:"[x, y, w, h] pixels"`
+	Feather float64   `json:"feather,omitempty" jsonschema:"pixels outside the area's edge over which the view fades back in (measured along the shorter semi-axis)"`
 }
 
 type projectIn struct {
@@ -171,26 +181,57 @@ func projectGraph(in projectIn, sizes map[string]image.Point) (nodes []projNode,
 			"Scale":    []float64{ax.sign / (sc * w), 1 / (sc * h), 1},
 			"Location": []float64{v.Origin[0] / w, 1 - v.Origin[1]/h, 0},
 		}, nil)
-		node(title, "ShaderNodeTexImage", nil, map[string]any{
+		texProps := map[string]any{
 			"image": bridge.Ref("bpy.data.images.load(" + bridge.Py(absPath(img)) + ", check_existing=True)"),
 			// CLIP, not EXTEND: past the image's edge Alpha is 0 and the
 			// fallback shows. EXTEND smeared the last row of a face
 			// close-up down the neck in long streaks.
 			"extension":     "CLIP",
 			"interpolation": "Cubic",
-		})
+		}
+		node(title, "ShaderNodeTexImage", nil, texProps)
 		link("Position", ax.axis, title+" UV", "X")
 		link("Position", "Z", title+" UV", "Y")
 		link(title+" UV", "Vector", title+" Map", "Vector")
 		link(title+" Map", "Vector", title, "Vector")
-		// coverage: 1 where this view has subject to project, 0 off the
-		// image, outside its region, or on the backdrop
-		cov := title
-		covOut := "Alpha"
 		multiply := func(n, a, aOut, b, bOut string) {
 			node(n, "ShaderNodeMath", nil, map[string]any{"operation": "MULTIPLY"})
 			link(a, aOut, n, "0")
 			link(b, bOut, n, "1")
+		}
+		// the view's colour and alpha: the image, or with exclude areas
+		// filled from their surround
+		col, colOut, alpha, alphaOut := title, "Color", title, "Alpha"
+		var keep, keepOut string // with fallback fill: 0 inside exclude areas
+		if len(v.Exclude) > 0 {
+			ex, err := excludeGraph(v, title, w, h, node, link)
+			if err != nil {
+				return nil, nil, "", fmt.Errorf("view %s: %w", name, err)
+			}
+			if ex.fill == "surround" {
+				node(title+" Fill", "ShaderNodeTexImage", nil, texProps)
+				link(ex.uv, "Vector", title+" Fill", "Vector")
+				node(title+" Excluded", "ShaderNodeMix", nil, map[string]any{"data_type": "RGBA"})
+				link(ex.mask, ex.maskOut, title+" Excluded", mixFac)
+				link(title, "Color", title+" Excluded", mixA)
+				link(title+" Fill", "Color", title+" Excluded", mixB)
+				node(title+" Fill Alpha", "ShaderNodeMath", nil, map[string]any{"operation": "MINIMUM"})
+				link(title, "Alpha", title+" Fill Alpha", "0")
+				link(title+" Fill", "Alpha", title+" Fill Alpha", "1")
+				col, colOut, alpha, alphaOut = title+" Excluded", mixResult, title+" Fill Alpha", "Value"
+			} else {
+				node(title+" Kept", "ShaderNodeMath", map[string]any{"0": 1.0}, map[string]any{"operation": "SUBTRACT"})
+				link(ex.mask, ex.maskOut, title+" Kept", "1")
+				keep, keepOut = title+" Kept", "Value"
+			}
+		}
+		// coverage: 1 where this view has subject to project, 0 off the
+		// image, outside its region, in a fallback exclude area, or on the
+		// backdrop
+		cov, covOut := alpha, alphaOut
+		if keep != "" {
+			multiply(title+" Cov Exclude", cov, covOut, keep, keepOut)
+			cov, covOut = title+" Cov Exclude", "Value"
 		}
 		if len(v.Region) != 0 {
 			if len(v.Region) != 4 || v.Region[2] <= 0 || v.Region[3] <= 0 {
@@ -237,7 +278,7 @@ func projectGraph(in projectIn, sizes map[string]image.Point) (nodes []projNode,
 		if len(in.Background) == 3 || len(match) > 0 {
 			// Compare in display (sRGB-like) values, as colours are picked.
 			node(title+" Display", "ShaderNodeGamma", map[string]any{"Gamma": 1 / 2.2}, nil)
-			link(title, "Color", title+" Display", "Color")
+			link(col, colOut, title+" Display", "Color")
 		}
 		if len(match) > 0 {
 			var hit, hitOut string
@@ -274,7 +315,7 @@ func projectGraph(in projectIn, sizes map[string]image.Point) (nodes []projNode,
 		node(title+" Masked", "ShaderNodeMix", nil, map[string]any{"data_type": "RGBA"})
 		link(cov, covOut, title+" Masked", mixFac)
 		link("Fallback", mixResult, title+" Masked", mixA)
-		link(title, "Color", title+" Masked", mixB)
+		link(col, colOut, title+" Masked", mixB)
 		tex[name] = title + " Masked"
 	}
 
@@ -328,7 +369,8 @@ func (s *Server) registerProject() {
 		Name: "blender_project_texture",
 		Description: "Paint a material from front/side/back reference views, projected in world space and blended by which way each surface faces; no UVs needed. " +
 			"Drives the Principled Base Color; where a view has nothing to project (off its image or region, or on the background colour), the material's previous colour shows. " +
-			"Views can carry their own image and scale, e.g. a face close-up with a turnaround. Rerunning replaces only this tool's nodes. Output node \"Proj Result\", socket 2.",
+			"Views can carry their own image and scale, e.g. a face close-up with a turnaround. " +
+			"A view's exclude areas (ellipses or rects in its image pixels, e.g. a photo's eye openings) project nothing: by default they are filled from the photo just outside their edge, or with exclude_fill fallback the previous colour shows; the image file is not edited. Rerunning replaces only this tool's nodes. Output node \"Proj Result\", socket 2.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in projectIn) (any, error) {
 		if in.Material == "" {
 			return nil, fmt.Errorf("material is required: create it with blender_create_material")
@@ -467,6 +509,101 @@ func (s *Server) projectFallback(ctx context.Context, req *mcp.CallToolRequest, 
 	}
 	// An older projection without a Fallback node: keep its plain colour.
 	return fallbackSource{colour: []float64{0.8, 0.8, 0.8, 1}}, nil
+}
+
+type excluded struct {
+	fill          string
+	mask, maskOut string // 1 inside the areas, ramping to 0 over their feather
+	uv            string // surround: the image coordinate pushed out of every area
+}
+
+// excludeGraph plans a view's exclude areas on its image coordinate (the
+// output of "<title> Map"). Each area normalises the offset from its centre
+// by its semi-axes, so its edge is radius 1: Euclidean for an ellipse, the
+// larger axis for a rectangle. For the surround fill, a point inside radius
+// s (the edge plus feather plus 2 px, clear of the Cubic filter's reach into
+// the area) is scaled out along the ray from the centre to radius s, so it
+// samples the photo just outside the area; points beyond s are unchanged.
+// Areas chain, so a point pushed from one into another is pushed again.
+func excludeGraph(v projView, title string, w, h float64, node func(name, typ string, inputs, props map[string]any), link func(from, o, to, i string)) (excluded, error) {
+	ex := excluded{fill: strings.ToLower(v.ExcludeFill), uv: title + " Map"}
+	if ex.fill == "" {
+		ex.fill = "surround"
+	}
+	if ex.fill != "surround" && ex.fill != "fallback" {
+		return ex, fmt.Errorf("exclude_fill is surround or fallback, got %q", v.ExcludeFill)
+	}
+	for k, e := range v.Exclude {
+		var cx, cy, rx, ry float64
+		rect := false
+		switch {
+		case len(e.Ellipse) == 4 && e.Rect == nil:
+			cx, cy, rx, ry = e.Ellipse[0], e.Ellipse[1], e.Ellipse[2], e.Ellipse[3]
+		case len(e.Rect) == 4 && e.Ellipse == nil:
+			rect = true
+			cx, cy, rx, ry = e.Rect[0]+e.Rect[2]/2, e.Rect[1]+e.Rect[3]/2, e.Rect[2]/2, e.Rect[3]/2
+		default:
+			return ex, fmt.Errorf("exclude %d: give one of ellipse [cx, cy, rx, ry] or rect [x, y, w, h]", k)
+		}
+		if rx <= 0 || ry <= 0 {
+			return ex, fmt.Errorf("exclude %d: size must be positive", k)
+		}
+		if e.Feather < 0 {
+			return ex, fmt.Errorf("exclude %d: feather must be 0 or more pixels, got %g", k, e.Feather)
+		}
+		short := min(rx, ry)
+		f := e.Feather / short
+		// the centre, nudged a millionth so the exact centre has a ray too
+		c := []float64{cx/w - 1e-6, 1 - cy/h, 0}
+		p := fmt.Sprintf("%s Exclude %d", title, k)
+		node(p+" Offset", "ShaderNodeVectorMath", map[string]any{"1": c}, map[string]any{"operation": "SUBTRACT"})
+		link(ex.uv, "Vector", p+" Offset", "0")
+		node(p+" Norm", "ShaderNodeVectorMath", map[string]any{"1": []float64{w / rx, h / ry, 0}}, map[string]any{"operation": "MULTIPLY"})
+		link(p+" Offset", "Vector", p+" Norm", "0")
+		if rect {
+			node(p+" Abs", "ShaderNodeVectorMath", nil, map[string]any{"operation": "ABSOLUTE"})
+			node(p+" Axes", "ShaderNodeSeparateXYZ", nil, nil)
+			node(p+" Radius", "ShaderNodeMath", nil, map[string]any{"operation": "MAXIMUM"})
+			link(p+" Norm", "Vector", p+" Abs", "0")
+			link(p+" Abs", "Vector", p+" Axes", "Vector")
+			link(p+" Axes", "X", p+" Radius", "0")
+			link(p+" Axes", "Y", p+" Radius", "1")
+		} else {
+			node(p+" Radius", "ShaderNodeVectorMath", nil, map[string]any{"operation": "LENGTH"})
+			link(p+" Norm", "Vector", p+" Radius", "0")
+		}
+		mask, maskOut := p+" Inside", "Value"
+		if f > 0 {
+			node(mask, "ShaderNodeMapRange", map[string]any{"From Min": 1.0, "From Max": 1 + f, "To Min": 1.0, "To Max": 0.0}, nil)
+			maskOut = "Result"
+		} else {
+			node(mask, "ShaderNodeMath", map[string]any{"1": 1.0}, map[string]any{"operation": "LESS_THAN"})
+		}
+		link(p+" Radius", "Value", mask, "0")
+		if ex.mask == "" {
+			ex.mask, ex.maskOut = mask, maskOut
+		} else {
+			node(p+" Any", "ShaderNodeMath", nil, map[string]any{"operation": "MAXIMUM"})
+			link(ex.mask, ex.maskOut, p+" Any", "0")
+			link(mask, maskOut, p+" Any", "1")
+			ex.mask, ex.maskOut = p+" Any", "Value"
+		}
+		if ex.fill != "surround" {
+			continue
+		}
+		s := 1 + f + 2/short
+		node(p+" Push", "ShaderNodeMath", map[string]any{"0": s}, map[string]any{"operation": "DIVIDE"})
+		link(p+" Radius", "Value", p+" Push", "1")
+		node(p+" Out", "ShaderNodeMath", map[string]any{"1": 1.0}, map[string]any{"operation": "MAXIMUM"})
+		link(p+" Push", "Value", p+" Out", "0")
+		node(p+" Scaled", "ShaderNodeVectorMath", nil, map[string]any{"operation": "SCALE"})
+		link(p+" Offset", "Vector", p+" Scaled", "0")
+		link(p+" Out", "Value", p+" Scaled", "Scale")
+		node(p+" UV", "ShaderNodeVectorMath", map[string]any{"1": c}, map[string]any{"operation": "ADD"})
+		link(p+" Scaled", "Vector", p+" UV", "0")
+		ex.uv = p + " UV"
+	}
+	return ex, nil
 }
 
 func viewImages(vs []projView) []string {

@@ -71,7 +71,7 @@ func worldNormals(inv [4][4]float64, n32 []float32) []float64 {
 func (s *Server) registerSoftDeform() {
 	add(s, &mcp.Tool{
 		Name: "blender_soft_deform",
-		Description: "Reshape a mesh like proportional editing: move (offset), scale or smooth the vertices inside a soft spherical or ellipsoidal region, " +
+		Description: "Reshape a mesh like proportional editing: move (offset), scale, rotate (about a pivot, by the angle x each vertex's falloff weight) or smooth the vertices inside a soft spherical or ellipsoidal region, " +
 			"with a falloff to its edge; mirror_x applies the same edit on both sides. Use it to sculpt existing geometry, " +
 			"e.g. round a face (widen the cheeks, shorten the chin, narrow the nose) instead of rebuilding the mesh, " +
 			"or smooth away a hard step or crease (where a forearm meets a hand) while keeping the limb's girth. Vertices outside every region are left exactly as they were. " +

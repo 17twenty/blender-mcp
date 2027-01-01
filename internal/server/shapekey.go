@@ -111,8 +111,9 @@ func (s *Server) registerShapeKey() {
 		Name: "blender_shape_key",
 		Description: "Create, set, keyframe, list or remove a mesh's shape keys (blend shapes): blinks, squints, smiles, an open mouth, pose correctives. " +
 			"op create adds a key (and the Basis first if the mesh has none) from the current Basis, reshaped by soft_deform-style ops " +
-			"(world-space center, radius/radii, falloff, offset, scale, smooth, mirror_x), or from a same-topology from_object; " +
-			"e.g. a blink is the upper-lid vertices moved down 4 mm with a SMOOTH falloff. The edit goes into the new key only, never into Basis. " +
+			"(world-space center, radius/radii, falloff, offset, scale, rotate with pivot, smooth, mirror_x), or from a same-topology from_object; " +
+			"e.g. a blink is the upper lid rotated down about the eyeball's centre (rotate {axis: [1, 0, 0], angle: 40}, pivot: the eye's centre, SMOOTH falloff), " +
+			"so it slides over the eyeball instead of cutting into it as a straight offset would; a jaw opens about its hinge the same way. The edit goes into the new key only, never into Basis. " +
 			"op set changes value, slider_min/max, mute, relative_key or vertex_group; op keyframe keys the value over frames (on the mesh's shape-key datablock, " +
 			"which blender_animate cannot reach); op list gives every key's value and settings; op remove deletes a key. " +
 			"Keys are applied before modifiers, so an armature-skinned mesh still follows its rig. One Ctrl-Z undoes the call.",

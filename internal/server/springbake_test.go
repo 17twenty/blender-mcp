@@ -206,6 +206,35 @@ func TestSpringBake(t *testing.T) {
 		}
 	})
 
+	t.Run("collider keeps whole bones out", func(t *testing.T) {
+		// G24: a sphere riding on base between the joints at z -0.25 and
+		// -0.5 (both 0.128 m from its centre), so only bone c1 crosses it.
+		center := [3]float64{0.03, 0, -0.375}
+		const radius = 0.1
+		r := s.must("blender_spring_bake", map[string]any{
+			"armature": "Rig", "bones": []string{"c0"},
+			"colliders": []map[string]any{{"bone": "base", "center": center[:], "radii": []float64{radius, radius, radius}}},
+		})
+		t.Log(r.text)
+		if un, _ := r.json["collider_unresolved"].([]any); len(un) != 0 {
+			t.Errorf("collider_unresolved %v", un)
+		}
+		smp := springSamples(t, s)
+		checkLengths(t, smp)
+		closest := math.Inf(1)
+		for f, sm := range smp {
+			c := vec3{center[0] + sm.base[0], center[1], center[2]}
+			for i := 1; i < len(sm.joints); i++ {
+				d := segDist(vec3(sm.joints[i-1]), vec3(sm.joints[i]), c)
+				closest = math.Min(closest, d)
+				if d < radius-1e-3 {
+					t.Errorf("frame %d: bone c%d passes %.4f m from the collider centre, inside radius %.2f", f+1, i-1, d, radius)
+				}
+			}
+		}
+		t.Logf("closest baked bone segment %.5f m from the collider centre (radius %.2f, margin 0.005)", closest, radius)
+	})
+
 	t.Run("rerun replaces keys", func(t *testing.T) {
 		args := map[string]any{"armature": "Rig", "bones": []string{"c0"}, "frame_start": 1, "frame_end": 30}
 		s.must("blender_spring_bake", args)

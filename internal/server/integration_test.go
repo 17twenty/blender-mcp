@@ -1186,13 +1186,13 @@ for o in (bpy.data.objects["HairRigGroom"], bpy.data.objects["HairRigTop"]):
 		}},
 		{tool: "blender_set_frame", args: map[string]any{"current": 1}},
 		// blender_spring_bake: a still, horizontal two-bone tail droops
-		// under gravity during the preroll (about 0.12 m at the default
-		// stiffness) and is keyed drooping.
+		// under gravity during the preroll at a soft stiffness (the
+		// default holds it within about 2 cm) and is keyed drooping.
 		{tool: "blender_create_armature", args: map[string]any{"name": "TailRig", "location": []float64{-15, 5, 3}, "bones": []map[string]any{
 			{"name": "tail0", "head": []float64{0, 0, 0}, "tail": []float64{0.3, 0, 0}},
 			{"name": "tail1", "head": []float64{0.3, 0, 0}, "tail": []float64{0.6, 0, 0}, "parent": "tail0", "connected": true},
 		}}},
-		{tool: "blender_spring_bake", args: map[string]any{"armature": "TailRig", "bones": []string{"tail0"}, "frame_start": 1, "frame_end": 3}, check: func(t *testing.T, r result) {
+		{tool: "blender_spring_bake", args: map[string]any{"armature": "TailRig", "bones": []string{"tail0"}, "frame_start": 1, "frame_end": 3, "stiffness": 0.1}, check: func(t *testing.T, r result) {
 			keyed, _ := r.json["bones_keyed"].([]any)
 			chains, _ := r.json["chains"].([]any)
 			if r.json["frames_baked"] != float64(3) || len(keyed) != 2 || len(chains) != 1 {

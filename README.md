@@ -351,11 +351,14 @@ Klaudia's tool search, pay neither up front.
   the meshes' Armature modifier for this armature first (other bones, prefixes and groups are
   left) and reporting what went; drive the chains with keys or a spring bake), `spring_bake` (secondary motion for bone chains such as hair and tails:
   simulates each chain root and its descendants following the animation under gravity, with
-  `stiffness` (default 0.1), `damping` (default 0.25: a swing settles to within 5% of the chain
-  length about 0.8 s after the motion stops at 24 fps), `drag`, `max_angle`, a settling
-  `preroll` and ellipsoid `colliders` riding on animated bones; keys quaternion rotations over
-  the frame range, replacing the chain's earlier keys on a rerun, and reports each chain's
-  `max_tip_lag` and any joint left more than 0.5 mm inside a collider), `fit_colliders`
+  `stiffness` (default 0.7: a joint under gravity sits (9.81/fps²)·(1−s)/s off its animated
+  shape at any `substeps`, 7 mm at 24 fps, so groomed hair holds its shape yet still lags and
+  overshoots on fast moves; 1 follows rigidly), `damping` (default 0.25: a swing settles to within
+  5% of the chain length about 0.8 s after the motion stops at 24 fps), `drag`, `max_angle`, a
+  settling `preroll` (critically damped) and ellipsoid `colliders` riding on animated bones that
+  every bone clears along its whole length by `margin` (default 0.005 m); keys quaternion
+  rotations over the frame range, replacing the chain's earlier keys on a rerun, and reports each
+  chain's `max_tip_lag` and any bone left more than 0.5 mm inside a collider), `fit_colliders`
   (ellipsoid colliders fitted to the body instead of typed in: for one or more meshes (body,
   shirt, trousers) skinned or bone-parented to `armature`, groups each bone's rest-pose world
   vertices (weight at least `min_weight`, default 0.5, or only the strongest bone with

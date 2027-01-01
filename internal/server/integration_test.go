@@ -992,6 +992,20 @@ for o in (bpy.data.objects["HairRigGroom"], bpy.data.objects["HairRigTop"]):
 				t.Errorf("groups = %v, want upper and lower", g)
 			}
 		}},
+		// blender_fit_colliders: one rest-pose ellipsoid per limb bone,
+		// centred near its midpoint (x 15, z 1 and 3).
+		{tool: "blender_fit_colliders", args: map[string]any{"mesh": "Limb", "armature": "LimbRig"}, check: func(t *testing.T, r result) {
+			cs, _ := r.json["colliders"].([]any)
+			if len(cs) != 2 {
+				t.Fatalf("want two colliders: %s", r.text)
+			}
+			for i, z := range []float64{1, 3} {
+				c, _ := cs[i].(map[string]any)
+				if ctr := vec(c["center"]); len(ctr) != 3 || math.Abs(ctr[0]-15) > 0.05 || math.Abs(ctr[2]-z) > 0.3 {
+					t.Errorf("collider %d = %v, want centred near (15, 0, %g)", i, c, z)
+				}
+			}
+		}},
 		{tool: "blender_pose_bone", args: map[string]any{"armature": "LimbRig", "bone": "lower", "rotation": []float64{70, 0, 0}}},
 		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["Limb"]`, "props": []string{"=list(_o.evaluated_get(bpy.context.evaluated_depsgraph_get()).dimensions)"}}, check: func(t *testing.T, r result) {
 			// Straight, it is 0.3 deep in Y; bent 70° at the elbow, the

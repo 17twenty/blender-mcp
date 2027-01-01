@@ -47,7 +47,7 @@ Thanks to the original for the idea.
 | several agent sessions  | -                                   | any number of clients at once                            |
 | no Blender open         | fails                               | starts a headless Blender itself                         |
 | seeing the scene        | -                                   | viewport capture and renders as images (≤ 2000 px)       |
-| tools                   | 21                                  | 97, in groups you can switch on and off, plus 2 opt-in Poly Haven tools |
+| tools                   | 21                                  | 98, in groups you can switch on and off, plus 2 opt-in Poly Haven tools |
 | undo                    | -                                   | each tool call is one Ctrl-Z in the GUI                  |
 | install                 | copy a file, enable by hand         | `blender-mcp install`                                    |
 | glTF export on Blender 4.2+ | fails (`export_colors` was removed) | works                                                |
@@ -351,7 +351,17 @@ Klaudia's tool search, pay neither up front.
   length about 0.8 s after the motion stops at 24 fps), `drag`, `max_angle`, a settling
   `preroll` and ellipsoid `colliders` riding on animated bones; keys quaternion rotations over
   the frame range, replacing the chain's earlier keys on a rerun, and reports each chain's
-  `max_tip_lag` and any joint left more than 0.5 mm inside a collider)
+  `max_tip_lag` and any joint left more than 0.5 mm inside a collider), `fit_colliders`
+  (ellipsoid colliders fitted to the body instead of typed in: for one or more meshes (body,
+  shirt, trousers) skinned or bone-parented to `armature`, groups each bone's rest-pose world
+  vertices (weight at least `min_weight`, default 0.5, or only the strongest bone with
+  `max_weight_only`; a bone-parented part goes wholly to its `parent_bone`), splits a bone
+  into `per_bone` (1-3) lengths, and fits each group the least-volume ellipsoid centred on its
+  bounding box that holds `coverage` (default 0.95) of it, plus `margin` (default 5 mm) on each
+  radius; the ellipsoids are world-axis-aligned, as the consumers take them, so a diagonal bone
+  gets a rounder one; returns `colliders` [{bone, center, radii}] to pass verbatim to
+  `spring_bake`, `hair_colliders` (the same without bone) for `hair_strands`, and each fit's
+  vertex count and fraction inside)
 - **Godot & I/O**: `export_gltf` (whole scene, or just the `objects` named; textures embedded),
   `export_selected_gltf`, `set_godot_custom_properties`,
   `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import` (`target_size` scales an asset to metres)

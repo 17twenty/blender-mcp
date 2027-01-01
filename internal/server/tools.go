@@ -98,6 +98,7 @@ var Groups = []struct {
 	{"reference", func(s *Server) {
 		s.registerCompare()
 		s.registerProject()
+		s.registerBake()
 		s.registerReference()
 		s.registerInflate()
 		s.registerMeasure()

@@ -315,7 +315,11 @@ Klaudia's tool search, pay neither up front.
 - **Reference**: `compare_to_reference` (render from a camera and score it against a region of a
   reference image: outline overlap, colour error, which way to move, and a red/blue difference
   image) for iterating a model towards a turnaround sheet; `project_texture` (paint a material
-  from front/side/back views projected in world space and blended by facing, no UVs needed);
+  from front/side/back views projected in world space and blended by facing, no UVs needed; each
+  view can keep to its own region with feathered edges, skip the backdrop, or take only pixels
+  near the material's own colours, and the material's previous colour shows everywhere else);
+  `bake_texture` (bake each object's Base Color, projections included, into its own UV image in
+  the rest pose, on per-object copies of its materials, so the colour moves with the rig);
   `reference_image` (measure a turnaround sheet: scale, per-view origin and region, matching
   orthographic cameras, outline width at given heights); `inflate_silhouette` (a rounded,
   closed solid from an outline polygon or an image region, for hands, ears and leaves);

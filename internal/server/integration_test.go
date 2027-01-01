@@ -999,6 +999,19 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 			}
 		}},
 		{tool: "blender_project_texture", args: map[string]any{"material": "Steel", "image": filepath.Join(dir, "blank.png"), "scale": 0.01, "views": []map[string]any{{"view": "TOP", "origin": []float64{0, 0}}}}, wantErr: "not FRONT, BACK, LEFT or RIGHT"},
+		// Bake the projected Steel onto a cube's own UV image (TestBakeTextureFollowsTheMesh checks it moves with the mesh).
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "BakeMe", "location": []float64{40, 0, 1}, "size": 0.5}},
+		{tool: "blender_assign_material", args: map[string]any{"object": "BakeMe", "material": "Steel"}},
+		{tool: "blender_bake_texture", args: map[string]any{"objects": []string{"BakeMe"}, "dir": filepath.Join(dir, "baked"), "size": 64, "samples": 2}, check: func(t *testing.T, r result) {
+			if !strings.Contains(r.text, `"BakeMe Steel"`) {
+				t.Errorf("want the material copied per object: %s", r.text)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "baked", "BakeMe_albedo.png")); err != nil {
+				t.Errorf("baked image: %v", err)
+			}
+		}},
+		{tool: "blender_bake_texture", args: map[string]any{"objects": []string{"BakeMe"}}, wantErr: `missing properties: ["dir"]`},
+		{tool: "blender_delete_object", args: map[string]any{"name": "BakeMe"}},
 		{tool: "blender_project_texture", args: map[string]any{"material": "Nope", "image": filepath.Join(dir, "blank.png"), "scale": 0.01, "views": []map[string]any{{"view": "FRONT", "origin": []float64{0, 0}}}}, wantErr: "Nope"},
 		// Reference image: cameras and the round trip are checked in
 		// TestReferenceImageRoundTrip on a clean scene; here, the numbers.

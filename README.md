@@ -345,7 +345,13 @@ Klaudia's tool search, pay neither up front.
   strands into `chains` of `bones_per_chain` bones named `<prefix>_<chain>_<segment>` off
   `parent_bone`, and weights the hair to them, fully on the head below `root_weight` and blended
   between the two nearest chains, so the rest pose is unchanged; drive the chains with keys or a
-  spring bake)
+  spring bake), `spring_bake` (secondary motion for bone chains such as hair and tails:
+  simulates each chain root and its descendants following the animation under gravity, with
+  `stiffness` (default 0.1), `damping` (default 0.25: a swing settles to within 5% of the chain
+  length about 0.8 s after the motion stops at 24 fps), `drag`, `max_angle`, a settling
+  `preroll` and ellipsoid `colliders` riding on animated bones; keys quaternion rotations over
+  the frame range, replacing the chain's earlier keys on a rerun, and reports each chain's
+  `max_tip_lag` and any joint left more than 0.5 mm inside a collider)
 - **Godot & I/O**: `export_gltf` (whole scene, or just the `objects` named; textures embedded),
   `export_selected_gltf`, `set_godot_custom_properties`,
   `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import` (`target_size` scales an asset to metres)

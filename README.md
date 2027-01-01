@@ -285,8 +285,11 @@ Klaudia's tool search, pay neither up front.
   `loft` (skin cross-sections into torsos, limbs and hulls; superellipse or point rings),
   `hair_strands` (grow a mesh groom of tapered ribbon strands on a skull ellipsoid: hairline,
   parting, gravity, clumping, frizz and body colliders, a hemline cut and part cover, with
-  root-to-tip attributes and a HairUV map for shading), `soft_deform` (proportional edits: move or
-  scale the vertices in a soft region, mirrored if asked, to sculpt existing geometry)
+  root-to-tip attributes and a HairUV map for shading), `soft_deform` (proportional edits: move,
+  scale or smooth the vertices in a soft region, mirrored if asked, to sculpt existing geometry;
+  `smooth` (0-1, with `iterations`, default 20) evens out the curvature by default, so a hard step
+  such as a wrist turns into a ramp without thinning the limb, or `smooth_method: LAPLACIAN`
+  averages positions, which also shrinks; vertices outside every region are left untouched)
 - **Modifiers**: `add_modifier`, `set_modifier`, `get_modifier`, `apply_modifier`, `remove_modifier`
 - **Materials**: `create_material`, `assign_material`, `set_material_color`,
   `set_material_pbr`, `list_materials`, `add_texture` (colour, roughness, metallic, normal or

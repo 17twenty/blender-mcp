@@ -18,7 +18,7 @@ func grid() []float64 {
 
 func TestOffsetFalloff(t *testing.T) {
 	co := grid()
-	moved, most, err := Apply(co, []Op{{Center: [3]float64{0, 0, 0}, Radius: 0.05, Offset: [3]float64{0, -0.01, 0}}})
+	moved, most, err := Apply(co, nil, []Op{{Center: [3]float64{0, 0, 0}, Radius: 0.05, Offset: [3]float64{0, -0.01, 0}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestScaleAndMirror(t *testing.T) {
 	co := grid()
 	idx := func(x, z int) int { return ((x+10)*21 + (z + 10)) * 3 }
 	// narrow a region centred at x = 0.05, mirrored: both sides pull in toward their centres
-	_, _, err := Apply(co, []Op{{Center: [3]float64{0.05, 0, 0}, Radii: [3]float64{0.04, 1, 0.04}, Scale: [3]float64{0.5, 1, 1}, Falloff: "CONSTANT", MirrorX: true}})
+	_, _, err := Apply(co, nil, []Op{{Center: [3]float64{0.05, 0, 0}, Radii: [3]float64{0.04, 1, 0.04}, Scale: [3]float64{0.5, 1, 1}, Falloff: "CONSTANT", MirrorX: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestScaleAndMirror(t *testing.T) {
 
 func TestErrors(t *testing.T) {
 	for _, op := range []Op{{Center: [3]float64{}, Radius: 0}, {Center: [3]float64{}, Radius: 1, Falloff: "BOUNCY"}} {
-		if _, _, err := Apply(grid(), []Op{op}); err == nil || !strings.ContainsAny(err.Error(), "rf") {
+		if _, _, err := Apply(grid(), nil, []Op{op}); err == nil || !strings.ContainsAny(err.Error(), "rf") {
 			t.Errorf("%+v: want an error, got %v", op, err)
 		}
 	}

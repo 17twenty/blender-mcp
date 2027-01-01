@@ -51,6 +51,29 @@ Thanks to the original for the idea.
 | undo                    | -                                   | each tool call is one Ctrl-Z in the GUI                  |
 | install                 | copy a file, enable by hand         | `blender-mcp install`                                    |
 
+### Compared with Blender's own MCP server
+
+Blender Lab publishes an [official MCP server](https://www.blender.org/lab/mcp-server/).
+It describes itself as a lightweight, natural language interface to Blender's
+Python API, for getting at the documentation and for exploring and
+understanding complex setups. This one is for building: modelling, rigging,
+checking and exporting assets.
+
+| | Blender Lab (as documented, January 2027) | this |
+|---|---|---|
+| How the agent makes changes | writes Python, which runs in Blender | 78 tools, most for a specific job; `execute_python` covers the rest |
+| Its documented examples | analysing a scene, finding and fixing problems, renaming data-blocks, documenting node setups | [building a lamp from nothing, and reworking an asset](#blender-mcp) |
+| Guards | none on generated code; its docs recommend a virtual machine, or a system without sensitive data | a [token](#security) on the connection; raw Python can be switched off; a read-only mode |
+| Install | an add-on, plus an `.mcpb` bundle or a source install | one binary, then `blender-mcp install` |
+| Blender | 5.1 or newer | 5.3 or newer |
+
+Raw Python can do nearly anything Blender can, so this isn't about what is
+possible. Dedicated tools save the agent from writing a script for each step,
+and they still work with raw Python switched off. With it on, which is the
+default, this server runs generated code too, so the same care applies. To
+question, document or script a scene with something from the Blender project
+itself, use theirs.
+
 ### Why there is still some Python
 
 Blender's API (`bpy`) exists only inside Blender's embedded Python

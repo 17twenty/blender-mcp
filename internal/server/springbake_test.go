@@ -293,3 +293,40 @@ _result = q`})
 		}
 	})
 }
+
+// G34: springPoseAt carries each sim bone's animated world rotation, with
+// its scale taken out, for the rest-equilibrium term, and lerpPose
+// interpolates it along the short arc.
+func TestSpringPoseRotations(t *testing.T) {
+	mat := func(q quat, s float64, at vec3) mat4 {
+		var m mat4
+		for c := 0; c < 3; c++ {
+			var e vec3
+			e[c] = s
+			v := q.rot(e)
+			m[c*4], m[c*4+1], m[c*4+2] = v[0], v[1], v[2]
+		}
+		m[12], m[13], m[14], m[15] = at[0], at[1], at[2], 1
+		return m
+	}
+	a := quat{math.Cos(0.3), math.Sin(0.3), 0, 0}
+	b := quat{math.Cos(0.6), 0, 0, math.Sin(0.6)}
+	world := mat(quatIdentity, 1, vec3{1, 2, 3})
+	bones := []springBone{{idx: 0, parent: -1, name: "a", leaf: true}}
+	pa := springPoseAt(springFrame{world: world, pose: []mat4{mat(a, 2.5, vec3{})}}, bones, []float64{0.1}, nil)
+	pb := springPoseAt(springFrame{world: world, pose: []mat4{mat(b, 2.5, vec3{})}}, bones, []float64{0.1}, nil)
+	for _, c := range []struct {
+		got, want quat
+	}{{pa.rot[0], a}, {pb.rot[0], b}} {
+		if d := c.got.rot(vec3{0.3, 0.5, 0.7}).sub(c.want.rot(vec3{0.3, 0.5, 0.7})).len(); d > 1e-9 {
+			t.Errorf("pose rotation %v, want %v", c.got, c.want)
+		}
+	}
+	neg := pb
+	neg.rot = []quat{{-b[0], -b[1], -b[2], -b[3]}}
+	m := lerpPose(pa, neg, 0.5).rot[0]
+	want := quat{a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]}.norm()
+	if d := m.rot(vec3{1, 0, 0}).sub(want.rot(vec3{1, 0, 0})).len(); d > 1e-9 {
+		t.Errorf("halfway rotation %v, want %v (short arc)", m, want)
+	}
+}

@@ -242,9 +242,11 @@ type springParams struct {
 }
 
 // springPose is one frame's animated (no dynamics) world head and tail of
-// every sim bone, and each collider's animated-over-rest transform.
+// every sim bone, its animated world rotation (nil for unrotated), and each
+// collider's animated-over-rest transform.
 type springPose struct {
 	head, tail []vec3
+	rot        []quat
 	coll       []mat4
 }
 
@@ -260,6 +262,7 @@ func springPoseAt(fr springFrame, bones []springBone, lengths []float64, cols []
 		m := fr.world.mul(fr.pose[b.idx])
 		p.head[i] = m.point(vec3{})
 		p.tail[i] = m.point(vec3{0, lengths[b.idx], 0})
+		p.rot = append(p.rot, quatFromMat(m))
 	}
 	for _, c := range cols {
 		p.coll = append(p.coll, fr.world.mul(fr.pose[c.bone]).mul(c.rest))
@@ -272,6 +275,16 @@ func lerpPose(a, b springPose, t float64) springPose {
 	for i := range a.head {
 		p.head[i] = lerp3(a.head[i], b.head[i], t)
 		p.tail[i] = lerp3(a.tail[i], b.tail[i], t)
+	}
+	if len(a.rot) == len(a.head) && len(b.rot) == len(a.head) {
+		p.rot = make([]quat, len(a.rot))
+		for i := range a.rot {
+			q0, q1 := a.rot[i], b.rot[i]
+			if q0[0]*q1[0]+q0[1]*q1[1]+q0[2]*q1[2]+q0[3]*q1[3] < 0 {
+				q1 = quat{-q1[0], -q1[1], -q1[2], -q1[3]}
+			}
+			p.rot[i] = quat{q0[0] + (q1[0]-q0[0])*t, q0[1] + (q1[1]-q0[1])*t, q0[2] + (q1[2]-q0[2])*t, q0[3] + (q1[3]-q0[3])*t}.norm()
+		}
 	}
 	for i := range a.coll {
 		p.coll = append(p.coll, lerpMat(a.coll[i], b.coll[i], t))
@@ -397,6 +410,8 @@ type springSim struct {
 	prm                   springParams
 	h, kSub, dampF, dragF float64
 	grav                  vec3
+	restInv               []quat // frame_start's animated rotations, inverted; nil for no rest term
+	restComp              []vec3 // the rest-equilibrium term per substep at frame_start
 	x, xPrev, aPrev       []vec3 // aPrev: last substep's animated tail
 	pred                  []vec3
 	q                     []quat
@@ -423,7 +438,7 @@ func subStiffness(k, sub float64) float64 {
 	return k / (k + (1-k)*sub*sub)
 }
 
-func newSpringSim(bones []springBone, p0 springPose, prm springParams) *springSim {
+func newSpringSimBase(bones []springBone, p0 springPose, prm springParams) *springSim {
 	n := len(bones)
 	sub := float64(prm.substeps)
 	s := &springSim{
@@ -447,6 +462,67 @@ func newSpringSim(bones []springBone, p0 springPose, prm springParams) *springSi
 	}
 	return s
 }
+
+// newSpringSim is a sim starting at rest in p0, the held frame_start pose,
+// with the rest-equilibrium term (G34): each joint gets a constant force,
+// fixed in its bone's animated frame, that makes p0 exactly a rest state.
+// The stiffness alone lets every joint sag (g/fps²)(1-k)/k off its parent,
+// which compounds down a long chain (a 0.64 m chain's tip 7-26 cm off its
+// groom at the defaults). Once the animation tilts a bone the term turns
+// with it, so gravity pulls the chain off its tilted groom. Stiffness 0
+// holds no shape and 1 follows the animation, so neither gets the term.
+func newSpringSim(bones []springBone, p0 springPose, prm springParams) *springSim {
+	s := newSpringSimBase(bones, p0, prm)
+	if prm.stiffness > 0 && prm.stiffness < 1 {
+		s.restInv, s.restComp = restEquilibrium(bones, p0, prm, s.grav, s.kSub)
+	}
+	return s
+}
+
+// restEquilibrium returns p0's rotations inverted and the per-substep force
+// on each joint that holds p0 still. It keeps the part of gravity along a
+// bone that pulls it taut, as the bone's length holds that and the tension
+// keeps a chain pulled only relative to its parents from ringing up, and
+// cancels the rest: starting from that, one substep from rest without
+// colliders moves each joint by (1-kSub) of its net force, less what the
+// length constraints hold, so the force is corrected by that motion until
+// the substep leaves p0 where it is.
+func restEquilibrium(bones []springBone, p0 springPose, prm springParams, grav vec3, kSub float64) ([]quat, []vec3) {
+	n := len(bones)
+	inv, comp := make([]quat, n), make([]vec3, n)
+	for i := range bones {
+		inv[i] = quatIdentity
+		if len(p0.rot) == n {
+			inv[i] = p0.rot[i].conj()
+		}
+		comp[i] = grav.scale(-1)
+		if d := p0.tail[i].sub(p0.head[i]); d.len() > 1e-9 {
+			d = d.unit()
+			comp[i] = comp[i].add(d.scale(math.Max(0, grav.dot(d))))
+		}
+	}
+	prm.colliders, prm.maxAngle = nil, 0
+	p := springPose{head: p0.head, tail: p0.tail, rot: p0.rot}
+	var res springResult
+	for it := 0; it < springRestIterations; it++ {
+		t := newSpringSimBase(bones, p0, prm)
+		t.restInv, t.restComp = inv, comp
+		t.step(p, false, 0, &res)
+		worst := 0.0
+		for i := range bones {
+			d := t.x[i].sub(p0.tail[i])
+			worst = math.Max(worst, d.len())
+			comp[i] = comp[i].sub(d.scale(1 / (1 - kSub)))
+		}
+		if worst < 1e-15 {
+			break
+		}
+	}
+	return inv, comp
+}
+
+// springRestIterations bounds the rest-equilibrium solve.
+const springRestIterations = 200
 
 // frame1 sets bone i's simulated head, rest-relative direction, length and
 // swing from pos, given its parent's are current.
@@ -518,6 +594,13 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 		va := p.tail[i].sub(s.aPrev[i])
 		v = va.add(v.sub(va).scale(s.dampF)).scale(s.dragF)
 		s.pred[i] = s.x[i].add(v).add(s.grav)
+		if s.restInv != nil {
+			r := s.restInv[i]
+			if len(p.rot) == len(s.bones) {
+				r = p.rot[i].mul(r)
+			}
+			s.pred[i] = s.pred[i].add(r.rot(s.restComp[i]))
+		}
 	}
 	// Stiffness: pull toward the animated shape carried on the simulated
 	// parent.

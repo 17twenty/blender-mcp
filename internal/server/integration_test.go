@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -118,6 +119,9 @@ func TestHeadlessIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The posed shape and bone-parented position before blender_unrig.
+	var unrigDims, unrigHat []float64
+	var unrigData string
 	steps := []struct {
 		tool    string
 		args    map[string]any
@@ -834,6 +838,76 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 		{tool: "blender_animate", args: map[string]any{"object": "Limb", "bone": "spin", "keyframes": []map[string]any{{"frame": 1, "value": []float64{0, 0, 0}}}}, wantErr: "is a MESH"},
 		{tool: "blender_animate", args: map[string]any{"object": "SpinRig", "bone": "nope", "keyframes": []map[string]any{{"frame": 1, "value": []float64{0, 0, 0}}}}, wantErr: "nope"},
 		{tool: "blender_animate", args: map[string]any{"object": "SpinRig", "bone": "spin", "keyframes": []map[string]any{{"frame": 1, "value": 3}}}, wantErr: "[x, y, z] in degrees"},
+		// blender_unrig: a skinned limb bent 90° and a hat on the upper
+		// bone keep their posed shape and place when the rig goes.
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "UnLimb", "location": []float64{-20, 0, 2}, "size": 1, "scale": []float64{0.3, 0.3, 4}}},
+		{tool: "blender_apply_transform", args: map[string]any{"name": "UnLimb"}},
+		{tool: "blender_edit_mesh", args: map[string]any{"object": "UnLimb", "operations": []map[string]any{{"operator": "mesh.subdivide", "kwargs": map[string]any{"number_cuts": 8}}}}},
+		{tool: "blender_create_armature", args: map[string]any{"name": "UnRig", "location": []float64{-20, 0, 0}, "bones": []map[string]any{
+			{"name": "lo", "head": []float64{0, 0, 0}, "tail": []float64{0, 0, 2}},
+			{"name": "hi", "head": []float64{0, 0, 2}, "tail": []float64{0, 0, 4}, "parent": "lo", "connected": true},
+		}}},
+		{tool: "blender_auto_skin", args: map[string]any{"mesh": "UnLimb", "armature": "UnRig"}},
+		{tool: "blender_create_object", args: map[string]any{"type": "EMPTY", "name": "UnHat", "location": []float64{-20, 0, 4}}},
+		{tool: "blender_set_parent", args: map[string]any{"child": "UnHat", "parent": "UnRig", "bone": "hi"}},
+		{tool: "blender_create_object", args: map[string]any{"type": "EMPTY", "name": "UnWatch", "location": []float64{-20, -5, 0}}},
+		{tool: "blender_add_constraint", args: map[string]any{"object": "UnWatch", "type": "DAMPED_TRACK", "target": "UnRig", "name": "Look"}},
+		{tool: "blender_pose_bone", args: map[string]any{"armature": "UnRig", "bone": "hi", "rotation": []float64{90, 0, 0}}},
+		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["UnLimb"]`, "props": []string{"=list(_o.evaluated_get(bpy.context.evaluated_depsgraph_get()).dimensions)"}}, check: func(t *testing.T, r result) {
+			unrigDims = vec(r.json["=list(_o.evaluated_get(bpy.context.evaluated_depsgraph_get()).dimensions)"])
+			// Bent at the middle, the top half now reaches out along Y.
+			if len(unrigDims) != 3 || unrigDims[1] < 1.5 || unrigDims[2] > 3 {
+				t.Fatalf("the limb did not bend: %s", r.text)
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "UnHat"}, check: func(t *testing.T, r result) {
+			unrigHat = vec(r.json["world_location"])
+			if len(unrigHat) != 3 || math.Abs(unrigHat[1]) < 1 {
+				t.Fatalf("the hat did not follow the bent bone: %s", r.text)
+			}
+		}},
+		{tool: "blender_unrig", args: map[string]any{"armature": "UnRig"}, check: func(t *testing.T, r result) {
+			if a := toStrings(r.json["applied_modifiers"]); len(a) != 1 || !strings.HasPrefix(a[0], "UnLimb: ") {
+				t.Errorf("want UnLimb's Armature modifier applied: %s", r.text)
+			}
+			if u := toStrings(r.json["unparented"]); !slices.Contains(u, "UnHat") || r.json["removed_armature_data"] == nil {
+				t.Errorf("want UnHat unparented and the armature data removed: %s", r.text)
+			}
+			unrigData, _ = r.json["removed_armature_data"].(string)
+			if !strings.Contains(r.text, "UnWatch") || !strings.Contains(r.text, "constraint Look") {
+				t.Errorf("want UnWatch's constraint reported: %s", r.text)
+			}
+		}},
+		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["UnLimb"]`, "props": []string{"=len(_o.modifiers)", "=_o.parent", "=list(_o.dimensions)"}}, check: func(t *testing.T, r result) {
+			d := vec(r.json["=list(_o.dimensions)"])
+			if num(r.json["=len(_o.modifiers)"]) != 0 || r.json["=_o.parent"] != nil || len(d) != 3 || len(unrigDims) != 3 {
+				t.Fatalf("want no modifiers or parent, posed mesh kept: %s", r.text)
+			}
+			for i := range d {
+				if math.Abs(d[i]-unrigDims[i]) > 1e-3 {
+					t.Errorf("mesh dimensions %v, posed they were %v", d, unrigDims)
+				}
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "UnHat"}, check: func(t *testing.T, r result) {
+			loc := vec(r.json["world_location"])
+			if r.json["parent"] != nil || len(loc) != 3 || len(unrigHat) != 3 {
+				t.Fatalf("want the hat unparented: %s", r.text)
+			}
+			for i := range loc {
+				if math.Abs(loc[i]-unrigHat[i]) > 1e-3 {
+					t.Errorf("hat moved: %v, posed it was at %v", loc, unrigHat)
+				}
+			}
+		}},
+		{tool: "blender_get", args: map[string]any{"path": "bpy.data", "props": []string{`="UnRig" in bpy.data.objects`, `=[a.name for a in bpy.data.armatures]`}}, check: func(t *testing.T, r result) {
+			// The data block has its own name (Armature.003 or so), so look
+			// for the one unrig said it removed, not the object's name.
+			if r.json[`="UnRig" in bpy.data.objects`] != false || unrigData == "" || slices.Contains(toStrings(r.json[`=[a.name for a in bpy.data.armatures]`]), unrigData) {
+				t.Errorf("the armature (data %q) is still there: %s", unrigData, r.text)
+			}
+		}},
+		{tool: "blender_unrig", args: map[string]any{"armature": "UnLimb"}, wantErr: "not an armature"},
 		// A bone constraint aims the bone (eyes at a gaze target): the tip,
 		// 2.2 along "lower" from its head at z 2, swings round to face the
 		// goal straight out along -Y, and comes back when it is removed.

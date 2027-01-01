@@ -178,6 +178,20 @@ func TestDepthSpeed(t *testing.T) {
 		t.Skip("timing: set BLENDER_MCP_TIMING=1 to run")
 	}
 	co, tris := sphere(0.3, 112) // 4*112*112 = 50.2k triangles
+	depthSpeed(t, co, tris)
+}
+
+// TestDepthSpeedOpen is TestDepthSpeed against the same sphere with an
+// eye socket cut in it: open, so every point in its box casts rays.
+func TestDepthSpeedOpen(t *testing.T) {
+	if os.Getenv("BLENDER_MCP_TIMING") == "" {
+		t.Skip("timing: set BLENDER_MCP_TIMING=1 to run")
+	}
+	co, tris := socketHead(0.3, 112, 0.35, 0.1, false)
+	depthSpeed(t, co, tris)
+}
+
+func depthSpeed(t *testing.T, co []float32, tris []int32) {
 	top, err := NewTopology(tris, len(co)/3)
 	if err != nil {
 		t.Fatal(err)

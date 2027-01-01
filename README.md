@@ -410,6 +410,15 @@ Klaudia's tool search, pay neither up front.
   differences in pixels and metres, a fitted `origin` and `scale` to feed back into
   `project_texture`, and an optional red (mesh only) / blue (image only) difference PNG; keep
   the region to the parts that should agree, e.g. without arms posed differently);
+  `paint_region` (paint a soft per-vertex mask from `soft_deform`-style regions (center,
+  radius/radii, falloff, mirror_x, strength; combined by MAX or ADD) measured in rest-pose world
+  space, stored as a POINT colour attribute so it rides on the vertices and follows the rig; with
+  `material`, a Color Attribute node drives the Factor of a Mix (RGBA) node in front of a
+  Principled input (Base Color by default) that keeps the input's previous source outside the
+  mask and paints `color`/`value` inside it, with any `blend`; a rerun with the same `name`
+  replaces the mask and reuses its nodes; `bake_texture` albedo afterwards folds the mix into the
+  image. The Mix does not survive glTF export, so bake first, and export without vertex colours
+  if the mask attribute would otherwise go out as COLOR_0);
   `bake_texture` (bake each object's Base Color, projections included, into its own UV image in
   the rest pose, on per-object copies of its materials, so the colour moves with the rig;
   `maps: ["albedo", "normal"]` also bakes procedural bump into a Non-Color tangent-space

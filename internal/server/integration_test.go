@@ -1143,6 +1143,12 @@ for o in (bpy.data.objects["HairRigGroom"], bpy.data.objects["HairRigTop"]):
 				}
 			}
 		}},
+		// blender_paint_region: a rest-pose mask around the limb's top.
+		{tool: "blender_paint_region", args: map[string]any{"object": "Limb", "name": "LimbMask", "regions": []map[string]any{{"center": []float64{15, 0, 3.5}, "radius": 0.8}}}, check: func(t *testing.T, r result) {
+			if num(r.json["painted"]) == 0 || num(r.json["painted"]) >= num(r.json["vertices"]) {
+				t.Errorf("got %s", r.text)
+			}
+		}},
 		{tool: "blender_pose_bone", args: map[string]any{"armature": "LimbRig", "bone": "lower", "rotation": []float64{70, 0, 0}}},
 		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["Limb"]`, "props": []string{"=list(_o.evaluated_get(bpy.context.evaluated_depsgraph_get()).dimensions)"}}, check: func(t *testing.T, r result) {
 			// Straight, it is 0.3 deep in Y; bent 70° at the elbow, the

@@ -105,22 +105,25 @@ type Params struct {
 	PartX     float64 `json:"part_x,omitempty" jsonschema:"X of the parting (0 = centre part); front strands comb away from it"`
 	PartWidth float64 `json:"part_width,omitempty" jsonschema:"bare width of the parting line on the front half of the head"`
 
-	Count        int     `json:"count,omitempty" jsonschema:"number of strands (default 4000, max 200000)"`
-	Segments     int     `json:"segments,omitempty" jsonschema:"points along each strand, 3..128 (default 16)"`
-	Length       float64 `json:"length" jsonschema:"strand length, root to tip"`
-	LengthJitter float64 `json:"length_jitter,omitempty" jsonschema:"random length variation as a fraction, e.g. 0.15"`
-	Width        float64 `json:"width,omitempty" jsonschema:"ribbon width at the root (default 0.0012); each strand varies ±30%"`
-	Taper        float64 `json:"taper,omitempty" jsonschema:"tip width as a fraction of the root width (default 0.2)"`
-	Volume       float64 `json:"volume,omitempty" jsonschema:"how far strands may lift off the scalp, for body"`
-	Gravity      float64 `json:"gravity,omitempty" jsonschema:"0..1, how quickly strands turn downward (default 0.5)"`
-	Clumps       int     `json:"clumps,omitempty" jsonschema:"number of clump guides"`
-	Clump        float64 `json:"clump,omitempty" jsonschema:"0..1, how strongly tips pull to their clump guide"`
-	Frizz        float64 `json:"frizz,omitempty" jsonschema:"amplitude of waviness toward the tips"`
-	PartCover    float64 `json:"part_cover,omitempty" jsonschema:"strands rooted within this distance of the part lean over it first, so the parting reads as a thin line, not bare scalp"`
-	CutZ         float64 `json:"cut_z,omitempty" jsonschema:"hemline: tips are cut where they drop below this height at the back centre (0 = no cut, lengths only)"`
-	CutCurve     float64 `json:"cut_curve,omitempty" jsonschema:"how much the hemline rises toward the front and sides (a U-shaped cut), in metres"`
-	CutJitter    float64 `json:"cut_jitter,omitempty" jsonschema:"soft variation of the hemline per strand, in metres"`
-	Split        float64 `json:"split,omitempty" jsonschema:"0..1, on body colliders push strands rooted behind the head's centre down the back and the rest down the front, instead of out along the shoulders"`
+	Count             int     `json:"count,omitempty" jsonschema:"number of strands (default 4000, max 200000)"`
+	Segments          int     `json:"segments,omitempty" jsonschema:"points along each strand, 3..128 (default 16)"`
+	Length            float64 `json:"length" jsonschema:"strand length, root to tip (at the back of the head when front_length or side_length is set)"`
+	FrontLength       float64 `json:"front_length,omitempty" jsonschema:"strand length for roots at the forehead, blended by the root's angle round the head through side_length at the temples to length at the nape, for shorter face-framing strands (0 = length)"`
+	SideLength        float64 `json:"side_length,omitempty" jsonschema:"strand length for roots at the temples (0 = length)"`
+	LengthJitter      float64 `json:"length_jitter,omitempty" jsonschema:"random length variation as a fraction, e.g. 0.15"`
+	Width             float64 `json:"width,omitempty" jsonschema:"ribbon width at the root (default 0.0012); each strand varies ±30%"`
+	Taper             float64 `json:"taper,omitempty" jsonschema:"tip width as a fraction of the root width (default 0.2)"`
+	Volume            float64 `json:"volume,omitempty" jsonschema:"how far strands may lift off the scalp, for body"`
+	Gravity           float64 `json:"gravity,omitempty" jsonschema:"0..1, how quickly strands turn downward (default 0.5)"`
+	Clumps            int     `json:"clumps,omitempty" jsonschema:"number of clump guides"`
+	Clump             float64 `json:"clump,omitempty" jsonschema:"0..1, how strongly tips pull to their clump guide"`
+	Frizz             float64 `json:"frizz,omitempty" jsonschema:"amplitude of waviness toward the tips"`
+	PartCover         float64 `json:"part_cover,omitempty" jsonschema:"strands rooted within this distance of the part may comb over it, so the parting reads as a thin line, not bare scalp"`
+	PartCoverFraction float64 `json:"part_cover_fraction,omitempty" jsonschema:"0..1, share of the strands right beside the part that comb over it, falling to none at part_cover (default 0.2); higher hides the parting"`
+	CutZ              float64 `json:"cut_z,omitempty" jsonschema:"hemline: tips are cut where they drop below this height at the back centre (0 = no cut, lengths only)"`
+	CutCurve          float64 `json:"cut_curve,omitempty" jsonschema:"how much the hemline rises toward the front and sides (a U-shaped cut), in metres"`
+	CutJitter         float64 `json:"cut_jitter,omitempty" jsonschema:"soft variation of the hemline per strand, in metres"`
+	Split             float64 `json:"split,omitempty" jsonschema:"0..1, on body colliders push strands rooted behind the head's centre down the back and the rest down the front, instead of out along the shoulders"`
 	// Colliders keep strands out of the neck, shoulders and back.
 	Colliders []Ellipsoid `json:"colliders,omitempty" jsonschema:"ellipsoids the strands drape over: neck, shoulders, upper back"`
 	Seed      uint64      `json:"seed,omitempty"`
@@ -165,6 +168,15 @@ func (p *Params) defaults() error {
 	if p.Gravity == 0 {
 		p.Gravity = 0.5
 	}
+	if p.FrontLength < 0 || p.SideLength < 0 {
+		return fmt.Errorf("front_length and side_length must not be negative")
+	}
+	if p.PartCoverFraction == 0 {
+		p.PartCoverFraction = 0.2
+	}
+	if p.PartCoverFraction < 0 || p.PartCoverFraction > 1 {
+		return fmt.Errorf("part_cover_fraction must be 0..1, got %g", p.PartCoverFraction)
+	}
 	return nil
 }
 
@@ -177,11 +189,33 @@ func (p Params) hairlineZ(th float64) float64 {
 	return p.SideZ + (p.BackZ-p.SideZ)*smooth((a-0.5)/0.5)
 }
 
+// lengthAt blends the strand length by azimuth like hairlineZ: FrontLength
+// at the forehead, SideLength at the temples, Length at the nape. A zero
+// front or side length means Length, so calls without them are unchanged.
+func (p Params) lengthAt(th float64) float64 {
+	front, side := p.FrontLength, p.SideLength
+	if front == 0 && side == 0 {
+		return p.Length
+	}
+	if side == 0 {
+		side = p.Length
+	}
+	if front == 0 {
+		front = p.Length
+	}
+	a := math.Abs(math.Remainder(th, 2*math.Pi)) / math.Pi
+	if a < 0.5 {
+		return front + (side-front)*smooth(a/0.5)
+	}
+	return side + (p.Length-side)*smooth((a-0.5)/0.5)
+}
+
 func smooth(t float64) float64 { return t * t * (3 - 2*t) }
 
 type root struct {
 	pos, normal Vec
 	th          float64
+	cross       bool // combs over the part to the other side (see markCrossers)
 }
 
 // roots scatters n roots uniformly by area over the skull above the hairline.
@@ -206,7 +240,7 @@ func (p Params) roots(rng *rand.Rand, n int) []root {
 		if front && p.PartWidth > 0 && math.Abs(pos[0]-p.PartX) < p.PartWidth/2 {
 			continue
 		}
-		out = append(out, root{pos, nrm, th})
+		out = append(out, root{pos: pos, normal: nrm, th: th})
 	}
 	return out
 }
@@ -220,6 +254,38 @@ func (p Params) insideCollider(q Vec) bool {
 	return false
 }
 
+// partBands is how many distance bands markCrossers splits PartCover into.
+const partBands = 4
+
+// markCrossers picks the roots that comb over the part: in each band of
+// distance from it, a fixed share of the front roots (PartCoverFraction in
+// the band at the part, falling linearly to none at PartCover). A quota per
+// band rather than a coin toss per root keeps the crossings from bunching
+// up; with half of the nearest strands crossing, they hid the part entirely.
+// It draws from its own generator so the rest of the groom is unchanged.
+func (p Params) markCrossers(rs []root) {
+	if p.PartCover <= 0 {
+		return
+	}
+	bands := make([][]int, partBands)
+	for i, r := range rs {
+		d := math.Abs(r.pos[0] - p.PartX)
+		if d < p.PartCover && r.pos[1] < p.Skull.Center[1] {
+			b := min(int(d/p.PartCover*partBands), partBands-1)
+			bands[b] = append(bands[b], i)
+		}
+	}
+	rng := rand.New(rand.NewPCG(p.Seed, 0x9a27))
+	for b, idx := range bands {
+		share := p.PartCoverFraction * (1 - (float64(b)+0.5)/partBands)
+		k := int(math.Round(share * float64(len(idx))))
+		rng.Shuffle(len(idx), func(i, j int) { idx[i], idx[j] = idx[j], idx[i] })
+		for _, i := range idx[:k] {
+			rs[i].cross = true
+		}
+	}
+}
+
 // comb is the direction a root's strand leaves the scalp: away from the
 // parting at the front, outward round the back, tilted down, along the scalp.
 func (p Params) comb(r root) Vec {
@@ -227,15 +293,12 @@ func (p Params) comb(r root) Vec {
 	if r.pos[0] < p.PartX {
 		side = -1
 	}
-	if d := math.Abs(r.pos[0] - p.PartX); p.PartCover > 0 && d < p.PartCover && r.pos[1] < p.Skull.Center[1] {
+	if r.cross {
 		// Beside the part, some strands comb to the other side: they cross
 		// the line, so it reads as a thin parting rather than a bare strip
 		// of scalp. Leaning them over without switching sides dropped them
 		// straight down over the face.
-		u := math.Abs(math.Mod(r.pos[1]*7919+r.pos[2]*104729, 1))
-		if u < 0.5*(1-d/p.PartCover) {
-			side = -side
-		}
+		side = -side
 	}
 	radial := Vec{r.pos[0] - p.Skull.Center[0], r.pos[1] - p.Skull.Center[1], 0}.norm()
 	a := math.Max(0, math.Cos(r.th))  // 1 at the forehead
@@ -381,6 +444,7 @@ func Generate(p Params) (Groom, error) {
 	}
 	rng := rand.New(rand.NewPCG(p.Seed, 0x5eed))
 	rs := p.roots(rng, p.Count)
+	p.markCrossers(rs)
 	if len(rs) == 0 {
 		return Groom{}, fmt.Errorf("no roots: the hairline (front %.3f, side %.3f, back %.3f) is above the skull (top %.3f)",
 			p.FrontZ, p.SideZ, p.BackZ, p.Skull.Center[2]+p.Skull.Radii[2])
@@ -395,14 +459,14 @@ func Generate(p Params) (Groom, error) {
 	var guides []guide
 	if p.Clumps > 0 && p.Clump > 0 {
 		for _, r := range p.roots(rng, p.Clumps) {
-			guides = append(guides, guide{r, p.path(r, p.Volume*0.5, p.Length, [4]float64{})})
+			guides = append(guides, guide{r, p.path(r, p.Volume*0.5, p.lengthAt(r.th), [4]float64{})})
 		}
 	}
 	var g Groom
 	n := p.Segments
 	for _, r := range rs {
 		off := p.Volume * math.Pow(rng.Float64(), 0.7)
-		length := p.Length * (1 + p.LengthJitter*(rng.Float64()*2-1))
+		length := p.lengthAt(r.th) * (1 + p.LengthJitter*(rng.Float64()*2-1))
 		pts := p.path(r, off, length, phase())
 		if len(guides) > 0 {
 			best, bd := -1, math.Inf(1)

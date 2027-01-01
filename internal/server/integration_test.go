@@ -122,6 +122,8 @@ func TestHeadlessIntegration(t *testing.T) {
 	// The posed shape and bone-parented position before blender_unrig.
 	var unrigDims, unrigHat []float64
 	var unrigData string
+	var unrigSkirtDims []float64
+	var unrigSkirt []any
 	steps := []struct {
 		tool    string
 		args    map[string]any
@@ -864,12 +866,45 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 		{tool: "blender_set_parent", args: map[string]any{"child": "UnHat", "parent": "UnRig", "bone": "hi"}},
 		{tool: "blender_create_object", args: map[string]any{"type": "EMPTY", "name": "UnWatch", "location": []float64{-20, -5, 0}}},
 		{tool: "blender_add_constraint", args: map[string]any{"object": "UnWatch", "type": "DAMPED_TRACK", "target": "UnRig", "name": "Look"}},
+		// Legacy armature-deform parenting (parent_type ARMATURE, no
+		// modifier) on a thin box weighted to "hi", and an empty linked to
+		// the rig only by drivers: one on the bone, one on the armature data.
+		{tool: "blender_execute_python", args: map[string]any{"code": `rig = bpy.data.objects["UnRig"]
+me = bpy.data.meshes.new("UnSkirt")
+me.from_pydata([(x, y, z) for x in (-0.1, 0.1) for y in (-0.1, 0.1) for z in (2.5, 3.5)], [], [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)])
+o = bpy.data.objects.new("UnSkirt", me)
+bpy.context.scene.collection.objects.link(o)
+o.location = (-20, 0, 0)
+o.parent = rig
+o.parent_type = "ARMATURE"
+o.matrix_parent_inverse = rig.matrix_world.inverted()
+o.vertex_groups.new(name="hi").add(range(8), 1.0, "REPLACE")
+e = bpy.data.objects.new("UnDriven", None)
+bpy.context.scene.collection.objects.link(e)
+v = e.driver_add("location", 0).driver.variables.new()
+v.name = "tip"
+v.type = "TRANSFORMS"
+v.targets[0].id = rig
+v.targets[0].bone_target = "hi"
+v = e.driver_add("location", 2).driver.variables.new()
+v.name = "radius"
+v.targets[0].id_type = "ARMATURE"
+v.targets[0].id = rig.data
+v.targets[0].data_path = 'bones["hi"].head_radius'`}},
 		{tool: "blender_pose_bone", args: map[string]any{"armature": "UnRig", "bone": "hi", "rotation": []float64{90, 0, 0}}},
 		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["UnLimb"]`, "props": []string{"=list(_o.evaluated_get(bpy.context.evaluated_depsgraph_get()).dimensions)"}}, check: func(t *testing.T, r result) {
 			unrigDims = vec(r.json["=list(_o.evaluated_get(bpy.context.evaluated_depsgraph_get()).dimensions)"])
 			// Bent at the middle, the top half now reaches out along Y.
 			if len(unrigDims) != 3 || unrigDims[1] < 1.5 || unrigDims[2] > 3 {
 				t.Fatalf("the limb did not bend: %s", r.text)
+			}
+		}},
+		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["UnSkirt"]`, "props": []string{"=list(_o.evaluated_get(bpy.context.evaluated_depsgraph_get()).dimensions)", "=[list(_o.matrix_world @ v.co) for v in _o.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices]"}}, check: func(t *testing.T, r result) {
+			unrigSkirtDims = vec(r.json["=list(_o.evaluated_get(bpy.context.evaluated_depsgraph_get()).dimensions)"])
+			unrigSkirt, _ = r.json["=[list(_o.matrix_world @ v.co) for v in _o.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices]"].([]any)
+			// The box lay along Z; the bent bone lays it along Y.
+			if len(unrigSkirtDims) != 3 || unrigSkirtDims[1] < 0.9 || unrigSkirtDims[2] > 0.5 || len(unrigSkirt) != 8 {
+				t.Fatalf("the ARMATURE-parented box did not follow the bent bone: %s", r.text)
 			}
 		}},
 		{tool: "blender_get_object_info", args: map[string]any{"name": "UnHat"}, check: func(t *testing.T, r result) {
@@ -889,6 +924,17 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 			if !strings.Contains(r.text, "UnWatch") || !strings.Contains(r.text, "constraint Look") {
 				t.Errorf("want UnWatch's constraint reported: %s", r.text)
 			}
+			if a := toStrings(r.json["applied_parent_deform"]); len(a) != 1 || a[0] != "UnSkirt" {
+				t.Errorf("want UnSkirt's armature parent deform baked: %s", r.text)
+			}
+			for _, l := range r.json["still_referring"].([]any) {
+				if l.(map[string]any)["refers_by"] == nil {
+					t.Errorf("a still_referring entry with no reason: %s", r.text)
+				}
+			}
+			if !strings.Contains(r.text, `driver location[0] variable tip (TRANSFORMS, bone hi)`) || !strings.Contains(r.text, `driver location[2] variable radius (SINGLE_PROP`) {
+				t.Errorf("want UnDriven's drivers on the rig and its data reported: %s", r.text)
+			}
 		}},
 		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["UnLimb"]`, "props": []string{"=len(_o.modifiers)", "=_o.parent", "=list(_o.dimensions)"}}, check: func(t *testing.T, r result) {
 			d := vec(r.json["=list(_o.dimensions)"])
@@ -898,6 +944,22 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 			for i := range d {
 				if math.Abs(d[i]-unrigDims[i]) > 1e-3 {
 					t.Errorf("mesh dimensions %v, posed they were %v", d, unrigDims)
+				}
+			}
+		}},
+		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["UnSkirt"]`, "props": []string{"=_o.parent", "=len(_o.modifiers)", "=[list(_o.matrix_world @ v.co) for v in _o.data.vertices]"}}, check: func(t *testing.T, r result) {
+			// The mesh data itself, not the evaluated copy: the depsgraph
+			// can keep a stale deformed result after the parent goes.
+			got, _ := r.json["=[list(_o.matrix_world @ v.co) for v in _o.data.vertices]"].([]any)
+			if r.json["=_o.parent"] != nil || num(r.json["=len(_o.modifiers)"]) != 0 || len(got) != len(unrigSkirt) {
+				t.Fatalf("want UnSkirt unparented with no modifiers: %s", r.text)
+			}
+			for i := range got {
+				g, w := vec(got[i]), vec(unrigSkirt[i])
+				for j := range g {
+					if len(w) != len(g) || math.Abs(g[j]-w[j]) > 1e-3 {
+						t.Fatalf("UnSkirt vertex %d at %v, posed it was at %v", i, g, w)
+					}
 				}
 			}
 		}},

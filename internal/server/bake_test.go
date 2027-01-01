@@ -128,3 +128,111 @@ func TestBakeTextureFollowsTheMesh(t *testing.T) {
 		}
 	}
 }
+
+// TestBakeTextureNormalMap: procedural bump (the trousers' sub-millimetre
+// weave, Wave Textures into a Bump node) aliases into moiré stripes in
+// Material Preview and is dropped by glTF export. Baked to a tangent-space
+// normal map it survives both, and the bump chain goes.
+func TestBakeTextureNormalMap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	s := newSession(t, ctx)
+	dir := t.TempDir()
+	for _, o := range []string{"Cube", "Light", "Camera"} {
+		s.call("blender_delete_object", map[string]any{"name": o})
+	}
+	s.must("blender_create_object", map[string]any{"type": "PLANE", "name": "Cloth", "size": 2})
+	s.must("blender_create_material", map[string]any{"name": "Weave", "color": []float64{0.2, 0.3, 0.6}})
+	s.must("blender_add_node", map[string]any{"material": "Weave", "type": "ShaderNodeTexWave", "name": "Weft", "inputs": map[string]any{"Scale": 8.0}})
+	s.must("blender_add_node", map[string]any{"material": "Weave", "type": "ShaderNodeBump", "name": "Weave Bump", "inputs": map[string]any{"Strength": 1.0, "Distance": 1.0}})
+	L := func(a, as, b, bs string) {
+		s.must("blender_link_nodes", map[string]any{"material": "Weave", "from_node": a, "from_socket": as, "to_node": b, "to_socket": bs})
+	}
+	L("Weft", "Fac", "Weave Bump", "Height")
+	L("Weave Bump", "Normal", "Principled BSDF", "Normal")
+	s.must("blender_assign_material", map[string]any{"object": "Cloth", "material": "Weave"})
+
+	r := s.must("blender_bake_texture", map[string]any{"objects": []string{"Cloth"}, "dir": dir, "size": 64, "samples": 2, "maps": []string{"albedo", "normal"}})
+	var got struct {
+		Baked []bakedObject `json:"baked"`
+	}
+	if err := json.Unmarshal([]byte(r.text), &got); err != nil || len(got.Baked) != 1 {
+		t.Fatalf("%v: %s", err, r.text)
+	}
+	b := got.Baked[0]
+	if want := filepath.Join(dir, "Cloth_normal.png"); b.NormalPath != want || b.NormalImage != "Cloth Normal" {
+		t.Fatalf("want the normal map at %s: %s", want, r.text)
+	}
+	data, err := os.ReadFile(b.NormalPath)
+	if err != nil {
+		t.Fatalf("baked normal map: %v", err)
+	}
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A flat tangent-space normal is (0.5, 0.5, 1): 128,128,255. The weave
+	// tilts it, so red or green swings well away from 128 somewhere.
+	var tilted, n int
+	bounds := img.Bounds()
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+			n++
+			if abs(int(c.R)-128) > 12 || abs(int(c.G)-128) > 12 {
+				tilted++
+			}
+		}
+	}
+	if tilted < n/10 {
+		t.Errorf("the normal map is flat: %d of %d pixels tilted (see %s)", tilted, n, b.NormalPath)
+	}
+	if cs := s.must("blender_get", map[string]any{"path": `bpy.data.images["Cloth Normal"].colorspace_settings`, "props": []string{"name"}}).text; !strings.Contains(cs, "Non-Color") {
+		t.Errorf("the normal map should be Non-Color data: %s", cs)
+	}
+
+	var tree struct {
+		Nodes []struct{ Name, Type string }
+		Links []struct {
+			FromNode   string `json:"from_node"`
+			FromSocket string `json:"from_socket"`
+			ToNode     string `json:"to_node"`
+			ToSocket   string `json:"to_socket"`
+		}
+	}
+	if err := json.Unmarshal([]byte(s.must("blender_list_nodes", map[string]any{"material": "Cloth Weave"}).text), &tree); err != nil {
+		t.Fatal(err)
+	}
+	types := map[string]string{}
+	for _, nd := range tree.Nodes {
+		types[nd.Name] = nd.Type
+		if nd.Type == "ShaderNodeBump" || nd.Type == "ShaderNodeTexWave" {
+			t.Errorf("the procedural bump chain should be pruned, %s (%s) remains", nd.Name, nd.Type)
+		}
+	}
+	var mapNode string
+	for _, l := range tree.Links {
+		if l.ToNode == "Principled BSDF" && l.ToSocket == "Normal" {
+			mapNode = l.FromNode
+		}
+	}
+	if types[mapNode] != "ShaderNodeNormalMap" {
+		t.Fatalf("Principled Normal should be fed by a Normal Map node, got %q: %+v", mapNode, tree.Links)
+	}
+	fed := false
+	for _, l := range tree.Links {
+		if l.ToNode == mapNode && l.ToSocket == "Color" && types[l.FromNode] == "ShaderNodeTexImage" {
+			fed = true
+		}
+	}
+	if !fed {
+		t.Errorf("the Normal Map node should read the baked image: %+v", tree.Links)
+	}
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}

@@ -1015,6 +1015,7 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 			}
 		}},
 		{tool: "blender_bake_texture", args: map[string]any{"objects": []string{"BakeMe"}}, wantErr: `missing properties: ["dir"]`},
+		{tool: "blender_bake_texture", args: map[string]any{"objects": []string{"BakeMe"}, "dir": filepath.Join(dir, "baked"), "maps": []string{"height"}}, wantErr: "not albedo or normal"},
 		{tool: "blender_delete_object", args: map[string]any{"name": "BakeMe"}},
 		{tool: "blender_project_texture", args: map[string]any{"material": "Nope", "image": filepath.Join(dir, "blank.png"), "scale": 0.01, "views": []map[string]any{{"view": "FRONT", "origin": []float64{0, 0}}}}, wantErr: "Nope"},
 		// Reference image: cameras and the round trip are checked in

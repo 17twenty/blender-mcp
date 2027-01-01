@@ -512,3 +512,76 @@ func TestPartCoverLeavesAParting(t *testing.T) {
 		t.Error("part_cover_fraction 1.5 accepted")
 	}
 }
+
+// centrelines is each strand's ribbon centreline, root to tip.
+func centrelines(g Groom, seg int) [][]Vec {
+	out := make([][]Vec, g.Strands)
+	for s := range out {
+		for i := range seg {
+			out[s] = append(out[s], g.Verts[(s*seg+i)*2].lerp(g.Verts[(s*seg+i)*2+1], 0.5))
+		}
+	}
+	return out
+}
+
+// atArc is the point at arc length s along pts (the tip past its end).
+func atArc(pts []Vec, s float64) Vec {
+	for i := 1; i < len(pts); i++ {
+		d := pts[i].sub(pts[i-1]).len()
+		if s <= d && d > 0 {
+			return pts[i-1].lerp(pts[i], s/d)
+		}
+		s -= d
+	}
+	return pts[len(pts)-1]
+}
+
+// TestShortStrandsFollowTheLongPath: a strand shortened by front_length
+// follows the path the full-length strand from the same root takes and
+// stops sooner. Before, gravity bent it by a fixed amount per segment, so
+// a strand a third as long curled down three times as tightly and hung
+// over the eyes instead of sweeping out to the temples.
+func TestShortStrandsFollowTheLongPath(t *testing.T) {
+	p := sphereHead()
+	p.Count, p.Segments, p.Length = 800, 24, 0.24
+	long, err := Generate(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.FrontLength = p.Length / 3
+	short, err := Generate(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if long.Strands != short.Strands {
+		t.Fatalf("%d strands, then %d", long.Strands, short.Strands)
+	}
+	lc, sc := centrelines(long, p.Segments), centrelines(short, p.Segments)
+	c := p.Skull.Center
+	n, worst, worstTip := 0, 0.0, math.Inf(1)
+	for s := range sc {
+		r := sc[s][0]
+		if (c[1]-r[1])/math.Hypot(r[0]-c[0], r[1]-c[1]) < 0.95 {
+			continue // forehead roots only
+		}
+		n++
+		arc := 0.0
+		for i, q := range sc[s] {
+			if i > 0 {
+				arc += q.sub(sc[s][i-1]).len()
+			}
+			worst = math.Max(worst, q.sub(atArc(lc[s], arc)).len())
+		}
+		worstTip = math.Min(worstTip, sc[s][len(sc[s])-1][2]-atArc(lc[s], arc)[2])
+	}
+	if n < 10 {
+		t.Fatalf("only %d forehead strands", n)
+	}
+	t.Logf("%d forehead strands: worst gap to the long strand's path %.2f mm, tip height over it %.2f mm", n, worst*1000, worstTip*1000)
+	if worst > 0.002 {
+		t.Errorf("short forehead strands leave the long strand's path by %.1f mm, want under 2 mm", worst*1000)
+	}
+	if worstTip < -0.0005 {
+		t.Errorf("a short forehead strand's tip hangs %.1f mm below the long strand at the same arc length", -worstTip*1000)
+	}
+}

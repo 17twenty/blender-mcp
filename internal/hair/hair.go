@@ -330,10 +330,24 @@ func (p Params) collide(q Vec, off float64) (Vec, Vec) {
 }
 
 // path grows one strand from r with layer offset off and length length.
-func (p Params) path(r root, off, length float64, frizzPhase [4]float64) []Vec {
+// ref is the length the strand would have without front_length and
+// side_length: it grows in steps of ref/(Segments-1) and stops at length,
+// then is resampled to Segments points. So a strand shortened by the
+// profile follows the same path as the full-length one and ends sooner.
+// Growing it in Segments steps of its own length bent it by the same
+// gravity per step, three times as tightly per metre at a third of the
+// length, and short forehead strands hung straight over the eyes.
+func (p Params) path(r root, off, length, ref float64, frizzPhase [4]float64) []Vec {
 	n := p.Segments
-	step := length / float64(n-1)
-	pts := make([]Vec, n)
+	step := ref / float64(n-1)
+	m := n
+	if length != ref {
+		m = max(2, min(int(math.Ceil(float64(n-1)*length/ref))+1, 8*n))
+		if float64(m-1)*step < length {
+			step = length / float64(m-1) // capped: a profile far longer than length
+		}
+	}
+	pts := make([]Vec, m)
 	pts[0] = r.pos.add(r.normal.mul(off * 0.25))
 	dir := p.comb(r)
 	pull := 0.05 + 0.4*p.Gravity
@@ -344,7 +358,7 @@ func (p Params) path(r root, off, length float64, frizzPhase [4]float64) []Vec {
 		split = Vec{0, -1, 0}
 	}
 	touching := false
-	for i := 1; i < n; i++ {
+	for i := 1; i < m; i++ {
 		dir = dir.mul(1 - pull).add(Vec{0, 0, -pull}).norm()
 		next, hit0 := p.collide(pts[i-1].add(dir.mul(step)), off)
 		// Follow the leader: keep each segment its length after collision.
@@ -377,6 +391,13 @@ func (p Params) path(r root, off, length float64, frizzPhase [4]float64) []Vec {
 		}
 		touching = hit != (Vec{})
 		pts[i] = next
+	}
+	if m != n || length != ref {
+		arc := make([]float64, m)
+		for i := 1; i < m; i++ {
+			arc[i] = arc[i-1] + pts[i].sub(pts[i-1]).len()
+		}
+		pts = resample(pts, arc, math.Min(length, arc[m-1]), n)
 	}
 	if p.Frizz > 0 {
 		for i := range pts {
@@ -420,11 +441,18 @@ func (p Params) cut(pts []Vec, u float64) []Vec {
 			break
 		}
 	}
+	return resample(pts, arc, end, n)
+}
+
+// resample spaces n points evenly along pts (with cumulative arc lengths
+// arc) from the root to arc length end.
+func resample(pts []Vec, arc []float64, end float64, n int) []Vec {
+	m := len(pts)
 	out := make([]Vec, n)
 	j := 1
 	for i := range n {
 		s := end * float64(i) / float64(n-1)
-		for j < n-1 && arc[j] < s {
+		for j < m-1 && arc[j] < s {
 			j++
 		}
 		seg := arc[j] - arc[j-1]
@@ -459,15 +487,16 @@ func Generate(p Params) (Groom, error) {
 	var guides []guide
 	if p.Clumps > 0 && p.Clump > 0 {
 		for _, r := range p.roots(rng, p.Clumps) {
-			guides = append(guides, guide{r, p.path(r, p.Volume*0.5, p.lengthAt(r.th), [4]float64{})})
+			guides = append(guides, guide{r, p.path(r, p.Volume*0.5, p.lengthAt(r.th), p.Length, [4]float64{})})
 		}
 	}
 	var g Groom
 	n := p.Segments
 	for _, r := range rs {
 		off := p.Volume * math.Pow(rng.Float64(), 0.7)
-		length := p.lengthAt(r.th) * (1 + p.LengthJitter*(rng.Float64()*2-1))
-		pts := p.path(r, off, length, phase())
+		jitter := 1 + p.LengthJitter*(rng.Float64()*2-1)
+		length := p.lengthAt(r.th) * jitter
+		pts := p.path(r, off, length, p.Length*jitter, phase())
 		if len(guides) > 0 {
 			best, bd := -1, math.Inf(1)
 			for i, gd := range guides {

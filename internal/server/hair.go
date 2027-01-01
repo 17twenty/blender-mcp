@@ -26,7 +26,7 @@ func (s *Server) registerHair() {
 			"Fit skull to the head mesh (blender_measure). For volume, call it more than once: a short dense under-layer, then longer top layers. " +
 			"Hairline heights are world Z: front_z at the forehead, side_z at the temples, back_z at the nape. " +
 			"cut_z gives a clean hemline (grow strands longer than it); front_length and side_length shorten the strands toward the face " +
-			"(length is then the nape's), so face-framing strands do not hang down the front. " +
+			"(length is then the nape's; a shortened strand follows the path a full-length one would and ends sooner), so face-framing strands do not hang down the front. " +
 			"part_cover lets a share of the strands beside the parting (part_cover_fraction, default 0.2) comb over it, so a thin parting still shows. " +
 			"The mesh gets a HairUV map (U across each strand, V root to tip) for anisotropic shading along the strand. " +
 			"shading builds that material: a Principled BSDF made anisotropic on the HairUV tangent, so under a key light Cycles draws the thin highlight band across the strands that straight hair has " +

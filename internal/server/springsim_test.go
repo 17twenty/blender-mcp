@@ -3,6 +3,7 @@ package server
 import (
 	"math"
 	"testing"
+	"time"
 )
 
 // springTestChain is a 4-bone connected chain of 0.25 m bones along dir
@@ -88,4 +89,224 @@ func TestSpringSimDampingDecays(t *testing.T) {
 	if settled < 0 || settled > 200 {
 		t.Errorf("damping 0.1 did not settle by frame 200 (settled %d, final E %.6f, rest %.6f)", settled, es[len(es)-1], rest)
 	}
+}
+
+// hairChain is a 4-bone connected chain of 0.16 m bones from root along
+// dir, the size of one chain of the character's groom.
+func hairChain(root, dir vec3, chain int) ([]springBone, springPose) {
+	const l = 0.16
+	dir = dir.unit()
+	var bones []springBone
+	var p springPose
+	for i := 0; i < 4; i++ {
+		par := -1
+		if i > 0 {
+			par = i - 1
+		}
+		bones = append(bones, springBone{idx: i, parent: par, name: "h" + string(rune('0'+i)), chain: chain, leaf: i == 3})
+		p.head = append(p.head, root.add(dir.scale(l*float64(i))))
+		p.tail = append(p.tail, root.add(dir.scale(l*float64(i+1))))
+	}
+	return bones, p
+}
+
+// shifted is p moved by off, colliders included.
+func shifted(p springPose, off vec3) springPose {
+	q := springPose{}
+	for i := range p.head {
+		q.head = append(q.head, p.head[i].add(off))
+		q.tail = append(q.tail, p.tail[i].add(off))
+	}
+	for _, m := range p.coll {
+		m[12], m[13], m[14] = m[12]+off[0], m[13]+off[1], m[14]+off[2]
+		q.coll = append(q.coll, m)
+	}
+	return q
+}
+
+func defaultSpringParams(t *testing.T, substeps int) springParams {
+	t.Helper()
+	prm, err := springParamsFrom(springBakeIn{Substeps: &substeps})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prm.fps = 24
+	return prm
+}
+
+// restDroop is the largest distance of a joint from where its animated
+// shape, carried on its simulated parent, puts it: the per-joint sag.
+func restDroop(bones []springBone, p springPose, prm springParams) float64 {
+	res := simulateSprings(bones, []springPose{p}, prm, 1)
+	var q []quat
+	q = res.q[0]
+	worst := 0.0
+	for i, b := range bones {
+		head := p.head[i]
+		base := quatIdentity
+		if b.parent >= 0 {
+			head, base = res.tail[0][b.parent], q[b.parent]
+		}
+		target := head.add(base.rot(p.tail[i].sub(p.head[i])))
+		worst = math.Max(worst, res.tail[0][i].sub(target).len())
+	}
+	return worst
+}
+
+// G23: at the defaults a hair-like chain holds its groomed shape against
+// gravity, and the sag does not depend on the substep count.
+func TestSpringSimRestDroop(t *testing.T) {
+	for _, dir := range []vec3{{1, 0, 0}, {1, 0, -1}, {0.3, 0, -1}} {
+		bones, p := hairChain(vec3{}, dir, 0)
+		var ds []float64
+		for _, sub := range []int{1, 2, 4, 8, 16} {
+			d := restDroop(bones, p, defaultSpringParams(t, sub))
+			ds = append(ds, d)
+			t.Logf("dir %v substeps %2d: rest droop %.4f m per joint", dir, sub, d)
+			if d > 0.01 {
+				t.Errorf("dir %v substeps %d: joints sag %.4f m from the rest shape, want under 0.01", dir, sub, d)
+			}
+		}
+		mn, mx := ds[0], ds[0]
+		for _, d := range ds {
+			mn, mx = math.Min(mn, d), math.Max(mx, d)
+		}
+		if mx > 1.25*mn+1e-4 {
+			t.Errorf("dir %v: droop ranges %.4f-%.4f m over 1-16 substeps, want the same stiffness at any count", dir, mn, mx)
+		}
+	}
+}
+
+// swing moves a hanging hair chain's root 0.3 m along +X over 8 frames
+// (smoothstep, peak 16 m/s², a fast head turn at the scalp) and holds it,
+// returning the tip's largest lag during the move and overshoot after.
+func swing(t *testing.T, prm springParams) (lag, over, settle float64) {
+	bones, p := hairChain(vec3{}, vec3{0.2, 0, -1}, 0)
+	var poses []springPose
+	for f := 0; f <= 48; f++ {
+		u := math.Min(float64(f)/8, 1)
+		poses = append(poses, shifted(p, vec3{0.3 * u * u * (3 - 2*u), 0, 0}))
+	}
+	res := simulateSprings(bones, poses, prm, 1)
+	for f := range poses {
+		dx := res.tail[f][3][0] - poses[f].tail[3][0]
+		if f <= 8 {
+			lag = math.Max(lag, -dx)
+		} else {
+			over = math.Max(over, dx)
+		}
+		if f >= 33 {
+			settle = math.Max(settle, res.tail[f][3].sub(poses[f].tail[3]).len())
+		}
+	}
+	return lag, over, settle
+}
+
+// G23: the defaults still swing visibly on a fast move: the tip lags and
+// overshoots and then settles. Projecting the pull on the predicted
+// position brakes the swing a little more at few substeps (the same
+// swing at 1 substep is about half that at 16), so only 4 and 16 are
+// held to the same swing.
+func TestSpringSimSwing(t *testing.T) {
+	lags := map[int]float64{}
+	for _, sub := range []int{1, 4, 16} {
+		lag, over, settle := swing(t, defaultSpringParams(t, sub))
+		lags[sub] = lag
+		t.Logf("substeps %2d: tip lag %.4f m during the move, overshoot %.4f m after, %.4f m off a second after the stop", sub, lag, over, settle)
+		if lag < 0.03 || over < 0.01 {
+			t.Errorf("substeps %d: tip lag %.4f / overshoot %.4f m, want at least 0.03 / 0.01", sub, lag, over)
+		}
+		// 4% of the 0.64 m chain, as the damping doc promises 5% at 0.8 s.
+		if settle > 0.025 {
+			t.Errorf("substeps %d: tip still %.4f m off a second after the stop", sub, settle)
+		}
+	}
+	if math.Abs(lags[4]-lags[16]) > 0.4*lags[16] {
+		t.Errorf("tip lag %.4f m at 4 substeps vs %.4f at 16, want within 40%%", lags[4], lags[16])
+	}
+}
+
+// segDist is the distance from c to segment a-b.
+func segDist(a, b, c vec3) float64 {
+	ab := b.sub(a)
+	u := 0.0
+	if l2 := ab.dot(ab); l2 > 0 {
+		u = math.Max(0, math.Min(1, c.sub(a).dot(ab)/l2))
+	}
+	return a.add(ab.scale(u)).sub(c).len()
+}
+
+// G24: a sphere sits between two joints, so only the bone segment crosses
+// it; the whole segment must end up outside, not just the joints.
+func TestSpringSimSegmentCollider(t *testing.T) {
+	bones, p := hairChain(vec3{}, vec3{0, 0, -1}, 0)
+	const radius = 0.06
+	center := vec3{0.02, 0, -0.24} // joints at z -0.16 and -0.32 are 0.082 m away
+	var id mat4
+	id[0], id[5], id[10], id[15] = 1, 1, 1, 1
+	p.coll = []mat4{id}
+	var poses []springPose
+	for f := 0; f <= 48; f++ {
+		u := math.Min(float64(f)/4, 1)
+		poses = append(poses, shifted(p, vec3{0.3 * u * u * (3 - 2*u), 0, 0}))
+	}
+	prm := defaultSpringParams(t, 4)
+	prm.colliders = []springEllipsoid{{center: center, radii: vec3{radius, radius, radius}}}
+	res := simulateSprings(bones, poses, prm, 1)
+	closest := math.Inf(1)
+	for f, pose := range poses {
+		c := pose.coll[0].point(center)
+		for i, b := range bones {
+			head := pose.head[i]
+			if b.parent >= 0 {
+				head = res.tail[f][b.parent]
+			}
+			d := segDist(head, res.tail[f][i], c)
+			closest = math.Min(closest, d)
+			if d < radius-1e-3 {
+				t.Errorf("frame %d: bone %d passes %.4f m from the collider centre, inside radius %.2f", f, i, d, radius)
+			}
+		}
+	}
+	t.Logf("closest bone segment %.5f m from the centre (radius %.2f)", closest, radius)
+}
+
+// The character's load: 16 chains of 4 bones round a head, 6 colliders,
+// 108 frames at the defaults. Logs the cost per frame.
+func TestSpringSimTiming(t *testing.T) {
+	var bones []springBone
+	var p springPose
+	for c := 0; c < 16; c++ {
+		a := 2 * math.Pi * float64(c) / 16
+		out := vec3{math.Cos(a), math.Sin(a), 0}
+		cb, cp := hairChain(out.scale(0.13).add(vec3{0, 0, 1.7}), out.scale(0.4).add(vec3{0, 0, -1}), c)
+		for i := range cb {
+			cb[i].idx += len(bones)
+			if cb[i].parent >= 0 {
+				cb[i].parent += len(bones)
+			}
+		}
+		bones = append(bones, cb...)
+		p.head = append(p.head, cp.head...)
+		p.tail = append(p.tail, cp.tail...)
+	}
+	var id mat4
+	id[0], id[5], id[10], id[15] = 1, 1, 1, 1
+	prm := defaultSpringParams(t, 4)
+	for _, c := range []struct{ c, r vec3 }{
+		{vec3{0, 0, 1.72}, vec3{0.1, 0.11, 0.13}}, {vec3{0, 0, 1.55}, vec3{0.06, 0.06, 0.08}},
+		{vec3{0, 0, 1.3}, vec3{0.17, 0.11, 0.2}}, {vec3{0.2, 0, 1.42}, vec3{0.07, 0.07, 0.07}},
+		{vec3{-0.2, 0, 1.42}, vec3{0.07, 0.07, 0.07}}, {vec3{0, 0.05, 1.6}, vec3{0.05, 0.05, 0.05}},
+	} {
+		prm.colliders = append(prm.colliders, springEllipsoid{center: c.c, radii: c.r})
+		p.coll = append(p.coll, id)
+	}
+	var poses []springPose
+	for f := 0; f < 108; f++ {
+		poses = append(poses, shifted(p, vec3{0.3 * math.Sin(float64(f)/6), 0, 0}))
+	}
+	start := time.Now()
+	res := simulateSprings(bones, poses, prm, 1)
+	el := time.Since(start)
+	t.Logf("%d bones, %d colliders, %d frames (+%d preroll): %v, %.2f ms per frame, %d unresolved", len(bones), len(prm.colliders), len(poses), prm.preroll, el, el.Seconds()*1000/float64(len(poses)), len(res.unresolved))
 }

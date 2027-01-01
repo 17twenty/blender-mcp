@@ -31,14 +31,15 @@ type springBakeIn struct {
 	Prefix     string           `json:"prefix,omitempty" jsonschema:"instead of bones: every bone whose name starts with this and whose parent's does not is a chain root"`
 	FrameStart *int             `json:"frame_start,omitempty" jsonschema:"first frame baked (default the scene's)"`
 	FrameEnd   *int             `json:"frame_end,omitempty" jsonschema:"last frame baked (default the scene's)"`
-	Stiffness  *float64         `json:"stiffness,omitempty" jsonschema:"0-1, fraction of the way each joint is pulled back per frame toward its animated shape relative to its parent; 1 follows the animation rigidly (default 0.1)"`
+	Stiffness  *float64         `json:"stiffness,omitempty" jsonschema:"0-1, how hard each joint is held to its animated shape relative to its parent, the same at any substeps: at 1 substep the fraction of the way pulled back per frame; a joint under gravity sits (9.81/fps²)(1-s)/s m off its shape, 7 mm at 24 fps for the default, while fast moves still swing; 1 follows the animation rigidly (default 0.7)"`
 	Damping    *float64         `json:"damping,omitempty" jsonschema:"0-1, fraction of a joint's velocity relative to the animation's own motion lost per frame; the default settles a swing to within 5% of the chain length about 0.8 s after the motion stops at 24 fps, 0.1 takes about 2 s; 1 never swings (default 0.25)"`
 	Gravity    any              `json:"gravity,omitempty" jsonschema:"m/s² straight down (default 9.81), or a world vector [x, y, z]"`
 	Drag       *float64         `json:"drag,omitempty" jsonschema:"0-1, fraction of a joint's world velocity lost per frame to air (default 0)"`
 	Substeps   *int             `json:"substeps,omitempty" jsonschema:"simulation steps per frame, 1-64 (default 4)"`
 	Preroll    *int             `json:"preroll,omitempty" jsonschema:"frames simulated holding frame_start's pose before baking, so the chain starts settled (default 24)"`
-	Colliders  []springCollider `json:"colliders,omitempty" jsonschema:"ellipsoids the joints are kept outside (shoulders, back, head)"`
+	Colliders  []springCollider `json:"colliders,omitempty" jsonschema:"ellipsoids every bone is kept outside along its whole length, by margin (shoulders, back, head)"`
 	MaxAngle   *float64         `json:"max_angle,omitempty" jsonschema:"degrees: each bone may bend at most this far from its animated direction relative to its parent"`
+	Margin     *float64         `json:"margin,omitempty" jsonschema:"metres every bone, along its whole length, is kept clear of the colliders (default 0.005)"`
 }
 
 type springChainReport struct {
@@ -236,6 +237,7 @@ type springParams struct {
 	substeps, preroll        int
 	fps                      float64
 	maxAngle                 float64 // radians; 0 for none
+	margin                   float64 // metres every bone segment keeps clear of the colliders
 	colliders                []springEllipsoid
 }
 
@@ -277,39 +279,67 @@ func lerpPose(a, b springPose, t float64) springPose {
 	return p
 }
 
-// pushOut moves p out of every collider it is inside, radially in the
-// ellipsoid's rest space (exact for a sphere), and returns the deepest
-// penetration it removed, in metres.
-func pushOut(p vec3, cols []springEllipsoid, xf []mat4, fallback vec3) (vec3, float64) {
+// segOut moves bone tail t, hinged at head h, until the segment h-t is
+// outside every collider inflated by margin, working in each ellipsoid's
+// rest space scaled to a unit sphere (exact for a sphere): the point of the
+// segment nearest the centre is pushed radially to the surface and the
+// bone re-aimed from its head through it, keeping its length. A joint
+// alone is pushed straight out. It returns the deepest penetration found,
+// in metres. If the head is itself inside a collider only the tail is
+// pushed, as the parent owns the head. inv holds xf inverted.
+func segOut(h, t vec3, cols []springEllipsoid, xf, inv []mat4, margin float64, fallback vec3) (vec3, float64) {
 	deepest := 0.0
+	length := t.sub(h).len()
 	for k, c := range cols {
-		inv := xf[k].inv()
-		r := inv.point(p).sub(c.center)
-		d := vec3{r[0] / c.radii[0], r[1] / c.radii[1], r[2] / c.radii[2]}
-		s := d.len()
-		if s >= 1 {
+		r := c.radii.add(vec3{margin, margin, margin})
+		toUnit := func(p vec3) vec3 {
+			q := inv[k].point(p).sub(c.center)
+			return vec3{q[0] / r[0], q[1] / r[1], q[2] / r[2]}
+		}
+		fromUnit := func(u vec3) vec3 {
+			return xf[k].point(c.center.add(vec3{u[0] * r[0], u[1] * r[1], u[2] * r[2]}))
+		}
+		a, b := toUnit(h), toUnit(t)
+		ab := b.sub(a)
+		u := 1.0
+		if a.len() >= 1 {
+			if l2 := ab.dot(ab); l2 > 1e-18 {
+				u = math.Max(0, math.Min(1, -a.dot(ab)/l2))
+			}
+		}
+		q := a.add(ab.scale(u))
+		sq := q.len()
+		if sq >= 1 {
 			continue
 		}
-		if s < 1e-9 {
-			fb := inv.point(p.add(fallback)).sub(inv.point(p))
-			d = vec3{fb[0] / c.radii[0], fb[1] / c.radii[1], fb[2] / c.radii[2]}.unit()
-			s = 0
+		var dir vec3
+		if sq > 1e-9 {
+			dir = q.scale(1 / sq)
 		} else {
-			d = d.scale(1 / s)
+			// Through the centre: push across the segment, toward the
+			// animated direction where that is not along it.
+			fb := toUnit(t.add(fallback)).sub(b)
+			if l := ab.len(); l > 1e-9 {
+				ax := ab.scale(1 / l)
+				fb = fb.sub(ax.scale(fb.dot(ax)))
+				if fb.len() < 1e-9 {
+					fb = ax.cross(vec3{1, 0, 0})
+					if fb.len() < 1e-9 {
+						fb = ax.cross(vec3{0, 1, 0})
+					}
+				}
+			}
+			dir = fb.unit()
 		}
-		surf := c.center.add(vec3{d[0] * c.radii[0], d[1] * c.radii[1], d[2] * c.radii[2]})
-		np := xf[k].point(surf)
-		deepest = math.Max(deepest, np.sub(p).len())
-		p = np
+		from, to := fromUnit(q), fromUnit(dir)
+		deepest = math.Max(deepest, to.sub(from).len())
+		if aim := to.sub(h); u < 0.999 && aim.len() > 1e-9 && length > 1e-9 {
+			t = h.add(aim.scale(length / aim.len()))
+		} else {
+			t = t.add(to.sub(from))
+		}
 	}
-	return p, deepest
-}
-
-// insideDepth is how deep p is inside any collider, in metres along the
-// collider's radial direction (0 outside).
-func insideDepth(p vec3, cols []springEllipsoid, xf []mat4) float64 {
-	_, d := pushOut(p, cols, xf, vec3{0, 0, 1})
-	return d
+	return t, deepest
 }
 
 // springIterations is the Gauss-Seidel iteration count of the length and
@@ -334,6 +364,21 @@ type springSim struct {
 	head, tdir            []vec3
 	length                []float64
 	connected             []bool // head is the parent's tail particle
+	inv                   []mat4 // this substep's collider transforms inverted
+}
+
+// subStiffness is the per-substep fraction of the pull toward the animated
+// shape for a per-frame stiffness k at sub substeps. With inertia the pull
+// is a spring: a joint held off its shape by a steady load (gravity) sits
+// where g*h²*(1-a)/a = load per substep, and that offset only stays the
+// same at any substep count (h = 1/(fps*sub)) if (1-a)/a grows as sub².
+// So the static sag is (g/fps²)*(1-k)/k at any sub, the swing converges
+// to a spring of rate fps²*k/(1-k) per second², and k = 1 stays rigid.
+func subStiffness(k, sub float64) float64 {
+	if k <= 0 || k >= 1 {
+		return math.Max(0, math.Min(1, k))
+	}
+	return k / (k + (1-k)*sub*sub)
 }
 
 func newSpringSim(bones []springBone, p0 springPose, prm springParams) *springSim {
@@ -342,7 +387,7 @@ func newSpringSim(bones []springBone, p0 springPose, prm springParams) *springSi
 	s := &springSim{
 		bones: bones, prm: prm,
 		h:     1 / (prm.fps * sub),
-		kSub:  1 - math.Pow(1-prm.stiffness, 1/sub),
+		kSub:  subStiffness(prm.stiffness, sub),
 		dampF: math.Pow(1-prm.damping, 1/sub),
 		dragF: math.Pow(1-prm.drag, 1/sub),
 		x:     append([]vec3(nil), p0.tail...),
@@ -419,6 +464,10 @@ func (s *springSim) project(i int, pt vec3) vec3 {
 
 func (s *springSim) step(p springPose, final bool, frame int, res *springResult) {
 	prm := s.prm
+	s.inv = s.inv[:0]
+	for _, m := range p.coll {
+		s.inv = append(s.inv, m.inv())
+	}
 	// Predict. Damping removes a fraction of the velocity relative to the
 	// animation's own velocity at that tail, so a still animation settles.
 	for i := range s.bones {
@@ -459,7 +508,7 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 				s.pred[i] = s.pred[i].sub(corr)
 			}
 			if len(prm.colliders) > 0 {
-				s.pred[i], _ = pushOut(s.pred[i], prm.colliders, p.coll, s.tdir[i])
+				s.pred[i], _ = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, prm.margin, s.tdir[i])
 			}
 		}
 	}
@@ -477,14 +526,14 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 			depth := 0.0
 			for it := 0; it < 64; it++ {
 				var pt vec3
-				pt, depth = pushOut(s.pred[i], prm.colliders, p.coll, s.tdir[i])
+				pt, depth = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, prm.margin, s.tdir[i])
 				if depth < 1e-6 {
 					break
 				}
 				s.pred[i] = s.project(i, pt)
 			}
 			if final {
-				if depth = insideDepth(s.pred[i], prm.colliders, p.coll); depth > springMaxDepth {
+				if _, depth = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, 0, s.tdir[i]); depth > springMaxDepth {
 					res.unresolved = append(res.unresolved, springUnresolved{Frame: frame, Bone: b.name, Depth: depth})
 				}
 			}
@@ -499,7 +548,7 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 	}
 }
 
-// springMaxDepth is how far, in metres, a keyed joint may sit inside a
+// springMaxDepth is how far, in metres, a keyed bone may sit inside a
 // collider before it is reported as unresolved.
 const springMaxDepth = 5e-4
 
@@ -525,9 +574,18 @@ func simulateSprings(bones []springBone, poses []springPose, prm springParams, f
 		res.q = append(res.q, append([]quat(nil), s.q...))
 		res.tail = append(res.tail, append([]vec3(nil), s.x...))
 	}
+	// The preroll only has to find the still pose's rest, so it runs at
+	// least critically damped for the stiffness spring (rate fps²k/(1-k))
+	// instead of ringing from the drop for the whole preroll.
+	userDamp := s.dampF
+	if k := prm.stiffness; k > 0 && k < 1 {
+		crit := math.Exp(-2 * math.Sqrt(k/(1-k)) / float64(sub))
+		s.dampF = math.Min(s.dampF, crit)
+	}
 	for k := 0; k < prm.preroll*sub; k++ {
 		s.step(poses[0], k == prm.preroll*sub-1, frameStart, &res)
 	}
+	s.dampF = userDamp
 	if prm.preroll == 0 {
 		s.step(poses[0], true, frameStart, &res)
 	}
@@ -547,7 +605,7 @@ func (s *Server) registerSpringBake() {
 		Description: "Secondary motion: simulate springy bone chains (hair, ponytails, tails, straps, cloth strips) following the scene's animation, and bake the result as keyframes. " +
 			"Give the chain root bones (or a name prefix); every descendant of a root is part of its chain. Each frame the chain roots ride on their animated parents, and the joints are " +
 			"integrated with gravity, drag and a stiffness pull back toward the animated shape relative to each parent, with bone lengths kept, an optional max_angle bend limit, and " +
-			"ellipsoid colliders (given in rest-pose world space, riding on a bone) that joints are pushed outside. " +
+			"ellipsoid colliders (given in rest-pose world space, riding on a bone) that each whole bone segment is kept outside by margin. " +
 			"Every chain bone is set to QUATERNION rotation mode and its rotation_quaternion keyed on every frame in the range; its existing rotation keys in the range are removed first, " +
 			"so a rerun replaces the bake. The scene frame is put back. Reports the frames baked, bones keyed, each chain's maximum tip lag (m) and any frame where a collider could not be resolved.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in springBakeIn) (any, error) {
@@ -556,7 +614,7 @@ func (s *Server) registerSpringBake() {
 }
 
 func springParamsFrom(in springBakeIn) (springParams, error) {
-	prm := springParams{stiffness: 0.1, damping: 0.25, substeps: 4, preroll: 24, gravity: vec3{0, 0, -9.81}}
+	prm := springParams{stiffness: 0.7, damping: 0.25, substeps: 4, preroll: 24, gravity: vec3{0, 0, -9.81}, margin: 0.005}
 	unit := func(p *float64, name string, dst *float64) error {
 		if p == nil {
 			return nil
@@ -587,6 +645,12 @@ func springParamsFrom(in springBakeIn) (springParams, error) {
 			return prm, fmt.Errorf("preroll is %d: want 0-10000 frames", *in.Preroll)
 		}
 		prm.preroll = *in.Preroll
+	}
+	if in.Margin != nil {
+		if *in.Margin < 0 || *in.Margin > 1 {
+			return prm, fmt.Errorf("margin is %g: want 0-1 metres", *in.Margin)
+		}
+		prm.margin = *in.Margin
 	}
 	if in.MaxAngle != nil {
 		if *in.MaxAngle <= 0 || *in.MaxAngle > 180 {

@@ -338,7 +338,13 @@ Klaudia's tool search, pay neither up front.
   the current pose: applies its Armature modifiers, bakes the deform of meshes parented with
   parent type Armature (`applied_parent_deform`), unparents its children where they stand,
   deletes it, and reports any constraint, modifier or driver variable that still pointed at it
-  or its armature data)
+  or its armature data), `spring_bake` (secondary motion for bone chains such as hair and tails:
+  simulates each chain root and its descendants following the animation under gravity, with
+  `stiffness` (default 0.1), `damping` (default 0.25: a swing settles to within 5% of the chain
+  length about 0.8 s after the motion stops at 24 fps), `drag`, `max_angle`, a settling
+  `preroll` and ellipsoid `colliders` riding on animated bones; keys quaternion rotations over
+  the frame range, replacing the chain's earlier keys on a rerun, and reports each chain's
+  `max_tip_lag` and any joint left more than 0.5 mm inside a collider)
 - **Godot & I/O**: `export_gltf` (whole scene, or just the `objects` named; textures embedded),
   `export_selected_gltf`, `set_godot_custom_properties`,
   `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import` (`target_size` scales an asset to metres)

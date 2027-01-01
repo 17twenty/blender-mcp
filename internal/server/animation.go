@@ -277,6 +277,7 @@ func (s *Server) registerAnimation() {
 		_, err := s.batch(ctx, req, "custom properties", bridge.Set(bridge.Obj(in.Object), vals))
 		return map[string]any{"object": in.Object, "properties_set": keys}, err
 	})
+	s.registerSpringBake()
 }
 
 func (s *Server) gltf(ctx context.Context, req *mcp.CallToolRequest, in gltfIn, selected bool) (any, error) {

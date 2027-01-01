@@ -47,7 +47,7 @@ func meshNames(v any) ([]string, error) {
 	return nil, fmt.Errorf("mesh is required: a hair object's name or a list of them")
 }
 
-func mat4(rows [][]float64) [4][4]float64 {
+func rowsToMat4(rows [][]float64) [4][4]float64 {
 	var m [4][4]float64
 	for i := 0; i < 4 && i < len(rows); i++ {
 		copy(m[i][:], rows[i])
@@ -209,7 +209,7 @@ func (s *Server) registerHairRig() {
 		if err != nil {
 			return nil, err
 		}
-		armInv, err := affineInverse(mat4(am.MW))
+		armInv, err := affineInverse(rowsToMat4(am.MW))
 		if err != nil {
 			return nil, fmt.Errorf("armature: %w", err)
 		}
@@ -223,7 +223,7 @@ func (s *Server) registerHairRig() {
 			if err != nil {
 				return nil, err
 			}
-			rest[i] = mat4(w.MW)
+			rest[i] = rowsToMat4(w.MW)
 			toArm := matMul(armInv, rest[i])
 			c32, err := decodeFloats(res[4+3*i])
 			if err != nil {

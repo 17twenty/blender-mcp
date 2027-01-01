@@ -10,6 +10,7 @@ the queue for the next fix round; fixed ones name the commit.
 |---|---|---|---|
 | G8 | The connected MCP (the shared install) does not list `blender_measure` or the other hill-climb tools: they are only in the worktree build, so a session using the shared server falls back to `blender_get` expressions | unrigging walkthrough | update the shared install (approved; after round 2) |
 | G18 | Nothing in the MCP can paint out part of a reference image (the photo's eyes, which projected onto the lids as pink rims). Done outside with a script on a copy (`hillclimb/run/ref_clean.py`, with Nick's approval) | cleaning the face reference | a per-view `exclude` list of ellipses/rects in `project_texture` that fills from the surrounding projected colour, so the reference stays untouched |
+| G23 | `spring_bake` stiffness depends on the substep count (the rest droop is ~0.04 m per joint at 4 substeps, 0.17 m at 1), and damping 0 still loses ~98% of a swing over 500 frames | writing G20 | scale the pull with substeps² (special-casing stiffness 1); an energy-conserving option if a tail should swing freely |
 
 ## Asset fixes, not tool gaps
 
@@ -26,6 +27,10 @@ the queue for the next fix round; fixed ones name the commit.
 | G15: strands shortened by `front_length` bent as sharply as a long strand over a third of the distance, so face-framing strands dropped over the eyes | shortened strands follow the full-length path and end sooner (`e19215f`) |
 | G16: a glass cornea showed the iris in no EEVEE setup (the probe is looked up by direction only, so it sees the pupil behind) | `create_material eye_cornea` (`8b1d356`): Fresnel glossy over Transparent, iris shows in EEVEE and Cycles |
 | G17: the hair material was a lighter, greyer brown in EEVEE (EEVEE ignores anisotropy and strand self-shadowing) | a separate EEVEE output in the hair material (`9b303e8`); EEVEE within ΔE 1–2 of Cycles, Cycles unchanged; no highlight band in EEVEE |
+| G19: the hair was rigid (bone-parented to the head) | `blender_hair_rig` (`a03bbda`): chains clustered from the strands, hair weighted to head + chains, rest pose exact |
+| G20: no secondary motion | `blender_spring_bake` (`68f1ec5`): position-based chains with bone-riding ellipsoid colliders, baked to quaternion keys; settles ~0.8 s after motion stops at the defaults |
+| G21: nothing measured interpenetration over an animation | `blender_check_intersections` (`f39c7b7`): per-frame depth from evaluated meshes, exact on the analytic test |
+| G22: `animate` ignored `interpolation` (keys always BEZIER in Blender 5.x) | each key's interpolation is set through the action's channelbag (`8d10612`) |
 | G2: nothing could smooth a region of a mesh (the wrist step) | `soft_deform` `smooth` op (`9971ee3`); curvature smoothing by default so a limb does not thin |
 | G3: front hair strands came out as long as the back | `hair_strands` `front_length` / `side_length` (`99e81de`) |
 | G4: `part_cover` erased the parting | `part_cover_fraction`, default 0.2, a quota per distance band (`99e81de`); the default drops from the old 0.5 share |

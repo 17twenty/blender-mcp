@@ -8,6 +8,7 @@ import (
 	_ "image/jpeg" // texture maps are often JPEG
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -341,9 +342,102 @@ func nodeValues(inputs, props map[string]any) map[string]any {
 		vals[k] = resolveRefs(v)
 	}
 	for k, v := range inputs {
-		vals["inputs["+bridge.Py(k)+"].default_value"] = resolveRefs(v)
+		// a numeric key is an index: Math and Vector Math name both
+		// operands "Value"/"Vector", so only an index reaches the second
+		key := bridge.Py(k)
+		if _, err := strconv.Atoi(k); err == nil {
+			key = k
+		}
+		vals["inputs["+key+"].default_value"] = resolveRefs(v)
 	}
 	return vals
+}
+
+type sockInfo struct {
+	Name       string `json:"name"`
+	Identifier string `json:"identifier"`
+	Enabled    bool   `json:"enabled"`
+}
+
+// pickSocket finds key among a node's sockets: an index, a unique
+// identifier (A_Color), or a name. Several nodes reuse a name across data
+// types (ShaderNodeMix has float, vector and colour sockets all called "A"),
+// and only the ones for the node's current type are enabled, so a name
+// picks the enabled socket first.
+func pickSocket(socks []sockInfo, key, kind, node string) (int, error) {
+	if i, err := strconv.Atoi(key); err == nil {
+		if i < 0 || i >= len(socks) {
+			return 0, fmt.Errorf("node %q has %d %s; index %d is out of range", node, len(socks), kind, i)
+		}
+		return i, nil
+	}
+	for i, sk := range socks {
+		if sk.Identifier == key {
+			return i, nil
+		}
+	}
+	first := -1
+	for i, sk := range socks {
+		if sk.Name == key {
+			if sk.Enabled {
+				return i, nil
+			}
+			if first < 0 {
+				first = i
+			}
+		}
+	}
+	if first >= 0 {
+		return first, nil
+	}
+	var names []string
+	for _, sk := range socks {
+		if sk.Enabled && !slices.Contains(names, sk.Name) {
+			names = append(names, sk.Name)
+		}
+	}
+	return 0, fmt.Errorf("node %q has no %s socket %q; it has: %s", node, strings.TrimSuffix(kind, "s"), key, strings.Join(names, ", "))
+}
+
+func (s *Server) nodeSockets(ctx context.Context, req *mcp.CallToolRequest, node, kind string) ([]sockInfo, error) {
+	res, err := s.batch(ctx, req, "", bridge.List(node+"."+kind, "name", "identifier", "enabled"))
+	if err != nil {
+		return nil, err
+	}
+	return decode[[]sockInfo](res[0])
+}
+
+// inputValues maps input socket keys to indexed default_value paths on node.
+func (s *Server) inputValues(ctx context.Context, req *mcp.CallToolRequest, node, nodeName string, inputs map[string]any) (map[string]any, error) {
+	vals := map[string]any{}
+	if len(inputs) == 0 {
+		return vals, nil
+	}
+	socks, err := s.nodeSockets(ctx, req, node, "inputs")
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range inputs {
+		i, err := pickSocket(socks, k, "inputs", nodeName)
+		if err != nil {
+			return nil, err
+		}
+		vals[fmt.Sprintf("inputs[%d].default_value", i)] = resolveRefs(v)
+	}
+	return vals, nil
+}
+
+// socketPath resolves key on node to an indexed socket path.
+func (s *Server) socketPath(ctx context.Context, req *mcp.CallToolRequest, node, nodeName, kind, key string) (string, error) {
+	socks, err := s.nodeSockets(ctx, req, node, kind)
+	if err != nil {
+		return "", err
+	}
+	i, err := pickSocket(socks, key, kind, nodeName)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s.%s[%d]", node, kind, i), nil
 }
 
 func (s *Server) registerNodes() {
@@ -413,7 +507,7 @@ func (s *Server) registerNodes() {
 		if err != nil {
 			return nil, err
 		}
-		vals := nodeValues(in.Inputs, in.Properties)
+		vals := nodeValues(nil, in.Properties)
 		if in.Name != "" {
 			vals["name"] = in.Name
 			vals["label"] = in.Name
@@ -421,6 +515,8 @@ func (s *Server) registerNodes() {
 		if in.Location != nil {
 			vals["location"] = in.Location
 		}
+		// Properties first: a node's type settings (Mix data_type) decide
+		// which of its sockets are enabled, and so which one a name means.
 		res, err := s.batch(ctx, req, "add node",
 			bridge.Call(tree+".nodes.new", in.Type),
 			bridge.Set("$0", vals),
@@ -429,31 +525,64 @@ func (s *Server) registerNodes() {
 			return nil, err
 		}
 		name, err := nameOf(res[2])
-		return map[string]any{"node": name, "type": in.Type}, err
+		if err != nil {
+			return nil, err
+		}
+		if len(in.Inputs) > 0 {
+			node := bridge.Item(tree+".nodes", name)
+			iv, err := s.inputValues(ctx, req, node, name, in.Inputs)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := s.batch(ctx, req, "set node inputs", bridge.Set(node, iv)); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{"node": name, "type": in.Type}, nil
 	})
 
 	add(s, &mcp.Tool{
 		Name:        "blender_set_node",
-		Description: "Set a node's input values and properties." + refsHelp,
+		Description: "Set a node's input values and properties. Inputs are named (the enabled socket wins when several share a name, as on Mix), by identifier (A_Color) or by index." + refsHelp,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in setNodeIn) (any, error) {
 		tree, err := in.path()
 		if err != nil {
 			return nil, err
 		}
-		_, err = s.batch(ctx, req, "set node", bridge.Set(bridge.Item(tree+".nodes", in.Node), nodeValues(in.Inputs, in.Properties)))
-		return map[string]any{"node": in.Node, "inputs": in.Inputs, "properties": in.Properties}, err
+		node := bridge.Item(tree+".nodes", in.Node)
+		if len(in.Properties) > 0 {
+			if _, err := s.batch(ctx, req, "set node", bridge.Set(node, nodeValues(nil, in.Properties))); err != nil {
+				return nil, err
+			}
+		}
+		if len(in.Inputs) > 0 {
+			iv, err := s.inputValues(ctx, req, node, in.Node, in.Inputs)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := s.batch(ctx, req, "set node", bridge.Set(node, iv)); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{"node": in.Node, "inputs": in.Inputs, "properties": in.Properties}, nil
 	})
 
 	add(s, &mcp.Tool{
 		Name:        "blender_link_nodes",
-		Description: "Connect an output socket of one node to an input socket of another (replacing whatever drove that input).",
+		Description: "Connect an output socket of one node to an input socket of another (replacing whatever drove that input). Sockets are named (the enabled one wins when several share a name), by identifier or by index.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in linkIn) (any, error) {
 		tree, err := in.path()
 		if err != nil {
 			return nil, err
 		}
-		from := socket(bridge.Item(tree+".nodes", in.FromNode), "outputs", in.FromSocket)
-		to := socket(bridge.Item(tree+".nodes", in.ToNode), "inputs", in.ToSocket)
+		from, err := s.socketPath(ctx, req, bridge.Item(tree+".nodes", in.FromNode), in.FromNode, "outputs", in.FromSocket)
+		if err != nil {
+			return nil, err
+		}
+		to, err := s.socketPath(ctx, req, bridge.Item(tree+".nodes", in.ToNode), in.ToNode, "inputs", in.ToSocket)
+		if err != nil {
+			return nil, err
+		}
 		_, err = s.batch(ctx, req, "link nodes", bridge.Call(tree+".links.new", bridge.Ref(from), bridge.Ref(to)))
 		return map[string]any{"linked": in.FromNode + "." + in.FromSocket + " → " + in.ToNode + "." + in.ToSocket}, err
 	})

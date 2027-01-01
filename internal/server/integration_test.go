@@ -203,7 +203,9 @@ func TestHeadlessIntegration(t *testing.T) {
 				t.Errorf("want parented and still at y 3: %s", r.text)
 			}
 		}},
-		{tool: "blender_get_object_info", args: map[string]any{"name": "Nope"}, wantErr: "not found"},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Nope"}, wantErr: `no object "Nope" in this file`},
+		// A near miss names the real object instead of a 40-line traceback.
+		{tool: "blender_get_object_info", args: map[string]any{"name": "crate"}, wantErr: `did you mean "Crate"`},
 
 		// Mesh editing and modifiers
 		{tool: "blender_edit_mesh", args: map[string]any{"object": "Crate", "operations": []map[string]any{{"operator": "mesh.subdivide", "kwargs": map[string]any{"number_cuts": 1}}}}, check: func(t *testing.T, r result) {
@@ -275,6 +277,37 @@ func TestHeadlessIntegration(t *testing.T) {
 			}
 		}},
 		{tool: "blender_list_nodes", args: map[string]any{}, wantErr: "exactly one of"},
+		// ShaderNodeMix has float, vector and colour sockets all named A
+		// and B; in RGBA mode a name means the colour one, the only enabled.
+		{tool: "blender_add_node", args: map[string]any{"material": "Wood", "type": "ShaderNodeMix", "name": "Tint", "properties": map[string]any{"data_type": "RGBA"},
+			"inputs": map[string]any{"A": []float64{0.25, 0.5, 0.75, 1}, "Factor": 0.3}}},
+		{tool: "blender_link_nodes", args: map[string]any{"material": "Wood", "from_node": "Grain", "from_socket": "Color", "to_node": "Tint", "to_socket": "B"}},
+		{tool: "blender_link_nodes", args: map[string]any{"material": "Wood", "from_node": "Tint", "from_socket": "Result", "to_node": "Principled BSDF", "to_socket": "Base Color"}},
+		// A socket index passed as a number, as agents do for shared names,
+		// used to fail schema validation before the call ran.
+		{tool: "blender_link_nodes", args: map[string]any{"material": "Wood", "from_node": "Grain", "from_socket": "Color", "to_node": "Tint", "to_socket": 7}},
+		{tool: "blender_get_node", args: map[string]any{"material": "Wood", "node": "Tint"}, check: func(t *testing.T, r result) {
+			ins, _ := r.json["inputs"].([]any)
+			var gotA, gotB, gotF bool
+			for _, x := range ins {
+				m := x.(map[string]any)
+				switch {
+				case m["name"] == "A" && m["type"] == "RGBA":
+					v, _ := m["value"].([]any)
+					gotA = len(v) == 4 && near(num(v[0]), 0.25) && near(num(v[2]), 0.75)
+				case m["name"] == "B" && m["type"] == "RGBA":
+					gotB = m["linked"] == true
+				case m["name"] == "Factor" && m["type"] == "VALUE":
+					gotF = near(num(m["value"]), 0.3)
+				}
+			}
+			if !gotA || !gotB || !gotF {
+				t.Errorf("colour A set %v, colour B linked %v, factor %v: %s", gotA, gotB, gotF, r.text)
+			}
+		}},
+		{tool: "blender_set_node", args: map[string]any{"material": "Wood", "node": "Tint", "inputs": map[string]any{"A_Color": []float64{1, 0, 0, 1}, "7": []float64{0, 1, 0, 1}}}},
+		{tool: "blender_set_node", args: map[string]any{"material": "Wood", "node": "Tint", "inputs": map[string]any{"Colour": 1.0}}, wantErr: "no input socket \"Colour\""},
+		{tool: "blender_set_node", args: map[string]any{"material": "Wood", "node": "Tint", "inputs": map[string]any{"99": 1.0}}, wantErr: "out of range"},
 		{tool: "blender_list_materials", check: func(t *testing.T, r result) {
 			if !strings.Contains(r.text, `"name":"Wood"`) {
 				t.Errorf("got %s", r.text)
@@ -428,6 +461,101 @@ func TestHeadlessIntegration(t *testing.T) {
 				t.Errorf("torso dimensions %v, want [0.36 0.22 0.5]", d)
 			}
 		}},
+		{tool: "blender_add_modifier", args: map[string]any{"object": "Torso", "type": "SUBSURF", "name": "Smooth", "settings": map[string]any{"levels": 1}}},
+		// Measure reads the mesh as it renders, in world space, not its cage:
+		// subdivision eases the 0.28 waist ring toward its 0.36 and 0.34
+		// neighbours. A cut above the shoulders hits nothing.
+		{tool: "blender_measure", args: map[string]any{"objects": []string{"Torso"}, "heights": []float64{1.1, 2}, "per_object": true}, check: func(t *testing.T, r result) {
+			mn, mx := vec(r.json["min"]), vec(r.json["max"])
+			if mx[2] > 1.4+1e-3 || mn[2] < 0.9-1e-3 || mx[0] > -14+0.18+1e-3 || mn[0] < -14-0.18-1e-3 {
+				t.Errorf("world bounds %v..%v, want inside x -14±0.18, z 0.9..1.4", mn, mx)
+			}
+			cuts, _ := r.json["cuts"].([]any)
+			if len(cuts) != 1 {
+				t.Fatalf("want one cut (z=2 misses), got %s", r.text)
+			}
+			c := cuts[0].(map[string]any)
+			if w := num(c["width"]); w <= 0.285 || w > 0.32 {
+				t.Errorf("subdivided waist width %v, want about 0.30 (cage ring 0.28)", w)
+			}
+			if m, _ := r.json["missed_heights"].([]any); len(m) != 1 || num(m[0]) != 2 {
+				t.Errorf("missed_heights %v, want [2]", r.json["missed_heights"])
+			}
+			objs, _ := r.json["objects"].([]any)
+			if len(objs) != 1 || num(objs[0].(map[string]any)["vertices"]) <= 48*3 {
+				t.Errorf("want the subdivided (evaluated) vertex count, got %v", r.json["objects"])
+			}
+		}},
+		{tool: "blender_remove_modifier", args: map[string]any{"object": "Torso", "modifier": "Smooth"}},
+		// A groom grown on a skull: every strand a ribbon of 2×segments
+		// vertices, carrying root-to-tip and per-strand attributes, hanging
+		// below the crown and never inside the skull.
+		{tool: "blender_create_material", args: map[string]any{"name": "HairMat", "color": []float64{0.2, 0.12, 0.06}}},
+		{tool: "blender_hair_strands", args: map[string]any{"name": "Groom", "material": "HairMat", "count": 60, "segments": 8, "length": 0.3,
+			"skull":   map[string]any{"center": []float64{20, 0, 1.5}, "radii": []float64{0.08, 0.1, 0.09}},
+			"front_z": 1.55, "side_z": 1.49, "back_z": 1.45, "part_width": 0.004, "clumps": 6, "clump": 0.3, "seed": 3}, check: func(t *testing.T, r result) {
+			if num(r.json["strands"]) != 60 || num(r.json["vertices"]) != 60*8*2 || num(r.json["faces"]) != 60*7 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["Groom"].data.attributes["hair_root_tip"]`, "props": []string{"data_type", "domain"}}, check: func(t *testing.T, r result) {
+			if r.json["data_type"] != "FLOAT" || r.json["domain"] != "POINT" {
+				t.Errorf("hair_root_tip attribute: %s", r.text)
+			}
+		}},
+		// HairUV runs across each ribbon (U) and root to tip (V): the first
+		// face's corners are root-left, root-right, then a step up the strand.
+		{tool: "blender_execute_python", args: map[string]any{"code": `me = bpy.data.objects["Groom"].data
+uv = me.uv_layers["HairUV"].data
+_result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, check: func(t *testing.T, r result) {
+			res, _ := r.json["result"].([]any)
+			if len(res) != 5 {
+				t.Fatalf("got %s", r.text)
+			}
+			c := func(i int) []float64 { return vec(res[i]) }
+			if c(0)[0] != 0 || c(1)[0] != 1 || c(0)[1] != 0 || c(2)[1] <= 0 || math.Abs(num(res[4])-1) > 1e-6 {
+				t.Errorf("HairUV corners %v %v %v, max V %v", c(0), c(1), c(2), res[4])
+			}
+		}},
+		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["Groom"].data.attributes["hair_root_tip"]`, "props": []string{"data_type", "domain"}}, check: func(t *testing.T, r result) {
+			if r.json["data_type"] != "FLOAT" || r.json["domain"] != "POINT" {
+				t.Errorf("hair_root_tip attribute: %s", r.text)
+			}
+		}},
+		{tool: "blender_measure", args: map[string]any{"objects": []string{"Groom"}, "heights": []float64{1.5}}, check: func(t *testing.T, r result) {
+			mn, mx := vec(r.json["min"]), vec(r.json["max"])
+			if mx[2] > 1.5+0.09+0.01 || mn[2] > 1.40 {
+				t.Errorf("groom z %.3f..%.3f: want it to start at the crown and hang below the skull", mn[2], mx[2])
+			}
+			cuts, _ := r.json["cuts"].([]any)
+			if len(cuts) != 1 || num(cuts[0].(map[string]any)["width"]) < 0.16 {
+				t.Errorf("at the skull's equator the hair should be wider than the skull: %s", r.text)
+			}
+		}},
+		{tool: "blender_hair_strands", args: map[string]any{"name": "Bad", "length": 0.3,
+			"skull": map[string]any{"center": []float64{20, 0, 1.5}, "radii": []float64{0.08, 0.1, 0.09}}, "front_z": 3, "side_z": 3, "back_z": 3}, wantErr: "no roots"},
+		{tool: "blender_delete_object", args: map[string]any{"name": "Groom"}},
+		// Soft deform works in world space through the object's transform:
+		// a ball scaled 2x and moved to x 30 gets its front (-Y) pushed out
+		// 5 cm, mirrored ears pulled out sideways, and nothing else moves.
+		{tool: "blender_create_object", args: map[string]any{"type": "UV_SPHERE", "name": "SoftBall", "size": 0.05, "location": []float64{30, 0, 1}, "scale": []float64{2, 2, 2}}},
+		{tool: "blender_soft_deform", args: map[string]any{"object": "SoftBall", "ops": []map[string]any{
+			{"center": []float64{30, -0.1, 1}, "radius": 0.06, "offset": []float64{0, -0.05, 0}},
+			{"center": []float64{30.1, 0, 1}, "radius": 0.04, "offset": []float64{0.02, 0, 0}, "mirror_x": false},
+		}}, check: func(t *testing.T, r result) {
+			if num(r.json["moved"]) == 0 || math.Abs(num(r.json["largest_move"])-0.05) > 0.002 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_measure", args: map[string]any{"objects": []string{"SoftBall"}, "base": true}, check: func(t *testing.T, r result) {
+			mn, mx := vec(r.json["min"]), vec(r.json["max"])
+			if math.Abs(mn[1]+0.15) > 0.003 || math.Abs(mx[0]-30.12) > 0.003 || math.Abs(mx[1]-0.1) > 0.002 || math.Abs(mx[2]-1.1) > 0.002 {
+				t.Errorf("deformed ball bounds %v..%v, want front at y -0.15, side at x 30.12, back and top untouched", mn, mx)
+			}
+		}},
+		{tool: "blender_soft_deform", args: map[string]any{"object": "SoftBall", "ops": []map[string]any{{"center": []float64{30, 0, 1}, "radius": 0}}}, wantErr: "must be positive"},
+		{tool: "blender_soft_deform", args: map[string]any{"object": "SoftBall", "ops": []map[string]any{{"center": []float64{30, 0, 1}, "radius": 1, "falloff": "BOUNCY"}}}, wantErr: "want SMOOTH"},
+		{tool: "blender_delete_object", args: map[string]any{"name": "SoftBall"}},
 		{tool: "blender_mesh_check", args: map[string]any{"object": "Torso"}, check: func(t *testing.T, r result) {
 			if r.json["clean"] != true || num(r.json["inward_faces"]) != 0 {
 				t.Errorf("a capped loft should be a clean closed solid facing out: %s", r.text)
@@ -653,6 +781,54 @@ func TestHeadlessIntegration(t *testing.T) {
 			}
 		}},
 		{tool: "blender_pose_bone", args: map[string]any{"armature": "LimbRig", "bone": "lower", "reset": true}},
+		// A rigid part (an eye, a prop in the hand) follows one bone: parked
+		// at the limb's tip, it stays put at rest and swings with the bone.
+		{tool: "blender_create_object", args: map[string]any{"type": "CUBE", "name": "Tip", "location": []float64{15, 0, 4.2}, "size": 0.1}},
+		{tool: "blender_set_parent", args: map[string]any{"child": "Tip", "parent": "LimbRig", "bone": "lower"}, check: func(t *testing.T, r result) {
+			if r.json["bone"] != "lower" {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Tip"}, check: func(t *testing.T, r result) {
+			if w := vec(r.json["world_location"]); r.json["parent_bone"] != "lower" || !near(w[0], 15) || !near(w[2], 4.2) {
+				t.Errorf("want bone-parented and still at (15, 0, 4.2): %s", r.text)
+			}
+		}},
+		{tool: "blender_pose_bone", args: map[string]any{"armature": "LimbRig", "bone": "lower", "rotation": []float64{90, 0, 0}}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Tip"}, check: func(t *testing.T, r result) {
+			// The lower bone pivots at z 2; bent 90° the tip lies 2.2 out along ±Y.
+			if w := vec(r.json["world_location"]); math.Abs(math.Abs(w[1])-2.2) > 0.01 || !near(w[2], 2) {
+				t.Errorf("tip did not follow the bone: %v", w)
+			}
+		}},
+		{tool: "blender_pose_bone", args: map[string]any{"armature": "LimbRig", "bone": "lower", "reset": true}},
+		// A bone constraint aims the bone (eyes at a gaze target): the tip,
+		// 2.2 along "lower" from its head at z 2, swings round to face the
+		// goal straight out along -Y, and comes back when it is removed.
+		{tool: "blender_create_object", args: map[string]any{"type": "EMPTY", "name": "Goal", "location": []float64{15, -5, 2}}},
+		{tool: "blender_add_constraint", args: map[string]any{"object": "LimbRig", "bone": "lower", "type": "DAMPED_TRACK", "target": "Goal", "name": "Aim"}, check: func(t *testing.T, r result) {
+			if r.json["bone"] != "lower" || r.json["type"] != "DAMPED_TRACK" {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Tip"}, check: func(t *testing.T, r result) {
+			if w := vec(r.json["world_location"]); !near(w[0], 15) || math.Abs(w[1]+2.2) > 0.01 || !near(w[2], 2) {
+				t.Errorf("tip should face the goal at (15, -2.2, 2): %v", w)
+			}
+		}},
+		{tool: "blender_remove_constraint", args: map[string]any{"object": "LimbRig", "bone": "lower", "constraint": "Aim"}},
+		{tool: "blender_get_object_info", args: map[string]any{"name": "Tip"}, check: func(t *testing.T, r result) {
+			if w := vec(r.json["world_location"]); !near(w[1], 0) || !near(w[2], 4.2) {
+				t.Errorf("tip should be back at rest: %v", w)
+			}
+		}},
+		{tool: "blender_add_constraint", args: map[string]any{"object": "LimbRig", "bone": "nope", "type": "DAMPED_TRACK", "target": "Goal"}, wantErr: "nope"},
+		{tool: "blender_add_constraint", args: map[string]any{"object": "LimbRig", "bone": "lower", "type": "COPY_ROTATION", "target": "LimbRig", "subtarget": "nope"}, wantErr: "nope"},
+		{tool: "blender_add_constraint", args: map[string]any{"object": "LimbRig", "bone": "lower", "type": "COPY_ROTATION", "subtarget": "upper"}, wantErr: "subtarget needs target"},
+		{tool: "blender_delete_object", args: map[string]any{"name": "Goal"}},
+		{tool: "blender_set_parent", args: map[string]any{"child": "Tip", "parent": "LimbRig", "bone": "nope"}, wantErr: "nope"},
+		{tool: "blender_set_parent", args: map[string]any{"child": "Tip", "bone": "lower"}, wantErr: "bone needs parent"},
+		{tool: "blender_delete_object", args: map[string]any{"name": "Tip"}},
 		// The same limb, split along every edge (each face its own piece,
 		// as imported meshes often are).
 		{tool: "blender_duplicate_object", args: map[string]any{"name": "Limb", "new_name": "LimbSplit"}},
@@ -743,6 +919,24 @@ func TestHeadlessIntegration(t *testing.T) {
 				t.Fatalf("no image: %s", r.text)
 			}
 		}},
+		{tool: "blender_render", args: map[string]any{"engine": "eevee", "resolution_x": 96, "resolution_y": 64, "path": filepath.Join(dir, "small.png")}, check: func(t *testing.T, r result) {
+			// "eevee" used to reach Blender unmapped and fail with a TypeError.
+			f, err := os.Open(filepath.Join(dir, "small.png"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			cfg, err := png.DecodeConfig(f)
+			if err != nil || cfg.Width != 96 || cfg.Height != 64 {
+				t.Errorf("render size %dx%d (%v), want 96x64", cfg.Width, cfg.Height, err)
+			}
+		}},
+		{tool: "blender_get", args: map[string]any{"path": "bpy.context.scene.render", "props": []string{"resolution_x", "resolution_y"}}, check: func(t *testing.T, r result) {
+			if num(r.json["resolution_x"]) == 96 || num(r.json["resolution_y"]) == 64 {
+				t.Errorf("the one-off resolution stuck to the scene: %s", r.text)
+			}
+		}},
+		{tool: "blender_render", args: map[string]any{"engine": "VRAY"}, wantErr: "want CYCLES, EEVEE or WORKBENCH"},
 		{tool: "blender_render", args: map[string]any{"resolution_percentage": 50, "path": filepath.Join(dir, "render.png")}, check: func(t *testing.T, r result) {
 			if r.image == nil {
 				t.Fatalf("no image: %s", r.text)

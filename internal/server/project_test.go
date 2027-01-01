@@ -128,7 +128,7 @@ func TestProjectGraphErrors(t *testing.T) {
 		name, want string
 		in         projectIn
 	}{
-		{"no scale", "scale is metres per pixel", projectIn{Image: "a.png", Views: ok}},
+		{"no scale", "no scale", projectIn{Image: "a.png", Views: ok}},
 		{"no views", "at least one view", projectIn{Image: "a.png", Scale: 1}},
 		{"bad view", "not FRONT, BACK, LEFT or RIGHT", projectIn{Image: "a.png", Scale: 1, Views: []projView{{View: "TOP", Origin: []float64{0, 0}}}}},
 		{"twice", "given twice", projectIn{Image: "a.png", Scale: 1, Views: append(ok, ok...)}},
@@ -142,5 +142,46 @@ func TestProjectGraphErrors(t *testing.T) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// A view with its own scale (a face close-up) maps with it, not the shared one.
+func TestProjectGraphPerViewScale(t *testing.T) {
+	sizes := map[string]image.Point{"sheet.png": {300, 100}, "face.png": {100, 200}}
+	in := projectIn{Image: "sheet.png", Scale: 0.04, Background: []int{240, 240, 240}, Views: []projView{
+		{View: "FRONT", Image: "face.png", Scale: 0.001, Origin: []float64{50, 1500}},
+		{View: "LEFT", Origin: []float64{150, 50}, Region: []int{100, 0, 100, 100}},
+	}}
+	nodes, links, _, err := projectGraph(in, sizes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if px, py := pixelOf(t, nodes, "Front", sizes["face.png"], [3]float64{0.01, 0, 1.49}); math.Abs(px-60) > 1e-9 || math.Abs(py-10) > 1e-9 {
+		t.Errorf("face view samples (%g, %g), want (60, 10) at 1 mm/px", px, py)
+	}
+	if px, _ := pixelOf(t, nodes, "Left", sizes["sheet.png"], [3]float64{0, 0.4, 0}); math.Abs(px-140) > 1e-9 {
+		t.Errorf("sheet view samples x %g, want 140 at the shared 4 cm/px", px)
+	}
+	has := map[string]bool{}
+	for _, n := range nodes {
+		has[strings.TrimPrefix(n.Name, projPrefix)] = true
+	}
+	for _, want := range []string{"Fallback", "Front Masked", "Front BG Dist", "Left In 0", "Left Cov 3", "Left Masked"} {
+		if !has[want] {
+			t.Errorf("missing node %q", want)
+		}
+	}
+	if has["Front In 0"] {
+		t.Error("a view without a region got region nodes")
+	}
+	for _, l := range links {
+		if l.To == projPrefix+"Front Back" || l.To == projPrefix+"Result" {
+			if !strings.HasSuffix(l.From, "Masked") && !strings.HasPrefix(l.From, projPrefix+"Side") && !strings.Contains(l.From, "Weight") {
+				t.Errorf("blend reads %s, not a masked view", l.From)
+			}
+		}
+	}
+	if _, _, _, err := projectGraph(projectIn{Image: "sheet.png", Scale: 0.04, Views: []projView{{View: "FRONT", Origin: []float64{0, 0}, Region: []int{0, 0, 0, 10}}}}, sizes); err == nil {
+		t.Error("an empty region should fail")
 	}
 }

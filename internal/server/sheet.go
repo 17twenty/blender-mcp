@@ -123,7 +123,10 @@ func (s *Server) contactSheet(ctx context.Context, req *mcp.CallToolRequest, in 
 		}
 	}
 	size = min(max(size, 64), 1024)
-	engine := strings.ToUpper(or(in.Engine, "BLENDER_WORKBENCH"))
+	engine, err := renderEngine(or(in.Engine, "WORKBENCH"))
+	if err != nil {
+		return nil, err
+	}
 
 	// Save what the renders change; put it back however this ends.
 	res, err := s.batch(ctx, req, "", bridge.Get(scenePath).Props(map[string]string{

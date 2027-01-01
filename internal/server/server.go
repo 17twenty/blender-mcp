@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -68,9 +69,38 @@ func unwrapParams(next mcp.MethodHandler) mcp.MethodHandler {
 					call.Params.Arguments = inner
 				}
 			}
+			if call.Params.Name == "blender_link_nodes" {
+				call.Params.Arguments = socketIndexesAsStrings(call.Params.Arguments)
+			}
 		}
 		return next(ctx, method, req)
 	}
+}
+
+// socketIndexesAsStrings turns from_socket: 0 into "0". Sockets are named
+// by string, and an index is the only way to reach a socket whose name is
+// shared, so agents pass it as a number; schema validation refused that
+// before the call ran.
+func socketIndexesAsStrings(args json.RawMessage) json.RawMessage {
+	var m map[string]any
+	if json.Unmarshal(args, &m) != nil {
+		return args
+	}
+	changed := false
+	for _, k := range []string{"from_socket", "to_socket"} {
+		if f, ok := m[k].(float64); ok && f == float64(int(f)) {
+			m[k] = strconv.Itoa(int(f))
+			changed = true
+		}
+	}
+	if !changed {
+		return args
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return args
+	}
+	return out
 }
 
 // pythonOff answers a call to blender_execute_python when

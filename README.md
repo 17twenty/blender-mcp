@@ -282,7 +282,11 @@ Klaudia's tool search, pay neither up front.
   `join_objects`, `apply_transform`, `set_origin`, `shade`, `set_visibility`,
   `create_collection`, `move_to_collection`
 - **Mesh**: `edit_mesh` (any `mesh.*` operator in edit mode), `uv_unwrap`, `boolean`,
-  `loft` (skin cross-sections into torsos, limbs and hulls; superellipse or point rings)
+  `loft` (skin cross-sections into torsos, limbs and hulls; superellipse or point rings),
+  `hair_strands` (grow a mesh groom of tapered ribbon strands on a skull ellipsoid: hairline,
+  parting, gravity, clumping, frizz and body colliders, a hemline cut and part cover, with
+  root-to-tip attributes and a HairUV map for shading), `soft_deform` (proportional edits: move or
+  scale the vertices in a soft region, mirrored if asked, to sculpt existing geometry)
 - **Modifiers**: `add_modifier`, `set_modifier`, `get_modifier`, `apply_modifier`, `remove_modifier`
 - **Materials**: `create_material`, `assign_material`, `set_material_color`,
   `set_material_pbr`, `list_materials`, `add_texture` (colour, roughness, metallic, normal or
@@ -314,7 +318,9 @@ Klaudia's tool search, pay neither up front.
   from front/side/back views projected in world space and blended by facing, no UVs needed);
   `reference_image` (measure a turnaround sheet: scale, per-view origin and region, matching
   orthographic cameras, outline width at given heights); `inflate_silhouette` (a rounded,
-  closed solid from an outline polygon or an image region, for hands, ears and leaves)
+  closed solid from an outline polygon or an image region, for hands, ears and leaves);
+  `measure` (world-space bounds and height of meshes as rendered, and their width/depth at
+  given heights, to check against `reference_image`)
 - **Escape hatches**: `get`, `set`, `call_operator` (any data path or operator),
   `execute_python`, and `api_docs` to look up a type, property, enum value or operator argument
   in the running Blender's own API (exact for its version, offline) before guessing one

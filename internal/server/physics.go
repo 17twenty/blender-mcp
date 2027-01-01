@@ -52,16 +52,28 @@ type setCameraIn struct {
 }
 
 type constraintIn struct {
-	Object   string         `json:"object"`
-	Type     string         `json:"type" jsonschema:"TRACK_TO (always face the target: cameras, lights), DAMPED_TRACK, COPY_LOCATION, COPY_ROTATION, CHILD_OF, FOLLOW_PATH (target a curve), LIMIT_LOCATION, FLOOR, ..."`
-	Target   string         `json:"target,omitempty" jsonschema:"target object"`
-	Name     string         `json:"name,omitempty"`
-	Settings map[string]any `json:"settings,omitempty" jsonschema:"constraint properties, e.g. {\"influence\": 0.5}; FOLLOW_PATH {\"use_curve_follow\": true}"`
+	Object    string         `json:"object"`
+	Bone      string         `json:"bone,omitempty" jsonschema:"constrain this pose bone of the armature object instead of the object itself: eye aim (DAMPED_TRACK), IK chains, COPY_ROTATION between bones"`
+	Type      string         `json:"type" jsonschema:"TRACK_TO (always face the target: cameras, lights), DAMPED_TRACK, COPY_LOCATION, COPY_ROTATION, CHILD_OF, FOLLOW_PATH (target a curve), LIMIT_LOCATION, FLOOR, IK, ..."`
+	Target    string         `json:"target,omitempty" jsonschema:"target object"`
+	Subtarget string         `json:"subtarget,omitempty" jsonschema:"when the target is an armature: aim at or copy this bone of it"`
+	Name      string         `json:"name,omitempty"`
+	Settings  map[string]any `json:"settings,omitempty" jsonschema:"constraint properties, e.g. {\"influence\": 0.5}; FOLLOW_PATH {\"use_curve_follow\": true}; IK {\"chain_count\": 2}"`
 }
 
 type removeConstraintIn struct {
 	Object     string `json:"object"`
+	Bone       string `json:"bone,omitempty" jsonschema:"the pose bone that has the constraint"`
 	Constraint string `json:"constraint"`
+}
+
+// constraintOwner is the Python path of what owns the constraints: the
+// object, or one of its pose bones.
+func constraintOwner(object, bone string) string {
+	if bone == "" {
+		return bridge.Obj(object)
+	}
+	return bridge.Item(bridge.Obj(object)+".pose.bones", bone)
 }
 
 type textIn struct {
@@ -742,7 +754,7 @@ func (s *Server) registerCameraExtras() {
 
 	add(s, &mcp.Tool{
 		Name:        "blender_add_constraint",
-		Description: "Add a constraint: make a camera or light always face a target (TRACK_TO), follow a curve, copy another object's transform, stay above a floor, and so on.",
+		Description: "Add a constraint: make a camera or light always face a target (TRACK_TO), follow a curve, copy another object's transform, stay above a floor, and so on. Give bone to constrain a pose bone (eye aim, IK) and subtarget to aim at a bone.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in constraintIn) (any, error) {
 		typ := strings.ToUpper(in.Type)
 		vals := map[string]any{}
@@ -752,35 +764,64 @@ func (s *Server) registerCameraExtras() {
 		if in.Target != "" {
 			vals["target"] = bridge.Ref(bridge.Obj(in.Target))
 		}
-		if typ == "TRACK_TO" {
+		if in.Subtarget != "" {
+			if in.Target == "" {
+				return nil, fmt.Errorf("subtarget needs target: the armature that has bone %q", in.Subtarget)
+			}
+			vals["subtarget"] = in.Subtarget
+		}
+		if typ == "TRACK_TO" && in.Bone == "" {
 			// Cameras and lights look down -Z with +Y up; Blender's
-			// default (track Y, up Z) points them sideways.
+			// default (track Y, up Z) points them sideways. Bones aim
+			// down their own Y, which is the default.
 			vals["track_axis"], vals["up_axis"] = "TRACK_NEGATIVE_Z", "UP_Y"
 		}
 		for k, v := range in.Settings {
 			vals[k] = resolveRefs(v)
 		}
-		res, err := s.batch(ctx, req, "add constraint",
-			bridge.Call(bridge.Obj(in.Object)+".constraints.new", typ),
-			bridge.Set("$0", vals),
-			bridge.Get("$0", "name", "type"))
+		steps := []bridge.Step{}
+		if in.Bone != "" {
+			// Look the bone up first: a wrong name fails as a KeyError
+			// naming it, not as a constraint on nothing.
+			steps = append(steps, bridge.Get(constraintOwner(in.Object, in.Bone), "name"))
+		}
+		if in.Subtarget != "" {
+			steps = append(steps, bridge.Get(bridge.Item(bridge.Obj(in.Target)+".data.bones", in.Subtarget), "name"))
+		}
+		n := len(steps)
+		ref := fmt.Sprintf("$%d", n)
+		steps = append(steps,
+			bridge.Call(constraintOwner(in.Object, in.Bone)+".constraints.new", typ),
+			bridge.Set(ref, vals),
+			bridge.Get(ref, "name", "type"))
+		res, err := s.batch(ctx, req, "add constraint", steps...)
 		if err != nil {
 			return nil, err
 		}
-		got, err := decode[map[string]any](res[2])
+		got, err := decode[map[string]any](res[n+2])
 		if err != nil {
 			return nil, err
 		}
 		got["object"], got["target"] = in.Object, in.Target
+		if in.Bone != "" {
+			got["bone"] = in.Bone
+		}
+		if in.Subtarget != "" {
+			got["subtarget"] = in.Subtarget
+		}
 		return got, nil
 	})
 
 	add(s, &mcp.Tool{
 		Name:        "blender_remove_constraint",
-		Description: "Remove a constraint from an object.",
+		Description: "Remove a constraint from an object, or from one of its pose bones.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in removeConstraintIn) (any, error) {
-		path := bridge.Obj(in.Object) + ".constraints"
+		path := constraintOwner(in.Object, in.Bone) + ".constraints"
 		_, err := s.batch(ctx, req, "remove constraint", bridge.Call(path+".remove", bridge.Ref(bridge.Item(path, in.Constraint))))
-		return map[string]any{"removed": in.Constraint, "object": in.Object}, err
+		out := map[string]any{"removed": in.Constraint, "object": in.Object}
+		if in.Bone != "" {
+			out["bone"] = in.Bone
+		}
+		return out, err
 	})
 }

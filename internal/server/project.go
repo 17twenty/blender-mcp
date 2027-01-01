@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -20,6 +21,8 @@ type projView struct {
 	View   string    `json:"view" jsonschema:"FRONT (camera at -Y), BACK (+Y), LEFT (-X) or RIGHT (+X)"`
 	Image  string    `json:"image,omitempty" jsonschema:"image for this view (default: the shared image)"`
 	Origin []float64 `json:"origin" jsonschema:"[px, py]: pixel (y down) of the world origin in this view, e.g. between the feet; blender_reference_image returns it"`
+	Scale  float64   `json:"scale,omitempty" jsonschema:"metres per pixel for this view's image (default: the shared scale), e.g. a face close-up mixed with a turnaround"`
+	Region []int     `json:"region,omitempty" jsonschema:"[x, y, w, h] pixels: only this part of the image belongs to the view (a turnaround's front figure); outside it the material's own colour shows"`
 }
 
 type projectIn struct {
@@ -29,6 +32,8 @@ type projectIn struct {
 	Views          []projView `json:"views"`
 	FrontBackBlend float64    `json:"front_back_blend,omitempty" jsonschema:"normal Y range over which front blends into back (default 0.15)"`
 	SideBlend      []float64  `json:"side_blend,omitempty" jsonschema:"[from, to] |normal X| range over which the front or back fades into the side view (default [0.6, 0.9])"`
+	Background     []int      `json:"background,omitempty" jsonschema:"[r, g, b] 0-255: the photo's backdrop. Where a view samples it (the model is wider than the photo), the material's own colour shows instead"`
+	Tolerance      float64    `json:"tolerance,omitempty" jsonschema:"how far (RGB distance, 0-441) a pixel must be from background to count as subject (default 30)"`
 }
 
 type projNode struct {
@@ -60,8 +65,18 @@ var viewAxes = map[string]struct {
 // projectGraph plans the nodes and links, ending in the node whose output
 // mixResult is the projected colour. sizes maps image path to its pixel size.
 func projectGraph(in projectIn, sizes map[string]image.Point) (nodes []projNode, links []projLink, out string, err error) {
-	if in.Scale <= 0 {
+	if in.Scale < 0 {
 		return nil, nil, "", fmt.Errorf("scale is metres per pixel and must be positive, got %g", in.Scale)
+	}
+	if len(in.Background) != 0 && len(in.Background) != 3 {
+		return nil, nil, "", fmt.Errorf("background must be [r, g, b] 0-255, got %v", in.Background)
+	}
+	tol := in.Tolerance
+	if tol == 0 {
+		tol = 30
+	}
+	if tol < 0 || tol > 441 {
+		return nil, nil, "", fmt.Errorf("tolerance is an RGB distance, 0-441, got %g", tol)
 	}
 	if len(in.Views) == 0 {
 		return nil, nil, "", fmt.Errorf("give at least one view")
@@ -84,6 +99,9 @@ func projectGraph(in projectIn, sizes map[string]image.Point) (nodes []projNode,
 	link := func(from, o, to, i string) {
 		links = append(links, projLink{projPrefix + from, o, projPrefix + to, i})
 	}
+	// Fallback carries the colour the material had before (the tool links
+	// it in): every view shows it where it has no real subject to project.
+	node("Fallback", "ShaderNodeMix", nil, map[string]any{"data_type": "RGBA", "inputs[0].default_value": 0.0})
 	node("Geometry", "ShaderNodeNewGeometry", nil, nil)
 	node("Position", "ShaderNodeSeparateXYZ", nil, nil)
 	node("Normal", "ShaderNodeSeparateXYZ", nil, nil)
@@ -112,25 +130,83 @@ func projectGraph(in projectIn, sizes map[string]image.Point) (nodes []projNode,
 		if len(v.Origin) != 2 {
 			return nil, nil, "", fmt.Errorf("view %s: origin must be [px, py]", name)
 		}
+		sc := v.Scale
+		if sc == 0 {
+			sc = in.Scale
+		}
+		if sc <= 0 {
+			return nil, nil, "", fmt.Errorf("view %s: no scale (set scale, or the view's own, in metres per pixel)", name)
+		}
 		w, h := float64(size.X), float64(size.Y)
 		// u = ox/W + sign*h/(scale*W); v counts up from the bottom in
 		// Blender, so v = 1 - oy/H + z/(scale*H).
 		title := strings.ToUpper(name[:1]) + strings.ToLower(name[1:])
 		node(title+" UV", "ShaderNodeCombineXYZ", nil, nil)
 		node(title+" Map", "ShaderNodeMapping", map[string]any{
-			"Scale":    []float64{ax.sign / (in.Scale * w), 1 / (in.Scale * h), 1},
+			"Scale":    []float64{ax.sign / (sc * w), 1 / (sc * h), 1},
 			"Location": []float64{v.Origin[0] / w, 1 - v.Origin[1]/h, 0},
 		}, nil)
 		node(title, "ShaderNodeTexImage", nil, map[string]any{
-			"image":         bridge.Ref("bpy.data.images.load(" + bridge.Py(absPath(img)) + ", check_existing=True)"),
-			"extension":     "EXTEND",
+			"image": bridge.Ref("bpy.data.images.load(" + bridge.Py(absPath(img)) + ", check_existing=True)"),
+			// CLIP, not EXTEND: past the image's edge Alpha is 0 and the
+			// fallback shows. EXTEND smeared the last row of a face
+			// close-up down the neck in long streaks.
+			"extension":     "CLIP",
 			"interpolation": "Cubic",
 		})
 		link("Position", ax.axis, title+" UV", "X")
 		link("Position", "Z", title+" UV", "Y")
 		link(title+" UV", "Vector", title+" Map", "Vector")
 		link(title+" Map", "Vector", title, "Vector")
-		tex[name] = title
+		// coverage: 1 where this view has subject to project, 0 off the
+		// image, outside its region, or on the backdrop
+		cov := title
+		covOut := "Alpha"
+		multiply := func(n, a, aOut, b, bOut string) {
+			node(n, "ShaderNodeMath", nil, map[string]any{"operation": "MULTIPLY"})
+			link(a, aOut, n, "0")
+			link(b, bOut, n, "1")
+		}
+		if len(v.Region) != 0 {
+			if len(v.Region) != 4 || v.Region[2] <= 0 || v.Region[3] <= 0 {
+				return nil, nil, "", fmt.Errorf("view %s: region must be [x, y, w, h] with a positive size, got %v", name, v.Region)
+			}
+			r := v.Region
+			u0, u1 := float64(r[0])/w, float64(r[0]+r[2])/w
+			v0, v1 := 1-float64(r[1]+r[3])/h, 1-float64(r[1])/h
+			node(title+" UVs", "ShaderNodeSeparateXYZ", nil, nil)
+			link(title+" Map", "Vector", title+" UVs", "Vector")
+			prev, prevOut := cov, covOut
+			for j, c := range []struct {
+				axis, op string
+				at       float64
+			}{{"X", "GREATER_THAN", u0}, {"X", "LESS_THAN", u1}, {"Y", "GREATER_THAN", v0}, {"Y", "LESS_THAN", v1}} {
+				n := fmt.Sprintf("%s In %d", title, j)
+				node(n, "ShaderNodeMath", map[string]any{"1": c.at}, map[string]any{"operation": c.op})
+				link(title+" UVs", c.axis, n, "0")
+				m := fmt.Sprintf("%s Cov %d", title, j)
+				multiply(m, prev, prevOut, n, "Value")
+				prev, prevOut = m, "Value"
+			}
+			cov, covOut = prev, prevOut
+		}
+		if len(in.Background) == 3 {
+			// Compare in display (sRGB-like) values, as the backdrop was picked.
+			bg := []float64{float64(in.Background[0]) / 255, float64(in.Background[1]) / 255, float64(in.Background[2]) / 255}
+			node(title+" Display", "ShaderNodeGamma", map[string]any{"Gamma": 1 / 2.2}, nil)
+			link(title, "Color", title+" Display", "Color")
+			node(title+" BG Dist", "ShaderNodeVectorMath", map[string]any{"1": bg}, map[string]any{"operation": "DISTANCE"})
+			link(title+" Display", "Color", title+" BG Dist", "0")
+			node(title+" Subject", "ShaderNodeMapRange", map[string]any{"From Min": tol / 255 * 0.5, "From Max": tol / 255}, nil)
+			link(title+" BG Dist", "Value", title+" Subject", "Value")
+			multiply(title+" Cov BG", cov, covOut, title+" Subject", "Result")
+			cov, covOut = title+" Cov BG", "Value"
+		}
+		node(title+" Masked", "ShaderNodeMix", nil, map[string]any{"data_type": "RGBA"})
+		link(cov, covOut, title+" Masked", mixFac)
+		link("Fallback", mixResult, title+" Masked", mixA)
+		link(title, "Color", title+" Masked", mixB)
+		tex[name] = title + " Masked"
 	}
 
 	// mix blends a into b by a normal component through a smoothstep.
@@ -148,12 +224,12 @@ func projectGraph(in projectIn, sizes map[string]image.Point) (nodes []projNode,
 		switch {
 		case tex[a] != "" && tex[b] != "":
 			weight(name+" Weight", "Normal", comp, -fb, fb)
-			mix(name, tex[a], "Color", tex[b], "Color", name+" Weight")
+			mix(name, tex[a], mixResult, tex[b], mixResult, name+" Weight")
 			return projPrefix + name, mixResult
 		case tex[a] != "":
-			return projPrefix + tex[a], "Color"
+			return projPrefix + tex[a], mixResult
 		case tex[b] != "":
-			return projPrefix + tex[b], "Color"
+			return projPrefix + tex[b], mixResult
 		}
 		return "", ""
 	}
@@ -182,7 +258,8 @@ func (s *Server) registerProject() {
 	add(s, &mcp.Tool{
 		Name: "blender_project_texture",
 		Description: "Paint a material from front/side/back reference views, projected in world space and blended by which way each surface faces; no UVs needed. " +
-			"Drives the Principled Base Color; rerunning replaces only this tool's nodes. Output node \"Proj Result\", socket 2.",
+			"Drives the Principled Base Color; where a view has nothing to project (off its image or region, or on the background colour), the material's previous colour shows. " +
+			"Views can carry their own image and scale, e.g. a face close-up with a turnaround. Rerunning replaces only this tool's nodes. Output node \"Proj Result\", socket 2.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in projectIn) (any, error) {
 		if in.Material == "" {
 			return nil, fmt.Errorf("material is required: create it with blender_create_material")
@@ -215,6 +292,10 @@ func (s *Server) registerProject() {
 		if err != nil {
 			return nil, err
 		}
+		fallback, err := s.projectFallback(ctx, req, tree, bsdf)
+		if err != nil {
+			return nil, err
+		}
 		var steps []bridge.Step
 		for _, n := range existing {
 			if strings.HasPrefix(n, projPrefix) {
@@ -242,6 +323,14 @@ func (s *Server) registerProject() {
 				bridge.Ref(socket(bridge.Item(tree+".nodes", l.From), "outputs", l.Out)),
 				bridge.Ref(socket(bridge.Item(tree+".nodes", l.To), "inputs", l.In))))
 		}
+		fb := bridge.Item(tree+".nodes", projPrefix+"Fallback")
+		if fallback.node != "" {
+			steps = append(steps, bridge.Call(tree+".links.new",
+				bridge.Ref(bridge.Item(tree+".nodes", fallback.node)+".outputs["+strconv.Itoa(fallback.socket)+"]"),
+				bridge.Ref(socket(fb, "inputs", mixA))))
+		} else {
+			steps = append(steps, bridge.Set(socket(fb, "inputs", mixA), map[string]any{"default_value": fallback.colour}))
+		}
 		steps = append(steps, bridge.Call(tree+".links.new",
 			bridge.Ref(socket(bridge.Item(tree+".nodes", out), "outputs", mixResult)),
 			bridge.Ref(bsdf+`.inputs["Base Color"]`)))
@@ -254,6 +343,61 @@ func (s *Server) registerProject() {
 		}
 		return map[string]any{"material": in.Material, "views": views, "nodes": len(nodes), "output_node": out, "output_socket": mixResult}, nil
 	})
+}
+
+type fallbackSource struct {
+	node   string // drives the colour; empty means a fixed colour
+	socket int
+	colour []float64
+}
+
+// projectFallback finds what gave the material its colour before any
+// projection: the node and output linked into Base Color, or its plain
+// value. On a rerun Base Color is fed by the old projection, so it looks
+// through that projection's Fallback node instead.
+func (s *Server) projectFallback(ctx context.Context, req *mcp.CallToolRequest, tree, bsdf string) (fallbackSource, error) {
+	in := bsdf + `.inputs["Base Color"]`
+	for pass := range 2 {
+		res, err := s.batch(ctx, req, "", bridge.Get(in, "default_value"), bridge.List(in+".links").Props(map[string]string{
+			"node": "from_node.name", "socket": "from_socket.identifier"}))
+		if err != nil {
+			if pass == 1 {
+				break // an older projection without a Fallback node
+			}
+			return fallbackSource{}, err
+		}
+		val, err := decode[struct {
+			Value []float64 `json:"default_value"`
+		}](res[0])
+		if err != nil {
+			return fallbackSource{}, err
+		}
+		links, err := decode[[]struct {
+			Node, Socket string
+		}](res[1])
+		if err != nil {
+			return fallbackSource{}, err
+		}
+		if len(links) == 0 {
+			return fallbackSource{colour: val.Value}, nil
+		}
+		l := links[0]
+		if !strings.HasPrefix(l.Node, projPrefix) {
+			node := bridge.Item(tree+".nodes", l.Node)
+			socks, err := s.nodeSockets(ctx, req, node, "outputs")
+			if err != nil {
+				return fallbackSource{}, err
+			}
+			i, err := pickSocket(socks, l.Socket, "outputs", l.Node)
+			if err != nil {
+				return fallbackSource{}, err
+			}
+			return fallbackSource{node: l.Node, socket: i}, nil
+		}
+		in = socket(bridge.Item(tree+".nodes", projPrefix+"Fallback"), "inputs", mixA)
+	}
+	// An older projection without a Fallback node: keep its plain colour.
+	return fallbackSource{colour: []float64{0.8, 0.8, 0.8, 1}}, nil
 }
 
 func viewImages(vs []projView) []string {

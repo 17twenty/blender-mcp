@@ -85,6 +85,7 @@ type renameIn struct {
 type parentIn struct {
 	Child         string `json:"child"`
 	Parent        string `json:"parent,omitempty" jsonschema:"omit to clear the parent"`
+	Bone          string `json:"bone,omitempty" jsonschema:"with an armature parent: follow this bone rigidly (eyes, teeth, props in a hand) instead of the whole armature"`
 	KeepTransform *bool  `json:"keep_transform,omitempty" jsonschema:"keep the child where it is in the world (default true)"`
 }
 
@@ -311,14 +312,26 @@ func (s *Server) registerObjects() {
 
 	add(s, &mcp.Tool{
 		Name:        "blender_set_parent",
-		Description: "Parent one object to another (or clear its parent), keeping it where it is in the world by default.",
+		Description: "Parent one object to another (or clear its parent), keeping it where it is in the world by default. Give bone to attach rigidly to one bone of an armature.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in parentIn) (any, error) {
 		keep := in.KeepTransform == nil || *in.KeepTransform
+		if in.Bone != "" && in.Parent == "" {
+			return nil, fmt.Errorf("bone needs parent: the armature that has it")
+		}
 		steps := []bridge.Step{bridge.Get(bridge.Obj(in.Child)), bridge.Call("$0.matrix_world.copy")}
-		if in.Parent == "" {
-			steps = append(steps, bridge.Set("$0", map[string]any{"parent": nil}))
-		} else {
-			steps = append(steps, bridge.Set("$0", map[string]any{"parent": bridge.Ref(bridge.Obj(in.Parent))}))
+		switch {
+		case in.Parent == "":
+			steps = append(steps, bridge.Set("$0", map[string]any{"parent": nil, "parent_type": "OBJECT"}))
+		case in.Bone != "":
+			// Look the bone up first so a wrong name fails with Blender's
+			// KeyError rather than silently parenting to the armature.
+			steps = append(steps, bridge.Get(bridge.Item(bridge.Obj(in.Parent)+".data.bones", in.Bone)),
+				bridge.Set("$0", map[string]any{"parent": bridge.Ref(bridge.Obj(in.Parent)), "parent_type": "BONE", "parent_bone": in.Bone}),
+				// Setting matrix_world below solves the local transform
+				// against the bone, so no inverse is needed.
+				bridge.Call("$0.matrix_parent_inverse.identity"))
+		default:
+			steps = append(steps, bridge.Set("$0", map[string]any{"parent": bridge.Ref(bridge.Obj(in.Parent)), "parent_type": "OBJECT"}))
 			// Without the inverse, the child jumps by the parent's transform.
 			steps = append(steps, bridge.Set("$0", map[string]any{"matrix_parent_inverse": bridge.Ref("$0.parent.matrix_world.inverted()")}))
 		}
@@ -326,7 +339,11 @@ func (s *Server) registerObjects() {
 			steps = append(steps, bridge.Set("$0", map[string]any{"matrix_world": bridge.Ref("$1")}))
 		}
 		_, err := s.batch(ctx, req, "parent", steps...)
-		return map[string]any{"child": in.Child, "parent": in.Parent}, err
+		out := map[string]any{"child": in.Child, "parent": in.Parent}
+		if in.Bone != "" {
+			out["bone"] = in.Bone
+		}
+		return out, err
 	})
 
 	add(s, &mcp.Tool{
@@ -509,6 +526,7 @@ func (s *Server) objectInfo(ctx context.Context, req *mcp.CallToolRequest, name 
 			"visible":        "=_o.visible_get()",
 			"hide_render":    "hide_render",
 			"parent":         "parent.name",
+			"parent_bone":    "parent_bone",
 			"data":           "data.name",
 		}).Depth(3),
 		bridge.List(obj+".children", "name"),

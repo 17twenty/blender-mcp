@@ -149,6 +149,10 @@ func (s *Server) compareToReference(ctx context.Context, req *mcp.CallToolReques
 // renderAt renders a w x h PNG with a transparent film, so the outline is
 // the alpha, then puts the scene's settings back however it ends.
 func (s *Server) renderAt(ctx context.Context, req *mcp.CallToolRequest, camera, engine string, w, h int) ([]byte, error) {
+	engine, err := renderEngine(engine)
+	if err != nil {
+		return nil, err
+	}
 	res, err := s.batch(ctx, req, "", bridge.Get(scenePath).Props(map[string]string{
 		"rx":          "render.resolution_x",
 		"ry":          "render.resolution_y",

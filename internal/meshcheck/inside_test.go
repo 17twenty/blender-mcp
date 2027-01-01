@@ -172,8 +172,10 @@ func TestWorldSample(t *testing.T) {
 // body for 100 frames, in well under a minute. Each frame refits the
 // hierarchy and queries every point, most of them close to the surface.
 func TestDepthSpeed(t *testing.T) {
-	if testing.Short() {
-		t.Skip("timing")
+	// A wall-clock check: it fails under -race or on a loaded machine, so
+	// it runs only when asked for, like TestCheckIntersectionsSpeedBlender.
+	if os.Getenv("BLENDER_MCP_TIMING") == "" {
+		t.Skip("timing: set BLENDER_MCP_TIMING=1 to run")
 	}
 	co, tris := sphere(0.3, 112) // 4*112*112 = 50.2k triangles
 	top, err := NewTopology(tris, len(co)/3)

@@ -287,7 +287,7 @@ func lerpPose(a, b springPose, t float64) springPose {
 // alone is pushed straight out. It returns the deepest penetration found,
 // in metres. If the head is itself inside a collider only the tail is
 // pushed, as the parent owns the head. inv holds xf inverted.
-func segOut(h, t vec3, cols []springEllipsoid, xf, inv []mat4, margin float64, fallback vec3) (vec3, float64) {
+func segOut(h, t vec3, cols []springEllipsoid, xf, inv []mat4, margin float64, fallback, prev vec3) (vec3, float64) {
 	deepest := 0.0
 	length := t.sub(h).len()
 	for k, c := range cols {
@@ -301,23 +301,66 @@ func segOut(h, t vec3, cols []springEllipsoid, xf, inv []mat4, margin float64, f
 		}
 		a, b := toUnit(h), toUnit(t)
 		ab := b.sub(a)
-		u := 1.0
-		if a.len() >= 1 {
-			if l2 := ab.dot(ab); l2 > 1e-18 {
-				u = math.Max(0, math.Min(1, -a.dot(ab)/l2))
+		lu := ab.len()
+		ra := a.len()
+		if ra >= 1 && lu > 1e-9 {
+			// Head outside: the smallest rotation about the head that
+			// clears the (unit) sphere. Within the tangent length the tail
+			// is put on the surface, beyond it the bone is put on the
+			// tangent cone; both vary smoothly with the head, where
+			// pushing the nearest point out and re-aiming through it
+			// multiplies the push by length/distance from the head.
+			d := ab.scale(1 / lu)
+			u := math.Max(0, math.Min(1, -a.dot(ab)/(lu*lu)))
+			if a.add(ab.scale(u)).len() >= 1 {
+				continue
 			}
+			toC := a.scale(-1 / ra)
+			perp := d.sub(toC.scale(d.dot(toC)))
+			if perp.len() < 1e-9 {
+				perp = toUnit(t.add(fallback)).sub(b)
+				perp = perp.sub(toC.scale(perp.dot(toC)))
+				if perp.len() < 1e-9 {
+					perp = toC.cross(vec3{1, 0, 0})
+					if perp.len() < 1e-9 {
+						perp = toC.cross(vec3{0, 1, 0})
+					}
+				}
+			}
+			perp = perp.unit()
+			// A joint cannot pass through the collider within a substep:
+			// keep the side it came from when the prediction (pulled
+			// toward an animated shape inside) crossed the centre line.
+			if pp := toUnit(prev).sub(a); pp.len() > 1e-9 {
+				pp = pp.sub(toC.scale(pp.dot(toC)))
+				if pp.len() > 1e-9 && pp.dot(perp) < 0 {
+					perp = pp.unit()
+				}
+			}
+			cosT := math.Sqrt(math.Max(0, 1-1/(ra*ra))) // tangent cone
+			if tl := math.Sqrt(math.Max(0, ra*ra-1)); lu < tl {
+				cosT = math.Min(1, (ra*ra+lu*lu-1)/(2*lu*ra))
+			}
+			sinT := math.Sqrt(math.Max(0, 1-cosT*cosT))
+			nb := a.add(toC.scale(cosT * lu)).add(perp.scale(sinT * lu))
+			to := fromUnit(nb)
+			deepest = math.Max(deepest, to.sub(t).len())
+			if aim := to.sub(h); aim.len() > 1e-9 && length > 1e-9 {
+				t = h.add(aim.scale(length / aim.len()))
+			} else {
+				t = to
+			}
+			continue
 		}
-		q := a.add(ab.scale(u))
-		sq := q.len()
+		// Head inside (the parent owns it): push the tail straight out.
+		sq := b.len()
 		if sq >= 1 {
 			continue
 		}
 		var dir vec3
 		if sq > 1e-9 {
-			dir = q.scale(1 / sq)
+			dir = b.scale(1 / sq)
 		} else {
-			// Through the centre: push across the segment, toward the
-			// animated direction where that is not along it.
 			fb := toUnit(t.add(fallback)).sub(b)
 			if l := ab.len(); l > 1e-9 {
 				ax := ab.scale(1 / l)
@@ -331,13 +374,9 @@ func segOut(h, t vec3, cols []springEllipsoid, xf, inv []mat4, margin float64, f
 			}
 			dir = fb.unit()
 		}
-		from, to := fromUnit(q), fromUnit(dir)
+		from, to := fromUnit(b), fromUnit(dir)
 		deepest = math.Max(deepest, to.sub(from).len())
-		if aim := to.sub(h); u < 0.999 && aim.len() > 1e-9 && length > 1e-9 {
-			t = h.add(aim.scale(length / aim.len()))
-		} else {
-			t = t.add(to.sub(from))
-		}
+		t = t.add(to.sub(from))
 	}
 	return t, deepest
 }
@@ -365,6 +404,9 @@ type springSim struct {
 	length                []float64
 	connected             []bool // head is the parent's tail particle
 	inv                   []mat4 // this substep's collider transforms inverted
+	prevXf                []mat4 // last substep's collider transforms
+	fricF                 float64
+	contactSpeed          float64 // fastest collider touched this substep, -1 for none
 }
 
 // subStiffness is the per-substep fraction of the pull toward the animated
@@ -390,6 +432,7 @@ func newSpringSim(bones []springBone, p0 springPose, prm springParams) *springSi
 		kSub:  subStiffness(prm.stiffness, sub),
 		dampF: math.Pow(1-prm.damping, 1/sub),
 		dragF: math.Pow(1-prm.drag, 1/sub),
+		fricF: math.Pow(1-springFriction, 1/sub),
 		x:     append([]vec3(nil), p0.tail...),
 		xPrev: append([]vec3(nil), p0.tail...),
 		aPrev: append([]vec3(nil), p0.tail...),
@@ -482,9 +525,20 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 		s.frame1(i, p, s.pred)
 		if s.kSub > 0 && s.length[i] > 1e-9 {
 			target := s.head[i].add(s.tdir[i].scale(s.length[i]))
+			if len(prm.colliders) > 0 {
+				// A target inside a collider is put against it, on the
+				// joint's side: pulling into the collider would be undone
+				// by the push-out every substep, leaving the pull's
+				// tangential part to slide the strand forever.
+				target, _ = segOut(s.head[i], target, prm.colliders, p.coll, s.inv, prm.margin, s.tdir[i], s.x[i])
+			}
 			s.pred[i] = s.pred[i].add(target.sub(s.pred[i]).scale(s.kSub))
 			s.frame1(i, p, s.pred)
 		}
+	}
+	vIn := make([]vec3, len(s.bones))
+	for i := range s.bones {
+		vIn[i] = s.pred[i].sub(s.x[i])
 	}
 	// Length constraints, two-sided between a connected child and its
 	// parent's tail (equal masses; chain roots' heads are kinematic), plus
@@ -508,7 +562,7 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 				s.pred[i] = s.pred[i].sub(corr)
 			}
 			if len(prm.colliders) > 0 {
-				s.pred[i], _ = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, prm.margin, s.tdir[i])
+				s.pred[i], _ = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, prm.margin, s.tdir[i], s.x[i])
 			}
 		}
 	}
@@ -526,26 +580,135 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 			depth := 0.0
 			for it := 0; it < 64; it++ {
 				var pt vec3
-				pt, depth = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, prm.margin, s.tdir[i])
+				pt, depth = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, prm.margin, s.tdir[i], s.x[i])
 				if depth < 1e-6 {
 					break
 				}
-				s.pred[i] = s.project(i, pt)
+				// The collision wins over max_angle: re-clamping the
+				// angle here would push the bone back in, and the loop
+				// would end wherever the tug of war stopped.
+				s.pred[i] = s.atLength(i, pt)
 			}
 			if final {
-				if _, depth = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, 0, s.tdir[i]); depth > springMaxDepth {
+				if _, depth = segOut(s.head[i], s.pred[i], prm.colliders, p.coll, s.inv, 0, s.tdir[i], s.x[i]); depth > springMaxDepth {
 					res.unresolved = append(res.unresolved, springUnresolved{Frame: frame, Bone: b.name, Depth: depth})
 				}
 			}
 		}
 		s.frame1(i, p, s.pred)
 	}
+	// Velocity is what the joint moved, except against a collider: there
+	// the contact is inelastic. Relative to the collider's own motion at
+	// the joint, the velocity along the surface normal may not point out
+	// (a projection out of a penetration, or a collider sweeping into the
+	// joint, then gives it the collider's speed and no more), and the
+	// tangential part loses springFriction per frame.
+	// Constraints carry a contact's push along the chain; they may pass
+	// on the collider's speed, but not whip a joint faster than both
+	// that and what it came in with.
+	newPrev := make([]vec3, len(s.bones))
+	s.contactSpeed = -1
+	vs := make([]vec3, len(s.bones))
 	for i := range s.bones {
-		s.xPrev[i], s.x[i], s.aPrev[i] = s.x[i], s.pred[i], p.tail[i]
+		v := s.pred[i].sub(s.x[i])
+		if len(prm.colliders) > 0 && s.length[i] > 1e-9 {
+			s.frame1(i, p, s.pred)
+			v = s.contactVelocity(s.head[i], s.pred[i], v, vIn[i])
+		}
+		vs[i] = v
+	}
+	for i := range s.bones {
+		v := vs[i]
+		if s.contactSpeed >= 0 {
+			va := p.tail[i].sub(s.aPrev[i])
+			lim := math.Max(vIn[i].sub(va).len(), s.contactSpeed)
+			if d := v.sub(va); d.len() > lim {
+				v = va.add(d.scale(lim / d.len()))
+			}
+		}
+		newPrev[i] = s.pred[i].sub(v)
+	}
+	for i := range s.bones {
+		s.xPrev[i], s.x[i], s.aPrev[i] = newPrev[i], s.pred[i], p.tail[i]
 		if s.length[i] < 1e-9 {
 			s.xPrev[i] = s.x[i]
 		}
 	}
+	s.prevXf = append(s.prevXf[:0], p.coll...)
+}
+
+// springFriction is the fraction of a joint's velocity along a collider,
+// relative to the collider, lost per frame while in contact.
+const springFriction = 0.3
+
+// springContactSlop is how far, in metres, outside its margin a bone still
+// counts as touching a collider for the contact response.
+const springContactSlop = 1e-3
+
+// atLength puts pt at bone i's exact length from its head, in its
+// direction.
+func (s *springSim) atLength(i int, pt vec3) vec3 {
+	d := pt.sub(s.head[i])
+	if d.len() < 1e-9 {
+		d = s.tdir[i]
+	}
+	return s.head[i].add(d.unit().scale(s.length[i]))
+}
+
+// contactVelocity is the substep velocity v of the tail t of segment h-t
+// after the inelastic response to every collider the segment touches.
+func (s *springSim) contactVelocity(h, t, v, vIn vec3) vec3 {
+	prm := s.prm
+	for k, c := range prm.colliders {
+		pad := prm.margin + springContactSlop
+		r := c.radii.add(vec3{pad, pad, pad})
+		toUnit := func(p vec3) vec3 {
+			q := s.inv[k].point(p).sub(c.center)
+			return vec3{q[0] / r[0], q[1] / r[1], q[2] / r[2]}
+		}
+		a, b := toUnit(h), toUnit(t)
+		ab := b.sub(a)
+		u := 1.0
+		if l2 := ab.dot(ab); l2 > 1e-18 {
+			u = math.Max(0, math.Min(1, -a.dot(ab)/l2))
+		}
+		q := a.add(ab.scale(u))
+		if q.len() >= 1 || q.len() < 1e-9 {
+			continue
+		}
+		// World normal at q: the rest-space gradient through the
+		// inverse transpose.
+		nr := vec3{q[0] / r[0], q[1] / r[1], q[2] / r[2]}
+		m := s.inv[k]
+		var n vec3
+		for j := 0; j < 3; j++ {
+			n[j] = m[j*4]*nr[0] + m[j*4+1]*nr[1] + m[j*4+2]*nr[2]
+		}
+		if n.len() < 1e-12 {
+			continue
+		}
+		n = n.unit()
+		// The collider's own motion at the tail this substep.
+		var vc vec3
+		if k < len(s.prevXf) {
+			vc = t.sub(s.prevXf[k].point(m.point(t)))
+		}
+		s.contactSpeed = math.Max(s.contactSpeed, vc.len())
+		rel := v.sub(vc)
+		vn := rel.dot(n)
+		tang := rel.sub(n.scale(vn))
+		if vn > 0 {
+			vn = 0
+		}
+		rel = n.scale(vn).add(tang.scale(s.fricF))
+		// The projection moved the joint, but may not speed it up
+		// relative to the collider beyond what it came in with.
+		if in, out := vIn.sub(vc).len(), rel.len(); out > in {
+			rel = rel.scale(in / out)
+		}
+		v = vc.add(rel)
+	}
+	return v
 }
 
 // springMaxDepth is how far, in metres, a keyed bone may sit inside a

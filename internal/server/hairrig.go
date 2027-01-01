@@ -144,7 +144,7 @@ func (s *Server) registerHairRig() {
 		for _, m := range meshes {
 			o := bridge.Obj(m)
 			steps = append(steps, bridge.List(o+".data.attributes", "name", "domain", "data_type"),
-				bridge.List(o+".modifiers", "type", "name", "object"), bridge.List(o+".vertex_groups", "name"))
+				bridge.List(o+".modifiers", "type", "name"), bridge.List(o+".vertex_groups", "name"))
 		}
 		if res, err = s.batch(ctx, req, "hair rig", steps...); err != nil {
 			return nil, err
@@ -190,10 +190,7 @@ func (s *Server) registerHairRig() {
 			if !ok {
 				return nil, fmt.Errorf("%q has no hair_root_tip attribute: rig a groom made by blender_hair_strands", m)
 			}
-			mods, err := decode[[]struct {
-				Type, Name string
-				Object     *struct{ Name string }
-			}](res[3+3*i])
+			mods, err := s.modifiersOf(ctx, req, bridge.Obj(m))
 			if err != nil {
 				return nil, err
 			}

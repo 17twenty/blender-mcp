@@ -1143,10 +1143,18 @@ for o in (bpy.data.objects["HairRigGroom"], bpy.data.objects["HairRigTop"]):
 				}
 			}
 		}},
+		// A Subdivision modifier has no "object": tools that follow Armature
+		// modifiers to their rig must not read it off every modifier
+		// (paint_region failed here on the character's subdivided Head).
+		// Viewport level 0 keeps the evaluated mesh as it was.
+		{tool: "blender_add_modifier", args: map[string]any{"object": "Limb", "type": "SUBSURF", "name": "Subsurf", "settings": map[string]any{"levels": 0, "render_levels": 1}}},
 		// blender_paint_region: a rest-pose mask around the limb's top.
 		{tool: "blender_paint_region", args: map[string]any{"object": "Limb", "name": "LimbMask", "regions": []map[string]any{{"center": []float64{15, 0, 3.5}, "radius": 0.8}}}, check: func(t *testing.T, r result) {
 			if num(r.json["painted"]) == 0 || num(r.json["painted"]) >= num(r.json["vertices"]) {
 				t.Errorf("got %s", r.text)
+			}
+			if a, _ := r.json["rest_armatures"].([]any); len(a) != 1 {
+				t.Errorf("want the limb's rig found through its Armature modifier: %s", r.text)
 			}
 		}},
 		{tool: "blender_pose_bone", args: map[string]any{"armature": "LimbRig", "bone": "lower", "rotation": []float64{70, 0, 0}}},

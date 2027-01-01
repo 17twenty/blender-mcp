@@ -162,20 +162,13 @@ func (s *Server) bakeSetup(ctx context.Context, req *mcp.CallToolRequest, object
 	}
 	rigs := map[string]string{}
 	for _, o := range objects {
-		r, err := s.batch(ctx, req, "", bridge.List(bridge.Obj(o)+".modifiers").Props(map[string]string{"type": "type", "rig": "object.name"}))
-		if err != nil {
-			return func() {}, err
-		}
-		mods, err := decode[[]struct {
-			Type string  `json:"type"`
-			Rig  *string `json:"rig"`
-		}](r[0])
+		mods, err := s.modifiersOf(ctx, req, bridge.Obj(o))
 		if err != nil {
 			return func() {}, err
 		}
 		for _, m := range mods {
-			if m.Type == "ARMATURE" && m.Rig != nil {
-				rigs[*m.Rig] = ""
+			if m.Type == "ARMATURE" && m.Object != nil {
+				rigs[m.Object.Name] = ""
 			}
 		}
 	}

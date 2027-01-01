@@ -73,8 +73,7 @@ func (s *Server) registerPaintRegion() {
 		}
 
 		obj := bridge.Obj(in.Object)
-		res, err := s.batch(ctx, req, "", bridge.Get(obj, "type", "parent"),
-			bridge.List(obj+".modifiers", "type", "object"))
+		res, err := s.batch(ctx, req, "", bridge.Get(obj, "type", "parent"))
 		if err != nil {
 			return nil, err
 		}
@@ -89,10 +88,7 @@ func (s *Server) registerPaintRegion() {
 		if info.Type != "MESH" {
 			return nil, fmt.Errorf("%q is a %s, not a mesh", in.Object, info.Type)
 		}
-		mods, err := decode[[]struct {
-			Type   string `json:"type"`
-			Object *ref   `json:"object"`
-		}](res[1])
+		mods, err := s.modifiersOf(ctx, req, obj)
 		if err != nil {
 			return nil, err
 		}

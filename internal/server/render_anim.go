@@ -156,7 +156,10 @@ type renderAnimationIn struct {
 	ResolutionY          int    `json:"resolution_y,omitempty" jsonschema:"height in pixels for these renders only"`
 	Overwrite            bool   `json:"overwrite,omitempty" jsonschema:"render every frame again; by default frames already in the directory are kept, so a rerun resumes where the last one stopped"`
 	MP4                  bool   `json:"mp4,omitempty" jsonschema:"also encode the range's frames into DIRECTORY/animation.mp4 (H.264, at the scene's frame rate) with Blender's own FFmpeg output"`
+	Background           bool   `json:"background,omitempty" jsonschema:"start as a background job and return {job_id} at once; follow it with blender_job_status and blender_job_cancel. Use it when the call may run for minutes: clients cut calls off after a fixed time"`
 }
+
+func (in renderAnimationIn) inBackground() bool { return in.Background }
 
 type renderAnimationOut struct {
 	Directory    string  `json:"directory"`

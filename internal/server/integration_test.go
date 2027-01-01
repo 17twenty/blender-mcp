@@ -1518,6 +1518,23 @@ v.targets[0].data_path = 'bones["hi"].head_radius'`}},
 				}
 			}
 		}},
+		// Background jobs; the full behaviour is in jobs_test.go. The first
+		// job of this server is job 1.
+		{tool: "blender_render_animation", args: map[string]any{"directory": filepath.Join(dir, "jobanim"), "frame_start": 1, "frame_end": 1, "engine": "WORKBENCH", "resolution_x": 16, "resolution_y": 16, "background": true}, check: func(t *testing.T, r result) {
+			if r.json["job_id"] != 1.0 || r.json["tool"] != "blender_render_animation" {
+				t.Fatalf("want job 1 started: %s", r.text)
+			}
+		}},
+		{tool: "blender_job_status", args: map[string]any{"job_id": 1, "wait_seconds": 50}, check: func(t *testing.T, r result) {
+			if res, _ := r.json["result"].(map[string]any); r.json["state"] != "done" || res["rendered"] != 1.0 {
+				t.Errorf("want job 1 done with its frame: %s", r.text)
+			}
+		}},
+		{tool: "blender_job_cancel", args: map[string]any{"job_id": 1}, check: func(t *testing.T, r result) {
+			if r.json["state"] != "done" {
+				t.Errorf("cancelling a finished job should leave it done: %s", r.text)
+			}
+		}},
 		// The full behaviour is in batch_integration_test.go; here only
 		// that a batch runs in the shared scene and a reference resolves.
 		{tool: "blender_batch", args: map[string]any{"calls": []map[string]any{

@@ -41,7 +41,10 @@ type springBakeIn struct {
 	Colliders  []springCollider `json:"colliders,omitempty" jsonschema:"ellipsoids every bone is kept outside along its whole length, by margin (shoulders, back, head)"`
 	MaxAngle   *float64         `json:"max_angle,omitempty" jsonschema:"degrees: each bone may bend at most this far from its animated direction relative to its parent"`
 	Margin     *float64         `json:"margin,omitempty" jsonschema:"metres every bone, along its whole length, is kept clear of the colliders (default 0.005)"`
+	Background bool             `json:"background,omitempty" jsonschema:"start as a background job and return {job_id} at once; follow it with blender_job_status and blender_job_cancel. Use it when the call may run for minutes: clients cut calls off after a fixed time"`
 }
+
+func (in springBakeIn) inBackground() bool { return in.Background }
 
 type springChainReport struct {
 	Root      string   `json:"root"`

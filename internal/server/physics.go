@@ -53,7 +53,10 @@ type simulateIn struct {
 	FrameStart int      `json:"frame_start,omitempty" jsonschema:"default the scene start"`
 	Freeze     []string `json:"freeze,omitempty" jsonschema:"objects to freeze in their simulated state at frame_end: cloth and soft bodies keep the shape, rigid bodies keep where they landed, and their physics is removed"`
 	Rewind     *bool    `json:"rewind,omitempty" jsonschema:"go back to frame_start after freezing (default true), so animation plays from the start with the frozen result in place"`
+	Background bool     `json:"background,omitempty" jsonschema:"start as a background job and return {job_id} at once; follow it with blender_job_status and blender_job_cancel. Use it when the call may run for minutes: clients cut calls off after a fixed time"`
 }
+
+func (in simulateIn) inBackground() bool { return in.Background }
 
 type setCameraIn struct {
 	Camera        string    `json:"camera,omitempty" jsonschema:"default the scene camera"`
@@ -645,6 +648,14 @@ func (s *Server) freeze(ctx context.Context, req *mcp.CallToolRequest, name stri
 
 // progress sends an MCP progress notification if the client asked for them.
 func (s *Server) progress(ctx context.Context, req *mcp.CallToolRequest, n, total float64, msg string) {
+	if sink := jobSink(ctx); sink != nil {
+		frac := -1.0
+		if total > 0 {
+			frac = n / total
+		}
+		sink(frac, msg)
+		return
+	}
 	if req == nil || req.Params == nil || req.Session == nil {
 		return
 	}

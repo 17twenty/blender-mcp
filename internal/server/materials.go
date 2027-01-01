@@ -25,14 +25,15 @@ type pbr struct {
 	IOR              *float64  `json:"ior,omitempty"`
 	Emission         []float64 `json:"emission,omitempty" jsonschema:"emission colour [r, g, b]"`
 	EmissionStrength *float64  `json:"emission_strength,omitempty"`
-	Transmission     *float64  `json:"transmission,omitempty" jsonschema:"0-1, glass-like"`
+	Transmission     *float64  `json:"transmission,omitempty" jsonschema:"0-1, glass-like. EEVEE shows what is behind it only with ray tracing or a light probe; the result says what to turn on"`
 	Coat             *float64  `json:"coat,omitempty" jsonschema:"clear-coat weight 0-1"`
 	Subsurface       *float64  `json:"subsurface,omitempty" jsonschema:"subsurface weight 0-1 (skin, wax)"`
 	SpecularIOR      *float64  `json:"specular,omitempty" jsonschema:"specular IOR level 0-1 (default 0.5)"`
 }
 
 type createMaterialIn struct {
-	Name string `json:"name"`
+	Name      string `json:"name"`
+	EyeCornea bool   `json:"eye_cornea,omitempty" jsonschema:"build a clear eye cornea that shows the iris in EEVEE without ray tracing or a light probe, and in Cycles: transparent, with a mirror layer weighted by Fresnel (ior, default 1.376; roughness, default 0). Takes no other PBR fields"`
 	pbr
 }
 
@@ -201,10 +202,122 @@ func (s *Server) applyPBR(ctx context.Context, req *mcp.CallToolRequest, materia
 		// glTF exporter writes alphaMode OPAQUE, so Godot ignores it too.
 		steps = append(steps, bridge.Set(matPath(material), map[string]any{"surface_render_method": "BLENDED"}))
 	}
+	if p.Transmission != nil && *p.Transmission > 0 {
+		// EEVEE's only way to show what is behind a transmissive surface
+		// is a ray-traced refraction, and it needs this flag on the
+		// material as well as ray tracing on the scene (measured in
+		// TestIntegrationTransmissionEEVEE).
+		steps = append(steps, bridge.Set(matPath(material), map[string]any{"use_raytrace_refraction": true}))
+		updated["use_raytrace_refraction"] = true
+	}
 	if _, err := s.batch(ctx, req, "material "+material, steps...); err != nil {
 		return nil, err
 	}
 	return updated, nil
+}
+
+// transmissionWarning is what EEVEE still needs, beyond the material, to
+// show what lies behind a transmissive material. Measured in Blender 5.3
+// (a red sphere inside a glass one, the centre pixel of an EEVEE render):
+// use_raytrace_refraction, BLENDED, DITHERED and the Thickness output
+// change nothing on their own; without ray tracing, refraction shows
+// only the world or the nearest sphere light probe, so the glass looks
+// like a mirror ball. Cycles needs none of this.
+const transmissionWarning = "EEVEE (and Material Preview) shows what is behind a transmissive material only with ray tracing or a light probe; " +
+	"no material setting does it, so as it stands the surface looks like a mirror ball of the world. Cycles is unaffected. " +
+	"Either turn on Render Properties > Ray Tracing (scene.eevee.use_raytracing, scene-wide, can make other materials noisier; " +
+	"when looking straight through, scene.eevee.ray_tracing_options.screen_trace_thickness must exceed the gap to the object behind, " +
+	"e.g. 2.0 instead of 0.2), or, with no ray tracing (the less noisy route for scenes with hair or cloth), add a Sphere light probe inside the transmissive object, " +
+	"between its surface and what is behind it (a bottle, a lens): blender_create_light_probe with inside=<this object's name> (and camera=<the render camera>) places and fits one. " +
+	"For an eye's cornea neither works well (the probe sees only the pupil straight behind it): make it with blender_create_material eye_cornea=true instead, which shows the iris in EEVEE and Cycles. " +
+	"This material has use_raytrace_refraction on for the ray-traced case."
+
+// pbrResult adds transmissionWarning to a tool's result when it set a
+// transmission.
+func pbrResult(out map[string]any, p pbr) map[string]any {
+	if p.Transmission != nil && *p.Transmission > 0 {
+		out["warning"] = transmissionWarning
+	}
+	return out
+}
+
+// eyeCorneaNote is why eye_cornea exists. Measured on the hill-climb
+// character (cornea front 0.4-0.7 mm in front of the iris) and in
+// TestIntegrationEyeCornea: without ray tracing EEVEE refracts through a
+// sphere light probe by direction alone, as if what it captured were
+// infinitely far, so every pixel of the cornea looks straight back from
+// the probe at the pupil behind it and the eye reads as a grey mirror.
+// Moving the probe (0.3-3 mm gaps, or in front of the cornea), its clip,
+// custom parallax, SLAB thickness or hiding the cornea from the capture
+// did not bring the iris back. A transparent shader with a Fresnel mirror
+// layer shows the iris in both engines; it drops the cornea's slight
+// magnification of the iris, which a thin shell barely has anyway.
+const eyeCorneaNote = "Transparent BSDF mixed with a Glossy BSDF by Fresnel: the iris shows through in EEVEE (no ray tracing or light probe needed) and Cycles, " +
+	"with the cornea's reflections of lights and world on top. Assign it to the cornea object; a light probe inside the cornea is not needed and does not help. " +
+	"It has no Principled BSDF, so set_material_pbr does not apply; edit the Fresnel (IOR) and Glossy (Roughness) nodes with blender_set_node."
+
+// createEyeCornea builds the eye_cornea material: Transparent and Glossy
+// BSDFs mixed by a Fresnel node, in place of the Principled BSDF.
+func (s *Server) createEyeCornea(ctx context.Context, req *mcp.CallToolRequest, in createMaterialIn) (any, error) {
+	p := in.pbr
+	if p.Color != nil || p.Metallic != nil || p.Alpha != nil || p.Emission != nil || p.EmissionStrength != nil ||
+		p.Transmission != nil || p.Coat != nil || p.Subsurface != nil || p.SpecularIOR != nil {
+		return nil, fmt.Errorf("eye_cornea takes only ior and roughness: the cornea is clear, so colour, metallic, alpha, emission, transmission, coat, subsurface and specular do not apply")
+	}
+	ior, rough := 1.376, 0.0
+	if p.IOR != nil {
+		ior = *p.IOR
+	}
+	if p.Roughness != nil {
+		rough = *p.Roughness
+	}
+	res, err := s.batch(ctx, req, "create material", bridge.Call("bpy.data.materials.new", in.Name), bridge.Get("$0", "name"))
+	if err != nil {
+		return nil, err
+	}
+	name, err := nameOf(res[1])
+	if err != nil {
+		return nil, err
+	}
+	bsdf, err := s.principled(ctx, req, name)
+	if err != nil {
+		return nil, err
+	}
+	tree := matPath(name) + ".node_tree"
+	node := func(n string) string { return bridge.Item(tree+".nodes", n) }
+	nodes := []struct {
+		typ, name string
+		x, y      int
+		vals      map[string]any
+	}{
+		{"ShaderNodeFresnel", "Cornea Fresnel", -400, 200, map[string]any{`inputs["IOR"].default_value`: ior}},
+		{"ShaderNodeBsdfTransparent", "Cornea Transparent", -400, 0, nil},
+		{"ShaderNodeBsdfGlossy", "Cornea Glossy", -400, -150, map[string]any{`inputs["Roughness"].default_value`: rough}},
+		{"ShaderNodeMixShader", "Cornea Mix", -150, 0, nil},
+	}
+	steps := []bridge.Step{bridge.Call(tree+".nodes.remove", bridge.Ref(bsdf))}
+	for _, n := range nodes {
+		v := map[string]any{"name": n.name, "label": n.name, "location": []int{n.x, n.y}}
+		for k, x := range n.vals {
+			v[k] = x
+		}
+		steps = append(steps, bridge.Call(tree+".nodes.new", n.typ), bridge.Set(fmt.Sprintf("$%d", len(steps)), v))
+	}
+	for _, l := range [][4]string{
+		{"Cornea Fresnel", "Fac", "Cornea Mix", "0"},
+		{"Cornea Transparent", "BSDF", "Cornea Mix", "1"},
+		{"Cornea Glossy", "BSDF", "Cornea Mix", "2"},
+		{"Cornea Mix", "Shader", "Material Output", "Surface"},
+	} {
+		steps = append(steps, bridge.Call(tree+".links.new",
+			bridge.Ref(socket(node(l[0]), "outputs", l[1])), bridge.Ref(socket(node(l[2]), "inputs", l[3]))))
+	}
+	// Solid view and Workbench: a faint, nearly clear grey.
+	steps = append(steps, bridge.Set(matPath(name), map[string]any{"diffuse_color": []float64{0.8, 0.8, 0.8, 0.1}, "roughness": rough}))
+	if _, err := s.batch(ctx, req, "eye cornea nodes", steps...); err != nil {
+		return nil, err
+	}
+	return map[string]any{"created": name, "eye_cornea": map[string]any{"ior": ior, "roughness": rough}, "note": eyeCorneaNote}, nil
 }
 
 func (s *Server) registerMaterials() {
@@ -229,6 +342,9 @@ func (s *Server) registerMaterials() {
 		if err := in.pbr.validate(); err != nil {
 			return nil, err
 		}
+		if in.EyeCornea {
+			return s.createEyeCornea(ctx, req, in)
+		}
 		res, err := s.batch(ctx, req, "create material",
 			bridge.Call("bpy.data.materials.new", in.Name),
 			bridge.Get("$0", "name"))
@@ -240,7 +356,7 @@ func (s *Server) registerMaterials() {
 			return nil, err
 		}
 		updated, err := s.applyPBR(ctx, req, name, in.pbr)
-		return map[string]any{"created": name, "set": updated}, err
+		return pbrResult(map[string]any{"created": name, "set": updated}, in.pbr), err
 	})
 
 	add(s, &mcp.Tool{
@@ -268,7 +384,7 @@ func (s *Server) registerMaterials() {
 		Description: "Set a material's PBR properties: colour, metallic, roughness, alpha, IOR, emission, transmission, coat, subsurface, specular.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in materialPBRIn) (any, error) {
 		updated, err := s.applyPBR(ctx, req, in.Material, in.pbr)
-		return map[string]any{"material": in.Material, "set": updated}, err
+		return pbrResult(map[string]any{"material": in.Material, "set": updated}, in.pbr), err
 	})
 }
 
@@ -740,6 +856,13 @@ func (s *Server) unwrapUsersWithoutUVs(ctx context.Context, req *mcp.CallToolReq
 // ensureUVs smart-projects those of objects that are meshes with no UV
 // map, and returns their names.
 func (s *Server) ensureUVs(ctx context.Context, req *mcp.CallToolRequest, objects []string) ([]string, error) {
+	return s.unwrapMeshes(ctx, req, objects, false)
+}
+
+// unwrapMeshes smart-projects meshes among objects: those with no UV map,
+// or all of them when force is set (a modelled UV map can be too stretched
+// to bake into: the hill-climb head's put one eye across half the image).
+func (s *Server) unwrapMeshes(ctx context.Context, req *mcp.CallToolRequest, objects []string, force bool) ([]string, error) {
 	var done []string
 	for _, o := range objects {
 		res, err := s.batch(ctx, req, "", bridge.Get(bridge.Obj(o)).Props(map[string]string{"type": "type"}))
@@ -765,7 +888,7 @@ func (s *Server) ensureUVs(ctx context.Context, req *mcp.CallToolRequest, object
 		if err != nil {
 			return nil, err
 		}
-		if len(st.UVs) > 0 {
+		if len(st.UVs) > 0 && !force {
 			continue
 		}
 		// pack_islands after: smart_project alone packed a lone quad into

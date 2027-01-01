@@ -1,7 +1,8 @@
-// Package deform does proportional edits on a vertex array: move or scale
-// the vertices inside a soft ellipsoidal region, as Blender's proportional
-// editing does, so an existing mesh can be reshaped (a face sculpted) by
-// typed calls instead of recomputing every vertex outside the server.
+// Package deform does proportional edits on a vertex array: move, scale or
+// smooth the vertices inside a soft ellipsoidal region, as Blender's
+// proportional editing does, so an existing mesh can be reshaped (a face
+// sculpted, a hard step at a joint relaxed) by typed calls instead of
+// recomputing every vertex outside the server.
 package deform
 
 import (
@@ -19,6 +20,10 @@ type Op struct {
 	Scale   [3]float64 `json:"scale,omitempty" jsonschema:"[sx, sy, sz] scale the region about its centre, e.g. [0.9, 1, 1] narrows it"`
 	Falloff string     `json:"falloff,omitempty" jsonschema:"SMOOTH (default), SPHERE, LINEAR, SHARP or CONSTANT"`
 	MirrorX bool       `json:"mirror_x,omitempty" jsonschema:"also apply the edit mirrored across x = 0 (both cheeks, both ears)"`
+
+	Smooth       float64 `json:"smooth,omitempty" jsonschema:"0-1 strength: relax the region instead of moving it, evening out steps, ridges and creases (where a forearm meets a hand). Its own op: not with offset or scale"`
+	Iterations   int     `json:"iterations,omitempty" jsonschema:"smoothing passes (default 20); more spread a step over a longer, gentler blend"`
+	SmoothMethod string  `json:"smooth_method,omitempty" jsonschema:"CURVATURE (default): evens out the surface's curvature, so a limb keeps its girth and a step becomes a ramp; LAPLACIAN: moves each vertex toward the average of its neighbours, which also shrinks a limb or rounded region toward its middle"`
 }
 
 func (o Op) radii() ([3]float64, error) {
@@ -55,10 +60,14 @@ func weight(kind string, d float64) (float64, error) {
 
 // Apply edits co (x, y, z per vertex) in place and returns how many
 // vertices moved and the largest move. A mirrored op uses the reflected
-// centre and offset for vertices on the other side of x = 0.
-func Apply(co []float64, ops []Op) (moved int, most float64, err error) {
+// centre and offset for vertices on the other side of x = 0. topo is only
+// read by smoothing ops (nil will do without them); a vertex outside every
+// op's region is never written.
+func Apply(co []float64, topo *Topology, ops []Op) (moved int, most float64, err error) {
 	n := len(co) / 3
 	touched := make([]bool, n)
+	start := append([]float64(nil), co...)
+	var nbrs [][]int32
 	for _, op := range ops {
 		r, err := op.radii()
 		if err != nil {
@@ -66,6 +75,21 @@ func Apply(co []float64, ops []Op) (moved int, most float64, err error) {
 		}
 		if _, err := weight(op.Falloff, 0.5); err != nil {
 			return 0, 0, err
+		}
+		sm, err := op.smoothing()
+		if err != nil {
+			return 0, 0, err
+		}
+		if sm != nil {
+			if nbrs == nil {
+				if nbrs, err = topo.neighbours(n); err != nil {
+					return 0, 0, err
+				}
+			}
+			if err := sm.run(co, topo, nbrs, regionWeights(co, op, r), r); err != nil {
+				return 0, 0, err
+			}
+			continue
 		}
 		sc := op.Scale
 		if sc == ([3]float64{}) {
@@ -97,14 +121,19 @@ func Apply(co []float64, ops []Op) (moved int, most float64, err error) {
 				}
 				if mv > 0 {
 					touched[i] = true
-					most = math.Max(most, math.Sqrt(mv))
 				}
 			}
 		}
 	}
-	for _, t := range touched {
-		if t {
+	for i, t := range touched {
+		var d2 float64
+		for k := range 3 {
+			d := co[3*i+k] - start[3*i+k]
+			d2 += d * d
+		}
+		if t || d2 > 0 {
 			moved++
+			most = math.Max(most, math.Sqrt(d2))
 		}
 	}
 	return moved, most, nil

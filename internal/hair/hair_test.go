@@ -3,6 +3,7 @@ package hair
 import (
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"testing"
 )
 
@@ -274,7 +275,9 @@ func TestPartCover(t *testing.T) {
 	p := head()
 	p.Clump, p.Frizz = 0, 0
 	bare, _ := Generate(p)
-	p.PartCover = 0.012
+	// The old share of crossers (the default 0.2 is bounded from both
+	// sides in TestPartCoverLeavesAParting).
+	p.PartCover, p.PartCoverFraction = 0.012, 0.5
 	covered, _ := Generate(p)
 	if b, c := over(bare, p), over(covered, p); c < 2*b+5 {
 		t.Errorf("part cover put %d strand segments across the part line, vs %d without", c, b)
@@ -311,5 +314,274 @@ func TestPartCoverKeepsFaceClear(t *testing.T) {
 		if v[1] < p.Skull.Center[1]-p.Skull.Radii[1]*0.9 && math.Abs(v[0]) < 0.025 && v[2] < p.Skull.Center[2]-0.01 && v[2] > p.Skull.Center[2]-0.08 {
 			t.Fatalf("vertex %d at %v hangs in front of the face", i, v)
 		}
+	}
+}
+
+// sphereHead is a small, fast test head: a 6 cm sphere at a realistic
+// strand density (about 75 000 roots per square metre, as on a real scalp
+// with the default 4000 strands).
+func sphereHead() Params {
+	return Params{
+		Skull:  Ellipsoid{Center: Vec{0, 0, 1.5}, Radii: Vec{0.06, 0.06, 0.06}},
+		FrontZ: 1.535, SideZ: 1.49, BackZ: 1.45, PartWidth: 0.003,
+		Count: 1700, Segments: 8, Length: 0.25, Volume: 0.004, Gravity: 0.6, Seed: 1,
+	}
+}
+
+// strandArc is each strand's centreline length, with its root.
+func strandArc(g Groom, seg int) (roots []Vec, arcs []float64) {
+	for s := 0; s < g.Strands; s++ {
+		mid := func(i int) Vec { return g.Verts[(s*seg+i)*2].lerp(g.Verts[(s*seg+i)*2+1], 0.5) }
+		l := 0.0
+		for i := 1; i < seg; i++ {
+			l += mid(i).sub(mid(i - 1)).len()
+		}
+		roots, arcs = append(roots, mid(0)), append(arcs, l)
+	}
+	return roots, arcs
+}
+
+func TestFrontLength(t *testing.T) {
+	p := sphereHead()
+	p.Count, p.Length, p.LengthJitter = 600, 0.5, 0.1
+	p.CutZ, p.CutCurve = 1.2, 0.05
+	p.Colliders = []Ellipsoid{{Center: Vec{0, 0, 1.3}, Radii: Vec{0.16, 0.09, 0.08}}}
+	// mean arc length and tip height of the forehead and nape strands
+	measure := func(p Params) (front, back, frontTip, backTip float64) {
+		g, err := Generate(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots, arcs := strandArc(g, p.Segments)
+		tp := tips(g, p.Segments)
+		var nf, nb float64
+		for i, r := range roots {
+			c := p.Skull.Center
+			fwd := (c[1] - r[1]) / math.Hypot(r[0]-c[0], r[1]-c[1]) // cos of the root's azimuth: 1 at the forehead
+			switch {
+			case fwd > 0.95:
+				front, frontTip, nf = front+arcs[i], frontTip+tp[i][2], nf+1
+			case fwd < -0.95:
+				back, backTip, nb = back+arcs[i], backTip+tp[i][2], nb+1
+			}
+		}
+		if nf < 10 || nb < 10 {
+			t.Fatalf("only %v forehead and %v nape strands", nf, nb)
+		}
+		return front / nf, back / nb, frontTip / nf, backTip / nb
+	}
+	// Without it (the gap) the forehead strands grow as long as the back
+	// ones, long enough to reach the hem.
+	f0, b0, _, _ := measure(p)
+	if f0 < 0.6*b0 {
+		t.Fatalf("without front_length the forehead strands are %.3f long, the nape's %.3f", f0, b0)
+	}
+	p.FrontLength = 0.12
+	f, b, ft, bt := measure(p)
+	t.Logf("forehead %.3f (was %.3f), nape %.3f (was %.3f); tips at z %.3f and %.3f", f, f0, b, b0, ft, bt)
+	if f > 0.15 || f < 0.11 {
+		t.Errorf("forehead strands are %.3f long, want about front_length 0.12", f)
+	}
+	if f > 0.5*b || f > 0.5*f0 {
+		t.Errorf("forehead strands %.3f long, not clearly shorter than the nape's %.3f", f, b)
+	}
+	if ft < bt+0.1 {
+		t.Errorf("forehead tips at z %.3f, not well above the nape tips at %.3f", ft, bt)
+	}
+	if math.Abs(b-b0) > 0.01 {
+		t.Errorf("front_length changed the nape strands: %.3f, was %.3f", b, b0)
+	}
+}
+
+func TestLengthProfileUnchangedWithoutIt(t *testing.T) {
+	p := head()
+	p.CutZ, p.CutCurve = 1.2, 0.05
+	base, _ := Generate(p)
+	p.FrontLength, p.SideLength = p.Length, p.Length
+	same, _ := Generate(p)
+	if !reflect.DeepEqual(base.Verts, same.Verts) {
+		t.Fatal("front_length = side_length = length changed the groom")
+	}
+	p.FrontLength, p.SideLength = 0.1, 0.3
+	if diff, _ := Generate(p); reflect.DeepEqual(base.Verts, diff.Verts) {
+		t.Fatal("front_length had no effect")
+	}
+	// Side length sits between: temples get side_length.
+	if l := p.lengthAt(math.Pi / 2); math.Abs(l-0.3) > 1e-12 {
+		t.Errorf("length at the temple %.3f, want 0.3", l)
+	}
+	if l := p.lengthAt(math.Pi); math.Abs(l-p.Length) > 1e-12 {
+		t.Errorf("length at the nape %.3f, want %.3f", l, p.Length)
+	}
+	p.FrontLength = -1
+	if _, err := Generate(p); err == nil {
+		t.Error("negative front_length accepted")
+	}
+}
+
+// partCoverage is the fraction of the front part line's length (from the
+// forehead up to the crown, in the plane x = PartX) that strand ribbons lie
+// across. Each crossing covers the ribbon's width along the line, more if
+// it crosses at a slant.
+func partCoverage(g Groom, p Params) (covered float64, crossings int) {
+	c, r := p.Skull.Center, p.Skull.Radii[1]
+	lo, hi := math.Asin(0.5), math.Acos(0.33) // elevation seen from the front
+	const bin = 0.00025
+	hit := make([]bool, int((hi-lo)*r/bin))
+	seg := p.Segments
+	for s := 0; s < g.Strands; s++ {
+		for i := 1; i < seg; i++ {
+			l0, r0 := g.Verts[(s*seg+i-1)*2], g.Verts[(s*seg+i-1)*2+1]
+			a := l0.lerp(r0, 0.5)
+			b := g.Verts[(s*seg+i)*2].lerp(g.Verts[(s*seg+i)*2+1], 0.5)
+			if (a[0]-p.PartX)*(b[0]-p.PartX) >= 0 {
+				continue
+			}
+			q := a.lerp(b, (p.PartX-a[0])/(b[0]-a[0]))
+			el := math.Atan2(q[2]-c[2], c[1]-q[1])
+			if q[1] >= c[1] || el < lo || el > hi {
+				continue
+			}
+			crossings++
+			along := Vec{0, math.Sin(el), math.Cos(el)} // the part line's direction
+			cos := b.sub(a).norm().dot(along)
+			half := l0.sub(r0).len() / 2 / math.Max(0.3, math.Sqrt(math.Max(0, 1-cos*cos)))
+			s0 := (el-lo)*r - half
+			for k := int(math.Floor(s0 / bin)); float64(k)*bin < s0+2*half; k++ {
+				if k >= 0 && k < len(hit) {
+					hit[k] = true
+				}
+			}
+		}
+	}
+	n := 0
+	for _, h := range hit {
+		if h {
+			n++
+		}
+	}
+	return float64(n) / float64(len(hit)), crossings
+}
+
+// TestPartCoverLeavesAParting bounds part_cover from both sides on two
+// stacked layers (as a groom is built): strands cross the part, but they
+// cover well under half of its length, so the parting still shows. Before
+// part_cover_fraction, half the strands beside the part crossed it and
+// covered about 40% of it (up to half) at part_cover 0.008, which read as
+// no parting at all.
+func TestPartCoverLeavesAParting(t *testing.T) {
+	layers := func(p Params, seed uint64) (float64, int) {
+		var all Groom
+		for s := seed; s < seed+2; s++ {
+			p.Seed = s
+			g, err := Generate(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			all.Verts = append(all.Verts, g.Verts...)
+			all.Strands += g.Strands
+		}
+		return partCoverage(all, p)
+	}
+	p := sphereHead()
+	if c, n := layers(p, 1); c != 0 || n != 0 {
+		t.Fatalf("without part_cover strands cover %.2f of the part (%d crossings)", c, n)
+	}
+	p.PartCover = 0.008
+	var sum, sumAll float64
+	for seed := uint64(1); seed <= 7; seed += 2 {
+		c, n := layers(p, seed)
+		t.Logf("seed %d: %.2f of the part covered, %d crossings", seed, c, n)
+		if n < 2 || c < 0.04 {
+			t.Errorf("seed %d: only %d strands cross the part, covering %.2f of it", seed, n, c)
+		}
+		if c > 0.3 {
+			t.Errorf("seed %d: strands cover %.2f of the part line; the parting no longer shows", seed, c)
+		}
+		sum += c
+		p.PartCoverFraction = 1
+		all, _ := layers(p, seed)
+		p.PartCoverFraction = 0
+		sumAll += all
+	}
+	if sumAll < 2*sum {
+		t.Errorf("part_cover_fraction 1 covered %.2f of the part on average, the default %.2f", sumAll/4, sum/4)
+	}
+	p.PartCoverFraction = 1.5
+	if _, err := Generate(p); err == nil {
+		t.Error("part_cover_fraction 1.5 accepted")
+	}
+}
+
+// centrelines is each strand's ribbon centreline, root to tip.
+func centrelines(g Groom, seg int) [][]Vec {
+	out := make([][]Vec, g.Strands)
+	for s := range out {
+		for i := range seg {
+			out[s] = append(out[s], g.Verts[(s*seg+i)*2].lerp(g.Verts[(s*seg+i)*2+1], 0.5))
+		}
+	}
+	return out
+}
+
+// atArc is the point at arc length s along pts (the tip past its end).
+func atArc(pts []Vec, s float64) Vec {
+	for i := 1; i < len(pts); i++ {
+		d := pts[i].sub(pts[i-1]).len()
+		if s <= d && d > 0 {
+			return pts[i-1].lerp(pts[i], s/d)
+		}
+		s -= d
+	}
+	return pts[len(pts)-1]
+}
+
+// TestShortStrandsFollowTheLongPath: a strand shortened by front_length
+// follows the path the full-length strand from the same root takes and
+// stops sooner. Before, gravity bent it by a fixed amount per segment, so
+// a strand a third as long curled down three times as tightly and hung
+// over the eyes instead of sweeping out to the temples.
+func TestShortStrandsFollowTheLongPath(t *testing.T) {
+	p := sphereHead()
+	p.Count, p.Segments, p.Length = 800, 24, 0.24
+	long, err := Generate(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.FrontLength = p.Length / 3
+	short, err := Generate(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if long.Strands != short.Strands {
+		t.Fatalf("%d strands, then %d", long.Strands, short.Strands)
+	}
+	lc, sc := centrelines(long, p.Segments), centrelines(short, p.Segments)
+	c := p.Skull.Center
+	n, worst, worstTip := 0, 0.0, math.Inf(1)
+	for s := range sc {
+		r := sc[s][0]
+		if (c[1]-r[1])/math.Hypot(r[0]-c[0], r[1]-c[1]) < 0.95 {
+			continue // forehead roots only
+		}
+		n++
+		arc := 0.0
+		for i, q := range sc[s] {
+			if i > 0 {
+				arc += q.sub(sc[s][i-1]).len()
+			}
+			worst = math.Max(worst, q.sub(atArc(lc[s], arc)).len())
+		}
+		worstTip = math.Min(worstTip, sc[s][len(sc[s])-1][2]-atArc(lc[s], arc)[2])
+	}
+	if n < 10 {
+		t.Fatalf("only %d forehead strands", n)
+	}
+	t.Logf("%d forehead strands: worst gap to the long strand's path %.2f mm, tip height over it %.2f mm", n, worst*1000, worstTip*1000)
+	if worst > 0.002 {
+		t.Errorf("short forehead strands leave the long strand's path by %.1f mm, want under 2 mm", worst*1000)
+	}
+	if worstTip < -0.0005 {
+		t.Errorf("a short forehead strand's tip hangs %.1f mm below the long strand at the same arc length", -worstTip*1000)
 	}
 }

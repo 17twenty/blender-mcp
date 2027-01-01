@@ -47,7 +47,7 @@ Thanks to the original for the idea.
 | several agent sessions  | -                                   | any number of clients at once                            |
 | no Blender open         | fails                               | starts a headless Blender itself                         |
 | seeing the scene        | -                                   | viewport capture and renders as images (≤ 2000 px)       |
-| tools                   | 21                                  | 85, in groups you can switch on and off, plus 2 opt-in Poly Haven tools |
+| tools                   | 21                                  | 100, in groups you can switch on and off, plus 2 opt-in Poly Haven tools |
 | undo                    | -                                   | each tool call is one Ctrl-Z in the GUI                  |
 | install                 | copy a file, enable by hand         | `blender-mcp install`                                    |
 | glTF export on Blender 4.2+ | fails (`export_colors` was removed) | works                                                |
@@ -276,6 +276,8 @@ Klaudia's tool search, pay neither up front.
 
 - **Scene & file**: `status` (and `check_connection`, the original's name for it), `get_scene_info`,
   `list_objects`, `new_file`, `open_file`, `save_file`, `set_frame`, `set_render_settings`
+  (engine, Cycles `device` CPU or GPU, resolution, samples; its `cycles_device` says which device
+  Cycles will actually render on, and whether a GPU enabled in Preferences is going unused)
 - **Objects**: `create_object` (14 primitives, empties, text, curves),
   `create_mesh` (from vertices/faces), `get_object_info`, `delete_object`,
   `duplicate_object`, `set_transform`, `set_name`, `set_parent`, `select_objects`,
@@ -284,38 +286,144 @@ Klaudia's tool search, pay neither up front.
 - **Mesh**: `edit_mesh` (any `mesh.*` operator in edit mode), `uv_unwrap`, `boolean`,
   `loft` (skin cross-sections into torsos, limbs and hulls; superellipse or point rings),
   `hair_strands` (grow a mesh groom of tapered ribbon strands on a skull ellipsoid: hairline,
-  parting, gravity, clumping, frizz and body colliders, a hemline cut and part cover, with
-  root-to-tip attributes and a HairUV map for shading), `soft_deform` (proportional edits: move or
-  scale the vertices in a soft region, mirrored if asked, to sculpt existing geometry)
+  parting, gravity, clumping, frizz and body colliders, a hemline cut, shorter front and side
+  lengths for face-framing strands, and part cover that leaves a visible parting, with
+  root-to-tip attributes and a HairUV map for shading; `shading: {}` also builds and assigns a
+  hair material: anisotropic highlights along the strands, per-strand colour and roughness
+  variation, darker roots; EEVEE, which has no anisotropy, gets its own output with a dimmer,
+  less specular copy so it renders the same brown as Cycles instead of a lighter grey sheen),
+  `soft_deform` (proportional edits: move,
+  scale or smooth the vertices in a soft region, mirrored if asked, to sculpt existing geometry;
+  `smooth` (0-1, with `iterations`, default 20) evens out the curvature by default, so a hard step
+  such as a wrist turns into a ramp without thinning the limb, or `smooth_method: LAPLACIAN`
+  averages positions, which also shrinks; vertices outside every region are left untouched),
+  `shape_key` (blend shapes for blinks, squints, visemes and pose correctives, one tool with an
+  `op`: `create` adds a key, and the Basis first if there is none, from its relative key
+  reshaped by the same world-space `ops` as `soft_deform` (a blink is the upper-lid vertices
+  moved down 4 mm with a SMOOTH falloff) or from a same-topology `from_object`, with an optional
+  `relative_key` and `vertex_group` mask; the edit goes into the new key only, never into Basis,
+  and a new key starts at value 0. `set` changes `value`, `slider_min`/`slider_max`, `mute`,
+  `relative_key` or `vertex_group`; `keyframe` keys the value over frames with an
+  `interpolation` (the F-curves are on the mesh's shape-key datablock, which `animate` cannot
+  reach); `list` gives every key's value and settings; `remove` deletes a key (not the Basis
+  while others remain). Keys apply before modifiers, so a skinned mesh still follows its rig)
 - **Modifiers**: `add_modifier`, `set_modifier`, `get_modifier`, `apply_modifier`, `remove_modifier`
 - **Materials**: `create_material`, `assign_material`, `set_material_color`,
   `set_material_pbr`, `list_materials`, `add_texture` (colour, roughness, metallic, normal or
-  alpha maps, with colour spaces set; meshes using the material get UVs if they have none)
+  alpha maps, with colour spaces set; meshes using the material get UVs if they have none).
+  A `transmission` above 0 (glass, a cornea) also turns on the material's
+  `use_raytrace_refraction`, but EEVEE and Material Preview still show only the world through it
+  (a mirror ball) unless the scene has Ray Tracing on (`scene.eevee.use_raytracing`, with
+  `ray_tracing_options.screen_trace_thickness` larger than the gap to what is behind, e.g. 2.0,
+  when looking straight through) or a Sphere light probe sits inside the object, between its
+  surface and what is behind it: `create_light_probe` with `inside` places one (below). For an
+  eye's cornea use `create_material` with `eye_cornea: true` instead (Fresnel-weighted glossy over
+  Transparent: the iris shows in EEVEE and Cycles; no magnification), since a probe there sees only
+  the pupil straight behind it. The tool result warns about this; Cycles needs neither
 - **Nodes** (materials, world, geometry nodes): `list_nodes`, `get_node`,
   `add_node`, `set_node`, `link_nodes`, `remove_node`
 - **Camera, light, world**: `create_camera`, `create_light`, `look_at`, `set_world` (colour or HDRI),
-  `set_camera` (lens, depth of field, focus), `add_constraint`, `remove_constraint`
+  `set_camera` (lens, depth of field, focus), `add_constraint`, `remove_constraint`,
+  `create_light_probe` (`SPHERE`, `PLANE` or `VOLUME`; `location`, `rotation`, `radius` = sphere
+  influence, `size` = plane/volume extent, `clip_start`/`clip_end`). With `inside: "Cornea"` (and
+  optionally `camera`) it places a sphere probe so EEVEE refraction shows what is behind the glass
+  without scene ray tracing: it casts the view ray through the object's centre (from the camera, or
+  from -Y) and puts the probe half-way between the glass's front surface and the first other
+  surface behind it, with `clip_start` a tenth of that gap and an influence radius that just covers
+  the object. Blender's default `clip_start` (0.8 m) would clip an eye entirely; the fitted probe
+  works at cornea scale (12 mm glass, iris 3 mm behind its front). A probe at the glass's centre
+  does not, when what is behind is nearer than its `clip_start` or in front of the probe
 - **Physics**: `add_physics` (cloth with presets, welding and pinning; collision; rigid and soft
-  bodies), `simulate` (runs frame by frame with progress, then freezes the result)
+  bodies). Cloth goes after an Armature modifier, so a skinned garment follows the body; `pin`
+  grades how firmly each vertex holds on to it, from an existing vertex `group`, the skin weights of
+  `bones`, and/or `above_z`/`below_z` with a `falloff`, multiplied (a shirt: `bones` of the torso
+  frees the sleeve ends, `above_z` the hem). `simulate` (runs frame by frame with progress to
+  `frame_end`, by default the scene's, then bakes every cache so `render_animation` can jump to any
+  frame, in any order, also after later edits or a save and reopen; or freezes the result)
 - **Shapes**: `separate` (by material or loose part, e.g. for an exploded view), `create_text`
 - **Checks**: `mesh_check` (duplicate vertices, non-manifold, loose, interior and zero-area faces,
   flipped normals, n-gons), `mesh_repair` (reports the check before and after),
   `check_game_ready` (triangle and texture budgets, unapplied scale, origin, UVs, materials, bone
-  influences); every problem names the tool that fixes it
-- **Animation & rigging**: `animate`, `set_keyframe`, `list_actions`,
-  `create_armature`, `add_bones`, `pose_bone`, `rig_mechanical` (one bone per hard-surface part at
+  influences), `check_intersections` (over a frame range, how far the animated, deformed `objects`
+  poke into the `against` meshes: per-frame count and depth, the worst frames with their deepest
+  vertex, per-mesh totals; `sample` tests every Nth vertex, `tolerance` ignores shallow contact;
+  open or non-manifold meshes, such as a head with eye sockets, get a warning and a ray-parity
+  inside test, 4 of 5 rays, that holes and inward-facing faces cannot fool); every problem names the tool that fixes it
+- **Animation & rigging**: `animate` (many keys in one call; with `bone` it keys a pose bone, rotation
+  in degrees, switching a quaternion bone to XYZ Euler so 0 to 360 is a full spin), `set_keyframe`,
+  `list_actions`, `create_armature`, `add_bones`, `pose_bone`, `rig_mechanical` (one bone per hard-surface part at
   its pivot: doors, lids, wheels, turrets), `auto_skin` (automatic weights, unweighted-vertex
-  report, weld-and-retry, influence cap for the engine)
+  report, weld-and-retry, influence cap for the engine), `unrig` (remove an armature but keep
+  the current pose: applies its Armature modifiers, bakes the deform of meshes parented with
+  parent type Armature (`applied_parent_deform`), unparents its children where they stand,
+  deletes it, and reports any constraint, modifier or driver variable that still pointed at it
+  or its armature data), `hair_rig` (rig a `hair_strands` groom so it can move: clusters the
+  strands into `chains` of `bones_per_chain` bones named `<prefix>_<chain>_<segment>` off
+  `parent_bone`, and weights the hair to them, fully on the head below `root_weight` and blended
+  between the two nearest chains, so the rest pose is unchanged; `max_blend_distance` (metres)
+  fades out a second chain farther than that from the strand, so chains that part (in front of
+  and beside a shoulder) do not share strands; `replace: true` rerigs, e.g. at more bones per
+  chain, removing the `<prefix>_<chain>_<segment>` bones, their vertex groups and F-curves and
+  the meshes' Armature modifier for this armature first (other bones, prefixes and groups are
+  left) and reporting what went; drive the chains with keys or a spring bake), `spring_bake` (secondary motion for bone chains such as hair and tails:
+  simulates each chain root and its descendants following the animation under gravity, with
+  `stiffness` (default 0.7: a joint under gravity sits (9.81/fps²)·(1−s)/s off its animated
+  shape at any `substeps`, 7 mm at 24 fps, so groomed hair holds its shape yet still lags and
+  overshoots on fast moves; 1 follows rigidly), `damping` (default 0.25: a swing settles to within
+  5% of the chain length about 0.8 s after the motion stops at 24 fps), `drag`, `max_angle`, a
+  settling `preroll` (critically damped) and ellipsoid `colliders` riding on animated bones that
+  every bone clears along its whole length by `margin` (default 0.005 m); contacts are inelastic
+  with friction, so hair resting on a shoulder or in the crease between two colliders stays still,
+  and a collider sweeping through a chain pushes it rather than flinging it; keys quaternion
+  rotations over the frame range, replacing the chain's earlier keys on a rerun, and reports each
+  chain's `max_tip_lag` and any bone left more than 0.5 mm inside a collider. High stiffness with
+  low damping rings: stiffness 0.8 with damping 0.4 is about 0.13 of critical, an 8 Hz ring at 24
+  fps), `fit_colliders`
+  (ellipsoid colliders fitted to the body instead of typed in: for one or more meshes (body,
+  shirt, trousers) skinned or bone-parented to `armature`, groups each bone's rest-pose world
+  vertices (weight at least `min_weight`, default 0.5, or only the strongest bone with
+  `max_weight_only`; a bone-parented part goes wholly to its `parent_bone`), splits a bone
+  into `per_bone` (1-3) lengths, and fits each group the least-volume ellipsoid centred on its
+  bounding box that holds `coverage` (default 0.95) of it, plus `margin` (default 5 mm) on each
+  radius; the ellipsoids are world-axis-aligned, as the consumers take them, so a diagonal bone
+  gets a rounder one; returns `colliders` [{bone, center, radii}] to pass verbatim to
+  `spring_bake`, `hair_colliders` (the same without bone) for `hair_strands`, and each fit's
+  vertex count and fraction inside)
 - **Godot & I/O**: `export_gltf` (whole scene, or just the `objects` named; textures embedded),
   `export_selected_gltf`, `set_godot_custom_properties`,
   `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import` (`target_size` scales an asset to metres)
-- **See it**: `viewport_capture` (with shading and view angle), `render`, `contact_sheet` (labelled
-  front/right/top/three-quarter views in one image, and `frames` to see an animation or turntable
-  as one sheet; works headless)
+- **See it**: `viewport_capture` (with shading and view angle), `render` (its caption names the
+  Cycles device), `render_animation` (a frame range to `f0001.png ...` in a directory with
+  progress per frame; frames already there are skipped, so a rerun resumes; `mp4` also encodes
+  `animation.mp4` with Blender's own FFmpeg; the scene's frame, camera and output settings are put
+  back), `contact_sheet` (labelled front/right/top/three-quarter views in one image, and `frames`
+  to see an animation or turntable as one sheet; works headless)
 - **Reference**: `compare_to_reference` (render from a camera and score it against a region of a
   reference image: outline overlap, colour error, which way to move, and a red/blue difference
   image) for iterating a model towards a turnaround sheet; `project_texture` (paint a material
-  from front/side/back views projected in world space and blended by facing, no UVs needed);
+  from front/side/back views projected in world space and blended by facing, no UVs needed; each
+  view can keep to its own region with feathered edges, skip the backdrop, or take only pixels
+  near the material's own colours, and the material's previous colour shows everywhere else);
+  `projection_fit` (check one view before projecting it: with the same view, origin, scale and
+  region, the meshes' orthographic silhouette is rasterised in the image's pixels and compared
+  with the image's figure: IoU over the image and the region, centroid and bounding-box
+  differences in pixels and metres, a fitted `origin` and `scale` to feed back into
+  `project_texture`, and an optional red (mesh only) / blue (image only) difference PNG; keep
+  the region to the parts that should agree, e.g. without arms posed differently);
+  `paint_region` (paint a soft per-vertex mask from `soft_deform`-style regions (center,
+  radius/radii, falloff, mirror_x, strength; combined by MAX or ADD) measured in rest-pose world
+  space, stored as a POINT colour attribute so it rides on the vertices and follows the rig; with
+  `material`, a Color Attribute node drives the Factor of a Mix (RGBA) node in front of a
+  Principled input (Base Color by default) that keeps the input's previous source outside the
+  mask and paints `color`/`value` inside it, with any `blend`; a rerun with the same `name`
+  replaces the mask and reuses its nodes; `bake_texture` albedo afterwards folds the mix into the
+  image. The Mix does not survive glTF export, so bake first, and export without vertex colours
+  if the mask attribute would otherwise go out as COLOR_0);
+  `bake_texture` (bake each object's Base Color, projections included, into its own UV image in
+  the rest pose, on per-object copies of its materials, so the colour moves with the rig;
+  `maps: ["albedo", "normal"]` also bakes procedural bump into a Non-Color tangent-space
+  `<object>_normal.png` wired through a Normal Map node, so it survives glTF export and stops
+  aliasing in Material Preview);
   `reference_image` (measure a turnaround sheet: scale, per-view origin and region, matching
   orthographic cameras, outline width at given heights); `inflate_silhouette` (a rounded,
   closed solid from an outline polygon or an image region, for hands, ears and leaves);
@@ -330,7 +438,56 @@ Klaudia's tool search, pay neither up front.
   are imported (`target_size` scales them), each tagged with its source and licence. Downloads
   are cached and MD5-checked. Powered by [Poly Haven](https://polyhaven.com).
 
+- **Batch**: `batch` runs many of the tools above in one call (see below).
+
 All tool names carry a `blender_` prefix.
+
+### Batch
+
+`blender_batch` runs a list of tool calls in order in one MCP call, so a long build does not cost
+an agent turn per call and a page of output per result. Each call goes through the same path as a
+normal call (the tool's schema validation, the input checks, the result size cap); `tool` can be
+given with or without the `blender_` prefix.
+
+```json
+{"calls": [
+  {"tool": "create_object", "args": {"type": "CUBE", "name": "Thing"}, "as": "a"},
+  {"tool": "create_object", "args": {"type": "CUBE", "name": "Thing"}, "as": "b"},
+  {"tool": "set_transform", "args": {"name": {"$result": "b.name"}, "location": [3, 0, 0]}},
+  {"tool": "render", "args": {"resolution_x": 640, "resolution_y": 480}, "as": "shot"}
+ ],
+ "return": ["b"]}
+```
+
+- **Checked first.** Every call's tool name, arguments (against that tool's schema), labels and
+  references are checked before anything runs; if any is wrong the batch is refused with all the
+  problems listed and nothing changed.
+- **References.** `{"$result": "label.path"}` anywhere in `args` is replaced, just before that call
+  runs, by part of an earlier call's result: `b.name` above is `Thing.001`, the name Blender gave
+  the second cube. A bare label is the whole result; list items are numbered (`objs.objects.0`).
+  A path that is not in the result fails that call.
+- **No rollback.** It stops at the first failing call. Calls before it stay done. The result is a
+  normal (non-error) result whose first fields are `"ok": false` and a `status` such as
+  `FAILED at call 3 of 5 (blender_set_transform): ... calls 1-2 took effect and were NOT undone;
+  calls 4-5 did not run`, then a summary per completed call, the failing call's `index`
+  (1-based), `tool`, `args` and full `error`, and `not_run`.
+- **Quiet results.** Each call reports just its tool, label and short output (its `name`,
+  `created`, `deleted`, `path`... fields, or the first 200 characters). `return: ["label", ...]`
+  (or `["*"]`) gives those calls' full results.
+- **Images.** A batch returns no images. `render` and `compare_to_reference` are saved to their
+  `path` (a temporary file when none is given) and the path reported; `viewport_capture` and
+  `contact_sheet`, which cannot save to a path, are refused inside a batch.
+- **Refused inside a batch**: `batch` itself, `open_file`, `new_file`, and `call_operator` with an
+  operator that opens, reloads, resets or quits the file (`wm.open_mainfile`, `wm.read_homefile`,
+  `wm.revert_mainfile`, `wm.quit_blender`...): a file switch mid-batch leaves every later name
+  pointing at a scene that is gone. `execute_python` is allowed, and can do anything.
+- **Long calls.** Progress that inner calls report (a render's samples, a simulation's frames) is
+  forwarded as the batch's progress, prefixed `call 3/5 blender_render:`, when the client asks for
+  progress; nothing on the server times a batch out. A client that times out a call regardless of
+  progress will still time out a long batch: split it, or keep renders out of it.
+- **Undo.** In the GUI each inner call pushes its own undo step, as it would on its own; a batch
+  is not one undo step.
+- Up to 500 calls per batch. It is removed with the other editing tools in read-only mode.
 
 ## Security
 

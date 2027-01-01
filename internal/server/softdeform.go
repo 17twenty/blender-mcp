@@ -48,12 +48,33 @@ func xform(m [4][4]float64, p []float64) {
 	}
 }
 
+// worldNormals takes per-vertex object-space normals to world space (by the
+// inverse transpose of the object's matrix, so a squashed object's normals
+// stay perpendicular to its surface), as unit vectors.
+func worldNormals(inv [4][4]float64, n32 []float32) []float64 {
+	out := make([]float64, len(n32))
+	for i := 0; i+2 < len(n32); i += 3 {
+		var l float64
+		for r := range 3 {
+			out[i+r] = inv[0][r]*float64(n32[i]) + inv[1][r]*float64(n32[i+1]) + inv[2][r]*float64(n32[i+2])
+			l += out[i+r] * out[i+r]
+		}
+		if l = math.Sqrt(l); l > 0 {
+			for r := range 3 {
+				out[i+r] /= l
+			}
+		}
+	}
+	return out
+}
+
 func (s *Server) registerSoftDeform() {
 	add(s, &mcp.Tool{
 		Name: "blender_soft_deform",
-		Description: "Reshape a mesh like proportional editing: move (offset) or scale the vertices inside a soft spherical or ellipsoidal region, " +
+		Description: "Reshape a mesh like proportional editing: move (offset), scale or smooth the vertices inside a soft spherical or ellipsoidal region, " +
 			"with a falloff to its edge; mirror_x applies the same edit on both sides. Use it to sculpt existing geometry, " +
-			"e.g. round a face (widen the cheeks, shorten the chin, narrow the nose) instead of rebuilding the mesh. " +
+			"e.g. round a face (widen the cheeks, shorten the chin, narrow the nose) instead of rebuilding the mesh, " +
+			"or smooth away a hard step or crease (where a forearm meets a hand) while keeping the limb's girth. Vertices outside every region are left exactly as they were. " +
 			"Regions are in world space; edits apply to the base mesh, under its modifiers. One Ctrl-Z undoes the call.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in softDeformIn) (any, error) {
 		if len(in.Ops) == 0 {
@@ -82,7 +103,17 @@ func (s *Server) registerSoftDeform() {
 		if err != nil {
 			return nil, err
 		}
-		res, err = s.batch(ctx, req, "", bridge.Array(obj+".data.vertices", "co", 3, "float"))
+		smoothing := false
+		for _, op := range in.Ops {
+			smoothing = smoothing || op.Smooth != 0
+		}
+		cmds := []bridge.Step{bridge.Array(obj+".data.vertices", "co", 3, "float")}
+		if smoothing {
+			cmds = append(cmds,
+				bridge.Array(obj+".data.edges", "vertices", 2, "int"),
+				bridge.Array(obj+".data.vertices", "normal", 3, "float"))
+		}
+		res, err = s.batch(ctx, req, "", cmds...)
 		if err != nil {
 			return nil, err
 		}
@@ -97,16 +128,35 @@ func (s *Server) registerSoftDeform() {
 		for i := 0; i < len(co); i += 3 {
 			xform(mw, co[i:i+3])
 		}
-		moved, most, err := deform.Apply(co, in.Ops)
+		var topo *deform.Topology
+		if smoothing {
+			topo = &deform.Topology{}
+			if topo.Edges, err = decodeInts(res[1]); err != nil {
+				return nil, err
+			}
+			n32, err := decodeFloats(res[2])
+			if err != nil {
+				return nil, err
+			}
+			topo.Normals = worldNormals(inv, n32)
+		}
+		world := append([]float64(nil), co...)
+		moved, most, err := deform.Apply(co, topo, in.Ops)
 		if err != nil {
 			return nil, err
 		}
+		// A vertex no op moved keeps its exact float32 coordinates rather
+		// than taking the round trip through the world transform.
+		out := append([]float32(nil), f32...)
 		for i := 0; i < len(co); i += 3 {
-			xform(inv, co[i:i+3])
-		}
-		out := make([]float32, len(co))
-		for i, v := range co {
-			out[i] = float32(v)
+			p := co[i : i+3]
+			if p[0] == world[i] && p[1] == world[i+1] && p[2] == world[i+2] {
+				continue
+			}
+			xform(inv, p)
+			for k := range 3 {
+				out[i+k] = float32(p[k])
+			}
 		}
 		if _, err := s.batch(ctx, req, "soft deform",
 			bridge.Call(obj+".data.vertices.foreach_set", "co", out),

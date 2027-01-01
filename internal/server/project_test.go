@@ -185,3 +185,58 @@ func TestProjectGraphPerViewScale(t *testing.T) {
 		t.Error("an empty region should fail")
 	}
 }
+
+// A feathered region fades over its edge instead of cutting: each edge is a
+// ramp across `feather` pixels inside the region, not a compare.
+func TestProjectGraphFeather(t *testing.T) {
+	sizes := map[string]image.Point{"face.png": {1000, 2000}}
+	in := projectIn{Image: "face.png", Scale: 0.001, Views: []projView{{View: "FRONT", Origin: []float64{500, 1000}, Region: []int{100, 200, 800, 1600}, Feather: 100}}}
+	nodes, _, _, err := projectGraph(in, sizes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]map[string]any{}
+	for _, n := range nodes {
+		got[strings.TrimPrefix(n.Name, projPrefix)] = n.Values
+	}
+	for name, want := range map[string][2]float64{
+		"Front In 0": {0.1, 0.2},  // left edge: u 0.1 -> 0.2 ramps 0 -> 1
+		"Front In 1": {0.8, 0.9},  // right edge: 0.8 -> 0.9 ramps 1 -> 0
+		"Front In 2": {0.1, 0.15}, // bottom: v 0.1 -> 0.15
+		"Front In 3": {0.85, 0.9}, // top
+	} {
+		v := got[name]
+		lo, _ := v[`inputs["From Min"].default_value`].(float64)
+		hi, _ := v[`inputs["From Max"].default_value`].(float64)
+		if v == nil || math.Abs(lo-want[0]) > 1e-9 || math.Abs(hi-want[1]) > 1e-9 {
+			t.Errorf("%s ramps %v..%v, want %v", name, lo, hi, want)
+		}
+	}
+	in.Views[0].Feather = -1
+	if _, _, _, err := projectGraph(in, sizes); err == nil {
+		t.Error("a negative feather should fail")
+	}
+}
+
+// A view's own match replaces the call's; [] turns matching off for it
+// (a face close-up is lit differently from the turnaround the skin colours
+// were sampled from, and matching it rejected most of the face).
+func TestProjectGraphPerViewMatch(t *testing.T) {
+	sizes := map[string]image.Point{"sheet.png": {300, 100}, "face.png": {100, 200}}
+	none := [][]int{}
+	in := projectIn{Image: "sheet.png", Scale: 0.01, Match: [][]int{{200, 160, 130}}, Views: []projView{
+		{View: "FRONT", Image: "face.png", Origin: []float64{50, 100}, Match: &none},
+		{View: "LEFT", Origin: []float64{150, 50}},
+	}}
+	nodes, _, _, err := projectGraph(in, sizes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := map[string]bool{}
+	for _, n := range nodes {
+		has[strings.TrimPrefix(n.Name, projPrefix)] = true
+	}
+	if has["Front Match 0"] || !has["Left Match 0"] {
+		t.Errorf("want matching on the side view only: front %v, left %v", has["Front Match 0"], has["Left Match 0"])
+	}
+}

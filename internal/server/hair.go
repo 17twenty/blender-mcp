@@ -24,7 +24,9 @@ func (s *Server) registerHair() {
 			"falling under gravity, clumped and frizzed, kept out of the skull and of collider ellipsoids (neck, shoulders, back). " +
 			"Fit skull to the head mesh (blender_measure). For volume, call it more than once: a short dense under-layer, then longer top layers. " +
 			"Hairline heights are world Z: front_z at the forehead, side_z at the temples, back_z at the nape. " +
-			"cut_z gives a clean hemline (grow strands longer than it), part_cover lays strands over the parting. " +
+			"cut_z gives a clean hemline (grow strands longer than it); front_length and side_length shorten the strands toward the face " +
+			"(length is then the nape's), so face-framing strands do not hang down the front. " +
+			"part_cover lets a share of the strands beside the parting (part_cover_fraction, default 0.2) comb over it, so a thin parting still shows. " +
 			"The mesh gets a HairUV map (U across each strand, V root to tip) for anisotropic shading along the strand. " +
 			"Defaults: count 4000, segments 16, width 0.0012, taper 0.2, gravity 0.5. Seeded, so the same call gives the same groom.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in hairIn) (any, error) {

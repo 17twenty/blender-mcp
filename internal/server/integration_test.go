@@ -534,6 +534,18 @@ _result = [list(uv[i].uv) for i in range(4)] + [max(d.uv[1] for d in uv)]`}, che
 		}},
 		{tool: "blender_hair_strands", args: map[string]any{"name": "Bad", "length": 0.3,
 			"skull": map[string]any{"center": []float64{20, 0, 1.5}, "radii": []float64{0.08, 0.1, 0.09}}, "front_z": 3, "side_z": 3, "back_z": 3}, wantErr: "no roots"},
+		// Shorter face-framing strands and a partial part cover go through
+		// the schema; a share over 1 is refused.
+		{tool: "blender_hair_strands", args: map[string]any{"name": "Groom2", "count": 60, "segments": 8, "length": 0.3, "front_length": 0.1, "side_length": 0.2,
+			"skull":   map[string]any{"center": []float64{20, 0, 1.5}, "radii": []float64{0.08, 0.1, 0.09}},
+			"front_z": 1.55, "side_z": 1.49, "back_z": 1.45, "part_cover": 0.008, "part_cover_fraction": 0.3}, check: func(t *testing.T, r result) {
+			if num(r.json["strands"]) != 60 {
+				t.Errorf("got %s", r.text)
+			}
+		}},
+		{tool: "blender_hair_strands", args: map[string]any{"name": "Bad", "length": 0.3, "part_cover": 0.008, "part_cover_fraction": 1.5,
+			"skull": map[string]any{"center": []float64{20, 0, 1.5}, "radii": []float64{0.08, 0.1, 0.09}}, "front_z": 1.55, "side_z": 1.49, "back_z": 1.45}, wantErr: "part_cover_fraction"},
+		{tool: "blender_delete_object", args: map[string]any{"name": "Groom2"}},
 		{tool: "blender_delete_object", args: map[string]any{"name": "Groom"}},
 		// Soft deform works in world space through the object's transform:
 		// a ball scaled 2x and moved to x 30 gets its front (-Y) pushed out

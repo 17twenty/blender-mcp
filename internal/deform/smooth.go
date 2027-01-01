@@ -39,8 +39,8 @@ func (o Op) smoothing() (*smoothing, error) {
 	if !(o.Smooth > 0 && o.Smooth <= 1) {
 		return nil, fmt.Errorf("smooth %v: want a strength above 0, at most 1", o.Smooth)
 	}
-	if o.Offset != ([3]float64{}) || o.Scale != ([3]float64{}) {
-		return nil, fmt.Errorf("an op either smooths or moves: give smooth in its own op, without offset or scale")
+	if o.Offset != ([3]float64{}) || o.Scale != ([3]float64{}) || o.Rotate != nil || o.Pivot != nil {
+		return nil, fmt.Errorf("an op either smooths or moves: give smooth in its own op, without offset, scale or rotate")
 	}
 	sm := &smoothing{strength: o.Smooth, passes: o.Iterations}
 	if sm.passes == 0 {

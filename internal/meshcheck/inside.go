@@ -17,10 +17,17 @@ import (
 // with no ray to graze an edge or pass through a vertex, and the distance
 // is the penetration depth the check reports anyway: one query gives both.
 //
-// A mesh with holes has no inside. A point whose nearest surface point is
-// on a hole's rim is taken to be outside: it is in the hole, not behind the
-// surface. Elsewhere "inside" means behind the nearest face, which for a
-// shell like a shirt is what matters (hair that went through it).
+// A mesh with holes or non-manifold edges (eye sockets, a neck opening, a
+// lid modelled facing in) has no trustworthy sign from its nearest face:
+// behind the inside of an eye socket is outside the head. For such a mesh
+// the side comes instead from ray parity, the number of times a ray from the
+// point crosses the surface, odd inside and even outside, voted over
+// parityRays rays in spread directions. Parity ignores which way the faces
+// point, and a hole only misleads the rays that escape through it, so a
+// point counts as inside only when all but one of the rays agree: one
+// leaving through an eye socket is outvoted, but a point in the mouth of a
+// hole, which half the rays leave by, is not inside. The depth is still the
+// distance to the nearest surface point.
 
 // Topology is the connectivity of a triangle mesh, shared by every frame
 // of an animation: loop triangles do not change as bones move.
@@ -31,7 +38,6 @@ type Topology struct {
 	triEdge [][3]int32
 	// uses counts the triangles on each edge: 2 on a closed mesh.
 	uses     []int32
-	rimVert  []bool
 	Open     int // edges on one triangle: the rims of holes
 	NonManif int // edges on three or more
 	nodes    []bvhNode
@@ -50,7 +56,7 @@ func NewTopology(tris []int32, nverts int) (*Topology, error) {
 		return nil, fmt.Errorf("%d triangle indices is not a multiple of 3", len(tris))
 	}
 	n := len(tris) / 3
-	t := &Topology{NVerts: nverts, tris: make([][3]int32, n), triEdge: make([][3]int32, n), rimVert: make([]bool, nverts)}
+	t := &Topology{NVerts: nverts, tris: make([][3]int32, n), triEdge: make([][3]int32, n)}
 	ids := make(map[uint64]int32, n*3/2)
 	for i := range n {
 		for k := range 3 {
@@ -74,15 +80,6 @@ func NewTopology(tris []int32, nverts int) (*Topology, error) {
 			}
 			t.uses[id]++
 			t.triEdge[i][k] = id
-		}
-	}
-	for i := range t.tris {
-		for k := range 3 {
-			u := t.uses[t.triEdge[i][k]]
-			if u == 1 {
-				t.rimVert[t.tris[i][k]] = true
-				t.rimVert[t.tris[i][(k+1)%3]] = true
-			}
 		}
 	}
 	for _, u := range t.uses {
@@ -166,8 +163,9 @@ type Solid struct {
 	nodes []bvhNode
 	// tp holds each triangle's corners in the hierarchy's leaf order, so a
 	// leaf's triangles are read from one run of memory.
-	tp  [][3][3]float64
-	Box Box
+	tp     [][3][3]float64
+	Box    Box
+	closed bool // the pseudonormal sign is exact; else ray parity
 }
 
 // Solid places the mesh: co is 3 floats per vertex in object space and mw
@@ -177,7 +175,7 @@ func (t *Topology) Solid(co []float32, mw [4][4]float64) (*Solid, error) {
 		return nil, fmt.Errorf("%d vertices, the triangles were for %d", len(co)/3, t.NVerts)
 	}
 	s := &Solid{t: t, p: World(co, mw, 1), fn: make([][3]float64, len(t.tris)),
-		en: make([][3]float64, len(t.uses)), vn: make([][3]float64, t.NVerts), Box: EmptyBox()}
+		en: make([][3]float64, len(t.uses)), vn: make([][3]float64, t.NVerts), Box: EmptyBox(), closed: t.Closed()}
 	for _, q := range s.p {
 		s.Box.Add(q)
 	}
@@ -296,27 +294,124 @@ func (s *Solid) depth(p [3]float64, seed int32) (float64, int32) {
 	if bt < 0 {
 		return 0, seed
 	}
+	if !s.closed {
+		if !s.parityInside(p) {
+			return 0, bj
+		}
+		return math.Sqrt(best), bj
+	}
 	var n [3]float64
 	switch bf {
 	case onFace:
 		n = s.fn[bt]
 	case onEdge:
-		e := s.t.triEdge[bt][bk]
-		if s.t.uses[e] == 1 {
-			return 0, bj // in a hole
-		}
-		n = s.en[e]
+		n = s.en[s.t.triEdge[bt][bk]]
 	case onVert:
-		v := s.t.tris[bt][bk]
-		if s.t.rimVert[v] {
-			return 0, bj
-		}
-		n = s.vn[v]
+		n = s.vn[s.t.tris[bt][bk]]
 	}
 	if dot(sub(p, bc), n) >= 0 {
 		return 0, bj
 	}
 	return math.Sqrt(best), bj
+}
+
+// parityRays are the directions parityInside votes over, spread over the sphere, none along an axis or diagonal that a modelled
+// mesh's edges and vertices tend to line up with.
+var parityRays = func() [5][3]float64 {
+	d := [5][3]float64{
+		{0.5377, 0.1834, 0.8225},
+		{-0.8621, 0.3188, -0.3931},
+		{0.2177, -0.9412, 0.2588},
+		{-0.1024, 0.6711, -0.7343},
+		{0.7137, 0.3391, -0.6128},
+	}
+	for i := range d {
+		d[i] = scale(d[i], 1/norm(d[i]))
+	}
+	return d
+}()
+
+// parityInside reports whether all but at most one of parityRays from p
+// cross the surface an odd number of times. It stops once two rays say
+// outside: most points tested are outside, and cost two rays.
+func (s *Solid) parityInside(p [3]float64) bool {
+	out := 0
+	for _, d := range parityRays {
+		if s.crossings(p, d)%2 == 0 {
+			if out++; out > 1 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// crossings counts the triangles the ray p + t*d, t > 0, passes through.
+func (s *Solid) crossings(p, d [3]float64) int {
+	var inv [3]float64
+	for k := range 3 {
+		inv[k] = 1 / d[k] // d has no zero component
+	}
+	n := 0
+	var buf [64]int32
+	stack := append(buf[:0], 0)
+	for len(stack) > 0 {
+		i := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		nd := &s.nodes[i]
+		if !rayHitsBox(p, inv, nd.lo, nd.hi) {
+			continue
+		}
+		if nd.count > 0 {
+			for j := nd.first; j < nd.first+nd.count; j++ {
+				tc := &s.tp[j]
+				if rayHitsTriangle(p, d, tc[0], tc[1], tc[2]) {
+					n++
+				}
+			}
+			continue
+		}
+		stack = append(stack, nd.first, nd.first+1)
+	}
+	return n
+}
+
+// rayHitsBox is the slab test for the ray p + t*d, t >= 0, inv = 1/d.
+func rayHitsBox(p, inv, lo, hi [3]float64) bool {
+	t0, t1 := 0.0, math.Inf(1)
+	for k := range 3 {
+		a, b := (lo[k]-p[k])*inv[k], (hi[k]-p[k])*inv[k]
+		if a > b {
+			a, b = b, a
+		}
+		t0, t1 = max(t0, a), min(t1, b)
+		if t0 > t1 {
+			return false
+		}
+	}
+	return true
+}
+
+// rayHitsTriangle is Möller and Trumbore's test for the ray p + t*d, t > 0.
+func rayHitsTriangle(p, d, a, b, c [3]float64) bool {
+	e1, e2 := sub(b, a), sub(c, a)
+	h := cross(d, e2)
+	det := dot(e1, h)
+	if det == 0 {
+		return false
+	}
+	f := 1 / det
+	sv := sub(p, a)
+	u := f * dot(sv, h)
+	if u < 0 || u > 1 {
+		return false
+	}
+	q := cross(sv, e1)
+	v := f * dot(d, q)
+	if v < 0 || u+v > 1 {
+		return false
+	}
+	return f*dot(e2, q) > 0
 }
 
 // Depths fills out[i] with the depth of pts[i], spread over the CPUs.

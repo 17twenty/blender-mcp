@@ -55,8 +55,10 @@ func (s *Server) registerIntersections() {
 			"shape keys, modifiers) in world space: every `sample`-th vertex of `objects` is tested against each of " +
 			"`against`, and counts when it is more than `tolerance` inside. Returns per frame the penetrating vertex " +
 			"count and max depth, the worst frames with their deepest vertex, and per `against` mesh how much it was " +
-			"penetrated, most first. `against` meshes should be closed; an open one (a plane, a shirt with its neck " +
-			"open) gets a warning and counts only vertices behind its nearest face, not in its holes. The frame is put back.",
+			"penetrated, most first. A closed `against` mesh is exact. An open or non-manifold one (eye sockets, a neck " +
+			"opening, a shirt) gets a warning and is tested by ray parity: a vertex counts only when at least 4 of 5 rays " +
+			"from it cross the surface an odd number of times, so a vertex in a hole, in an eye socket or outside the " +
+			"mesh's box is not inside, whichever way the faces point. The frame is put back.",
 		Annotations: readOnly,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in intersectIn) (any, error) {
 		return s.checkIntersections(ctx, req, in)
@@ -285,10 +287,12 @@ func topologyWarnings(name string, t *meshcheck.Topology) []string {
 		w = append(w, fmt.Sprintf("%s has no faces: nothing can be inside it", name))
 	} else if t.Open > 0 {
 		w = append(w, fmt.Sprintf("%s is not closed (%d open edges): it has no true inside, so a vertex counts only when "+
-			"it is behind the face nearest it and not in a hole; fill or merge the holes for an exact test", name, t.Open))
+			"at least 4 of 5 rays from it cross the surface an odd number of times; a vertex in or just under a hole may be "+
+			"missed: fill or merge the holes for an exact test", name, t.Open))
 	}
 	if t.NonManif > 0 {
-		w = append(w, fmt.Sprintf("%s has %d edges shared by three or more faces: results near them may be wrong", name, t.NonManif))
+		w = append(w, fmt.Sprintf("%s has %d edges shared by three or more faces: it is tested by ray parity, not by its face normals, and "+
+			"results right at those edges may be wrong", name, t.NonManif))
 	}
 	return w
 }

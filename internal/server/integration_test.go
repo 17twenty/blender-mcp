@@ -1279,7 +1279,12 @@ v = e.driver_add("location", 2).driver.variables.new()
 v.name = "radius"
 v.targets[0].id_type = "ARMATURE"
 v.targets[0].id = rig.data
-v.targets[0].data_path = 'bones["hi"].head_radius'`}},
+v.targets[0].data_path = 'bones["hi"].head_radius'
+# A driver on something else, which remove_drivers must keep.
+v = e.driver_add("location", 1).driver.variables.new()
+v.name = "other"
+v.targets[0].id = bpy.data.objects["UnWatch"]
+v.targets[0].data_path = "location.x"`}},
 		{tool: "blender_pose_bone", args: map[string]any{"armature": "UnRig", "bone": "hi", "rotation": []float64{90, 0, 0}}},
 		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["UnLimb"]`, "props": []string{"=list(_o.evaluated_get(bpy.context.evaluated_depsgraph_get()).dimensions)"}}, check: func(t *testing.T, r result) {
 			unrigDims = vec(r.json["=list(_o.evaluated_get(bpy.context.evaluated_depsgraph_get()).dimensions)"])
@@ -1302,7 +1307,7 @@ v.targets[0].data_path = 'bones["hi"].head_radius'`}},
 				t.Fatalf("the hat did not follow the bent bone: %s", r.text)
 			}
 		}},
-		{tool: "blender_unrig", args: map[string]any{"armature": "UnRig"}, check: func(t *testing.T, r result) {
+		{tool: "blender_unrig", args: map[string]any{"armature": "UnRig", "remove_drivers": true}, check: func(t *testing.T, r result) {
 			if a := toStrings(r.json["applied_modifiers"]); len(a) != 1 || !strings.HasPrefix(a[0], "UnLimb: ") {
 				t.Errorf("want UnLimb's Armature modifier applied: %s", r.text)
 			}
@@ -1323,6 +1328,22 @@ v.targets[0].data_path = 'bones["hi"].head_radius'`}},
 			}
 			if !strings.Contains(r.text, `driver location[0] variable tip (TRANSFORMS, bone hi)`) || !strings.Contains(r.text, `driver location[2] variable radius (SINGLE_PROP`) {
 				t.Errorf("want UnDriven's drivers on the rig and its data reported: %s", r.text)
+			}
+			if d := toStrings(r.json["removed_drivers"].(map[string]any)["UnDriven"]); len(d) != 2 || strings.Contains(r.text, "variable other") {
+				t.Errorf("want UnDriven's two rig drivers under removed_drivers, not the other one: %s", r.text)
+			}
+			for _, l := range r.json["still_referring"].([]any) {
+				if l.(map[string]any)["datablock"] == "UnDriven" {
+					t.Errorf("removed drivers should not be still_referring: %s", r.text)
+				}
+			}
+		}},
+		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["UnDriven"]`, "props": []string{"=[(d.data_path, d.array_index, d.driver.variables[0].name) for d in _o.animation_data.drivers]"}}, check: func(t *testing.T, r result) {
+			// With remove_drivers the two on the rig are gone; the one on
+			// UnWatch stays.
+			got, _ := json.Marshal(r.json["=[(d.data_path, d.array_index, d.driver.variables[0].name) for d in _o.animation_data.drivers]"])
+			if string(got) != `[["location",1,"other"]]` {
+				t.Errorf("want only the location[1] driver on UnWatch left, got %s", got)
 			}
 		}},
 		{tool: "blender_get", args: map[string]any{"path": `bpy.data.objects["UnLimb"]`, "props": []string{"=len(_o.modifiers)", "=_o.parent", "=list(_o.dimensions)"}}, check: func(t *testing.T, r result) {

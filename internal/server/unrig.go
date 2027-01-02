@@ -14,7 +14,8 @@ import (
 )
 
 type unrigIn struct {
-	Armature string `json:"armature" jsonschema:"the armature object to remove"`
+	Armature      string `json:"armature" jsonschema:"the armature object to remove"`
+	RemoveDrivers bool   `json:"remove_drivers,omitempty" jsonschema:"also delete the drivers (F-curve drivers) with a variable targeting the armature or its data, which would otherwise point at nothing; reported under removed_drivers. Default false: they are only reported"`
 }
 
 // registerUnrig adds blender_unrig: take an armature out of a scene
@@ -26,7 +27,8 @@ func (s *Server) registerUnrig() {
 		Description: "Remove an armature cleanly: apply (not delete) every Armature modifier that uses it, and bake the deform of meshes parented to it " +
 			"with parent type Armature (listed under applied_parent_deform), so its meshes keep the current pose; " +
 			"unparent its children, bone-parented ones too, keeping where they are in the world; report anything else that still refers to it " +
-			"(constraints, other modifiers, driver variables targeting it or its armature data); then delete it.",
+			"(constraints, other modifiers, driver variables targeting it or its armature data); then delete it. " +
+			"remove_drivers: true also deletes those drivers (only those with a variable targeting the rig or its data) and lists them under removed_drivers.",
 		Annotations: destructive,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in unrigIn) (any, error) {
 		arm := bridge.Obj(in.Armature)
@@ -81,6 +83,27 @@ func (s *Server) registerUnrig() {
 		parentDeform := []string{}
 		children := []string{}
 		leftover := map[string][]string{}
+		removedDrivers := map[string][]string{}
+		// dead holds, per datablock path, the indices of its drivers to
+		// delete; dedupes a datablock using both the rig and its data.
+		dead := map[string]map[int]bool{}
+		driverHits := func(r, key string, descs []string, idx []int) {
+			into := leftover
+			if in.RemoveDrivers {
+				into = removedDrivers
+				if dead[r] == nil {
+					dead[r] = map[int]bool{}
+				}
+				for _, i := range idx {
+					dead[r][i] = true
+				}
+			}
+			for _, d := range descs {
+				if !slices.Contains(into[key], d) {
+					into[key] = append(into[key], d)
+				}
+			}
+		}
 		// A mesh parented with parent_type ARMATURE deforms through a
 		// virtual Armature modifier at the top of its stack. Make it a real
 		// one there and apply it, before any real modifier is applied.
@@ -126,20 +149,18 @@ func (s *Server) registerUnrig() {
 			if name == in.Armature && isObj || strings.HasPrefix(r, "bpy.data.collections[") || strings.HasPrefix(r, "bpy.data.scenes[") {
 				continue
 			}
-			drivers, err := s.rigDrivers(ctx, req, r, in.Armature, info.Data)
+			drivers, idx, err := s.rigDrivers(ctx, req, r, in.Armature, info.Data)
 			if err != nil {
 				return nil, err
 			}
 			if !isObj {
 				if len(drivers) == 0 {
-					drivers = []string{"a driver or other reference"}
+					leftover[r] = []string{"a driver or other reference"}
 				}
-				leftover[r] = drivers
+				driverHits(r, r, drivers, idx)
 				continue
 			}
-			if len(drivers) > 0 {
-				leftover[name] = append(leftover[name], drivers...)
-			}
+			driverHits(r, name, drivers, idx)
 			found, err := s.rigUses(ctx, req, name, in.Armature)
 			if err != nil {
 				return nil, err
@@ -164,7 +185,7 @@ func (s *Server) registerUnrig() {
 			if name == in.Armature && isObj {
 				continue
 			}
-			drivers, err := s.rigDrivers(ctx, req, r, in.Armature, info.Data)
+			drivers, idx, err := s.rigDrivers(ctx, req, r, in.Armature, info.Data)
 			if err != nil {
 				return nil, err
 			}
@@ -172,11 +193,7 @@ func (s *Server) registerUnrig() {
 			if isObj {
 				key = name
 			}
-			for _, d := range drivers {
-				if !slices.Contains(leftover[key], d) {
-					leftover[key] = append(leftover[key], d)
-				}
-			}
+			driverHits(r, key, drivers, idx)
 		}
 		// Unparent after applying: the modifiers evaluate with the rig
 		// still in place. matrix_world is read first and put back after,
@@ -194,6 +211,23 @@ func (s *Server) registerUnrig() {
 				bridge.Set(c, map[string]any{"matrix_world": bridge.Ref(fmt.Sprintf("$%d", n))}))
 			children = append(children, o.Name)
 		}
+		// Delete dead drivers highest index first, so the indices read
+		// above still name the same F-curves.
+		deadOn := make([]string, 0, len(dead))
+		for r := range dead {
+			deadOn = append(deadOn, r)
+		}
+		sort.Strings(deadOn)
+		for _, r := range deadOn {
+			idx := make([]int, 0, len(dead[r]))
+			for i := range dead[r] {
+				idx = append(idx, i)
+			}
+			sort.Sort(sort.Reverse(sort.IntSlice(idx)))
+			for _, i := range idx {
+				steps = append(steps, bridge.Call(r+".animation_data.drivers.remove", bridge.Ref(fmt.Sprintf("%s.animation_data.drivers[%d]", r, i))))
+			}
+		}
 		steps = append(steps, bridge.Call("bpy.data.objects.remove", bridge.Ref(arm)).KW(map[string]any{"do_unlink": true}))
 		if info.Users == 1 {
 			// Only this object used the armature data; do not leave it
@@ -209,6 +243,9 @@ func (s *Server) registerUnrig() {
 		}
 		if info.Users == 1 {
 			out["removed_armature_data"] = info.Data
+		}
+		if len(removedDrivers) > 0 {
+			out["removed_drivers"] = removedDrivers
 		}
 		if len(leftover) > 0 {
 			names := make([]string, 0, len(leftover))
@@ -242,32 +279,33 @@ func objectRepr(r string) (string, bool) {
 }
 
 // rigDrivers describes the drivers on the datablock at path r with a
-// variable targeting the rig object or its armature data.
-func (s *Server) rigDrivers(ctx context.Context, req *mcp.CallToolRequest, r, rig, data string) ([]string, error) {
+// variable targeting the rig object or its armature data, one line per such
+// variable, and gives the indices of those drivers in animation_data.drivers.
+func (s *Server) rigDrivers(ctx context.Context, req *mcp.CallToolRequest, r, rig, data string) ([]string, []int, error) {
 	res, err := s.batch(ctx, req, "", bridge.Get(r, "animation_data"))
 	if err != nil {
 		if strings.Contains(err.Error(), "AttributeError") {
-			return nil, nil // a datablock that cannot be animated
+			return nil, nil, nil // a datablock that cannot be animated
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	ad, err := decode[map[string]any](res[0])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if ad["animation_data"] == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	res, err = s.batch(ctx, req, "", bridge.List(r+".animation_data.drivers").Props(map[string]string{"path": "data_path", "index": "array_index"}))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	drivers, err := decode[[]struct {
 		Path  string `json:"path"`
 		Index int    `json:"index"`
 	}](res[0])
 	if err != nil || len(drivers) == 0 {
-		return nil, err
+		return nil, nil, err
 	}
 	props := map[string]string{"name": "name", "type": "type"}
 	for _, t := range []string{"0", "1"} {
@@ -282,13 +320,14 @@ func (s *Server) rigDrivers(ctx context.Context, req *mcp.CallToolRequest, r, ri
 	}
 	res, err = s.batch(ctx, req, "", steps...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var out []string
+	var idx []int
 	for i, d := range drivers {
 		vars, err := decode[[]map[string]*string](res[i])
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, v := range vars {
 			str := func(k string) string {
@@ -314,11 +353,14 @@ func (s *Server) rigDrivers(ctx context.Context, req *mcp.CallToolRequest, r, ri
 					what += " " + p
 				}
 				out = append(out, fmt.Sprintf("driver %s[%d] variable %s (%s, %s)", d.Path, d.Index, str("name"), str("type"), what))
+				if !slices.Contains(idx, i) {
+					idx = append(idx, i)
+				}
 				break
 			}
 		}
 	}
-	return out, nil
+	return out, idx, nil
 }
 
 type rigUse struct{ kind, name, typ, objType string }

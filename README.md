@@ -385,7 +385,8 @@ Klaudia's tool search, pay neither up front.
   the current pose: applies its Armature modifiers, bakes the deform of meshes parented with
   parent type Armature (`applied_parent_deform`), unparents its children where they stand,
   deletes it, and reports any constraint, modifier or driver variable that still pointed at it
-  or its armature data), `hair_rig` (rig a `hair_strands` groom so it can move: clusters the
+  or its armature data; `remove_drivers: true` also deletes the drivers with a variable on the
+  rig or its data, listed under `removed_drivers`, and leaves every other driver), `hair_rig` (rig a `hair_strands` groom so it can move: clusters the
   strands into `chains` of `bones_per_chain` bones named `<prefix>_<chain>_<segment>` off
   `parent_bone`, and weights the hair to them, fully on the head below `root_weight` and blended
   between the two nearest chains, so the rest pose is unchanged; `max_blend_distance` (metres)

@@ -378,7 +378,7 @@ Klaudia's tool search, pay neither up front.
   open or non-manifold meshes, such as a head with eye sockets, get a warning and a ray-parity
   inside test, 4 of 5 rays, that holes and inward-facing faces cannot fool); every problem names the tool that fixes it
 - **Animation & rigging**: `animate` (many keys in one call; with `bone` it keys a pose bone, rotation
-  in degrees, switching a quaternion bone to XYZ Euler so 0 to 360 is a full spin), `set_keyframe`,
+  in degrees, switching a quaternion or axis-angle bone to XYZ Euler with its pose kept, so 0 to 360 is a full spin), `set_keyframe`,
   `list_actions`, `create_armature`, `add_bones`, `pose_bone`, `rig_mechanical` (one bone per hard-surface part at
   its pivot: doors, lids, wheels, turrets), `auto_skin` (automatic weights, unweighted-vertex
   report, weld-and-retry, influence cap for the engine), `unrig` (remove an armature but keep

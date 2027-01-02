@@ -187,7 +187,7 @@ func (s *Server) registerAnimation() {
 
 	add(s, &mcp.Tool{
 		Name:        "blender_animate",
-		Description: "Keyframe a property through several values in one call: a turntable, a bob, a door swing. Extends the frame range to cover the keys. Give bone to key a pose bone of an armature: its rotation_euler is in degrees and a bone in quaternion mode is switched to XYZ Euler (its pose kept), so 0 to 360 spins a full turn.",
+		Description: "Keyframe a property through several values in one call: a turntable, a bob, a door swing. Extends the frame range to cover the keys. Give bone to key a pose bone of an armature: its rotation_euler is in degrees and a bone in quaternion or axis-angle mode is switched to XYZ Euler (its pose kept), so 0 to 360 spins a full turn.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in animateIn) (any, error) {
 		if len(in.Keyframes) == 0 {
 			return nil, fmt.Errorf("keyframes is required")

@@ -264,6 +264,12 @@ print("FALLBACK rendered device=%s" % sc.cycles.device)
 // the GPU), so it is named to fall under -skip 'TestCyclesDevice' while a
 // live GPU render must not be disturbed; run it on its own with -run.
 func TestCyclesDeviceFactoryGPUFallback(t *testing.T) {
+	// A measurement of one machine's Cycles (its device list and log lines,
+	// taken on macOS with Metal), not a check CI can make: it runs only
+	// when asked for.
+	if os.Getenv("BLENDER_MCP_GPU_CHECK") == "" {
+		t.Skip("set BLENDER_MCP_GPU_CHECK=1 (with BLENDER_MCP_INTEGRATION=1) to measure this machine's GPU fallback")
+	}
 	if os.Getenv("BLENDER_MCP_INTEGRATION") == "" {
 		t.Skip("set BLENDER_MCP_INTEGRATION=1 to run against a real Blender")
 	}

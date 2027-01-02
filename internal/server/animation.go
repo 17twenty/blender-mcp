@@ -68,7 +68,7 @@ type gltfIn struct {
 	Skins          *bool    `json:"skins,omitempty" jsonschema:"default true"`
 	ShapeKeys      *bool    `json:"shape_keys,omitempty" jsonschema:"default true"`
 	Tangents       *bool    `json:"tangents,omitempty" jsonschema:"default true (needed for normal maps)"`
-	VertexColors   *bool    `json:"vertex_colors,omitempty" jsonschema:"default true"`
+	VertexColors   *bool    `json:"vertex_colors,omitempty" jsonschema:"default true: export the colour attributes a material reads, or a mesh without material its render colour; no others"`
 	Cameras        bool     `json:"cameras,omitempty"`
 	Lights         bool     `json:"lights,omitempty"`
 	Extras         *bool    `json:"extras,omitempty" jsonschema:"custom properties as glTF extras (Godot metadata); default true"`
@@ -324,10 +324,15 @@ func (s *Server) gltf(ctx context.Context, req *mcp.CallToolRequest, in gltfIn, 
 		"export_normals":      true,
 		"export_tangents":     orTrue(in.Tangents),
 		"export_vertex_color": vc, // Blender 4.2 replaced export_colors with this
-		"export_cameras":      in.Cameras,
-		"export_lights":       in.Lights,
-		"export_extras":       orTrue(in.Extras),
-		"use_selection":       selected,
+		// Its default (true) also writes every other colour attribute, and on
+		// a mesh without material all of them from COLOR_0: a paint_region
+		// mask would darken the base colour in viewers. Only the colours a
+		// material reads (or a material-less mesh's render colour) export.
+		"export_all_vertex_colors": false,
+		"export_cameras":           in.Cameras,
+		"export_lights":            in.Lights,
+		"export_extras":            orTrue(in.Extras),
+		"use_selection":            selected,
 	}
 	var steps []bridge.Step
 	if selected && len(in.Objects) > 0 {

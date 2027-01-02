@@ -425,8 +425,9 @@ Klaudia's tool search, pay neither up front.
   gets a rounder one; returns `colliders` [{bone, center, radii}] to pass verbatim to
   `spring_bake`, `hair_colliders` (the same without bone) for `hair_strands`, and each fit's
   vertex count and fraction inside)
-- **Godot & I/O**: `export_gltf` (whole scene, or just the `objects` named; textures embedded),
-  `export_selected_gltf`, `set_godot_custom_properties`,
+- **Godot & I/O**: `export_gltf` (whole scene, or just the `objects` named; textures embedded;
+  with `vertex_colors` it writes the colour attributes a material reads, or a material-less
+  mesh's render colour, and no others), `export_selected_gltf`, `set_godot_custom_properties`,
   `export` (FBX/OBJ/STL/PLY/USD/Alembic), `import` (`target_size` scales an asset to metres)
 - **See it**: `viewport_capture` (with shading and view angle), `render` (its caption names the
   Cycles device), `render_animation` (a frame range to `f0001.png ...` in a directory with
@@ -458,8 +459,9 @@ Klaudia's tool search, pay neither up front.
   Principled input (Base Color by default) that keeps the input's previous source outside the
   mask and paints `color`/`value` inside it, with any `blend`; a rerun with the same `name`
   replaces the mask and reuses its nodes; `bake_texture` albedo afterwards folds the mix into the
-  image. The Mix does not survive glTF export, so bake first, and export without vertex colours
-  if the mask attribute would otherwise go out as COLOR_0);
+  image. The mask is never left as the mesh's active or render colour, and the glTF exports
+  write only the colours a material reads (or a material-less mesh's render colour), so the
+  mask does not go out as COLOR_0; the Mix does not survive glTF export either, so bake first);
   `bake_texture` (bake each object's Base Color, projections included, into its own UV image in
   the rest pose, on per-object copies of its materials, so the colour moves with the rig;
   `maps: ["albedo", "normal"]` also bakes procedural bump into a Non-Color tangent-space

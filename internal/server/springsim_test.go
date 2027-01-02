@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"math"
+	"os"
 	"testing"
 	"time"
 )
@@ -573,5 +574,70 @@ func TestSpringSimLongChainTilt(t *testing.T) {
 	t.Logf("tip %.4f m off before the tilt, peak %.4f m, %.4f m off (z %.4f) at frame %d", rest, peak, end.len(), end[2], last+1)
 	if end.len() < 0.05 || end[2] > -0.03 {
 		t.Errorf("tilted chain's tip hangs %v m from its tilted groom, want at least 0.05 m and downward", end)
+	}
+}
+
+// swingMetrics runs TestSpringSimSwing's scenario (a 4-bone strand whose
+// root moves 0.3 m over 8 frames, then holds) for 96 frames and returns
+// the tip's largest lag behind the animation while it moves, its largest
+// overshoot after it stops, and the seconds after the stop until the tip
+// stays within 5% of the strand's length (0.032 m) of the animation.
+func swingMetrics(t *testing.T, sub int) (lag, over, settle float64) {
+	t.Helper()
+	bones, p := hairChain(vec3{}, vec3{0.2, 0, -1}, 0)
+	var poses []springPose
+	for f := 0; f <= 96; f++ {
+		u := math.Min(float64(f)/8, 1)
+		poses = append(poses, shifted(p, vec3{0.3 * u * u * (3 - 2*u), 0, 0}))
+	}
+	res := simulateSprings(bones, poses, defaultSpringParams(t, sub), 1)
+	last := 8
+	for f := range poses {
+		dx := res.tail[f][3][0] - poses[f].tail[3][0]
+		if f <= 8 {
+			lag = math.Max(lag, -dx)
+		} else {
+			over = math.Max(over, dx)
+		}
+		if res.tail[f][3].sub(poses[f].tail[3]).len() > 0.032 {
+			last = f
+		}
+	}
+	return lag, over, float64(last-8) / 24
+}
+
+// TestSpringSimSwingConverges: the swing (not only the rest pose) should
+// converge as substeps grow, so 4 and 16 substeps agree on lag and
+// overshoot within 15%, and both settle within about 1.5 s.
+//
+// G27, still open: the pull on the predicted position is implicit Euler,
+// and its numerical damping is most of what makes a chain settle, so the
+// swing depends on substeps. An exactly sampled explicit spring makes lag and
+// overshoot converge, but 4-bone chains at stiffness >= 0.7 then don't
+// settle even at 64 substeps. See the G27 report.
+func TestSpringSimSwingConverges(t *testing.T) {
+	if os.Getenv("SPRING_G27") == "" {
+		t.Skip("G27 open: swing still depends on substeps (set SPRING_G27=1 to run)")
+	}
+	l4, o4, s4 := swingMetrics(t, 4)
+	l16, o16, s16 := swingMetrics(t, 16)
+	t.Logf("sub 4: lag %.4f over %.4f settle %.3f s; sub 16: lag %.4f over %.4f settle %.3f s", l4, o4, s4, l16, o16, s16)
+	if r := math.Abs(l4-l16) / l16; r > 0.15 {
+		t.Errorf("tip lag differs %.0f%% between 4 and 16 substeps (%.4f vs %.4f m)", r*100, l4, l16)
+	}
+	if r := math.Abs(o4-o16) / o16; r > 0.15 {
+		t.Errorf("overshoot differs %.0f%% between 4 and 16 substeps (%.4f vs %.4f m)", r*100, o4, o16)
+	}
+	if s4 > 1.5 || s16 > 1.5 {
+		t.Errorf("settle %.3f / %.3f s, want <= 1.5 s", s4, s16)
+	}
+}
+
+// TestSpringSimSwingSubstepTable logs the swing metrics per substep count
+// (run with -v); it is the measurement behind G27.
+func TestSpringSimSwingSubstepTable(t *testing.T) {
+	for _, sub := range []int{1, 2, 4, 8, 16} {
+		l, o, s := swingMetrics(t, sub)
+		t.Logf("sub %2d: lag %.4f m, overshoot %.4f m, settle %.3f s", sub, l, o, s)
 	}
 }

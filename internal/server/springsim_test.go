@@ -3,7 +3,6 @@ package server
 import (
 	"fmt"
 	"math"
-	"os"
 	"testing"
 	"time"
 )
@@ -584,13 +583,27 @@ func TestSpringSimLongChainTilt(t *testing.T) {
 // stays within 5% of the strand's length (0.032 m) of the animation.
 func swingMetrics(t *testing.T, sub int) (lag, over, settle float64) {
 	t.Helper()
+	return swingMetricsK(t, 0.7, sub)
+}
+
+// swingMetricsK is swingMetrics at stiffness k.
+func swingMetricsK(t *testing.T, k float64, sub int) (lag, over, settle float64) {
+	t.Helper()
+	return swingWith(t, sub, func(p *springParams) { p.stiffness = k })
+}
+
+// swingWith is swingMetrics with the defaults changed by set.
+func swingWith(t *testing.T, sub int, set func(*springParams)) (lag, over, settle float64) {
+	t.Helper()
+	prm := defaultSpringParams(t, sub)
+	set(&prm)
 	bones, p := hairChain(vec3{}, vec3{0.2, 0, -1}, 0)
 	var poses []springPose
 	for f := 0; f <= 96; f++ {
 		u := math.Min(float64(f)/8, 1)
 		poses = append(poses, shifted(p, vec3{0.3 * u * u * (3 - 2*u), 0, 0}))
 	}
-	res := simulateSprings(bones, poses, defaultSpringParams(t, sub), 1)
+	res := simulateSprings(bones, poses, prm, 1)
 	last := 8
 	for f := range poses {
 		dx := res.tail[f][3][0] - poses[f].tail[3][0]
@@ -606,38 +619,36 @@ func swingMetrics(t *testing.T, sub int) (lag, over, settle float64) {
 	return lag, over, float64(last-8) / 24
 }
 
-// TestSpringSimSwingConverges: the swing (not only the rest pose) should
-// converge as substeps grow, so 4 and 16 substeps agree on lag and
-// overshoot within 15%, and both settle within about 1.5 s.
-//
-// G27, still open: the pull on the predicted position is implicit Euler,
-// and its numerical damping is most of what makes a chain settle, so the
-// swing depends on substeps. An exactly sampled explicit spring makes lag and
-// overshoot converge, but 4-bone chains at stiffness >= 0.7 then don't
-// settle even at 64 substeps. See the G27 report.
+// TestSpringSimSwingConverges (G27): the swing, not only the rest pose,
+// converges as substeps grow: at stiffness 0.3, 0.7 (the default) and 0.9,
+// 4 and 16 substeps agree on lag and overshoot within 15%, and both settle
+// within 1.5 s. The stiffness is an XPBD bending constraint solved with the
+// lengths, with the reaction on the parent, so it neither leans on implicit
+// Euler's numerical damping nor pumps energy as a follower force.
 func TestSpringSimSwingConverges(t *testing.T) {
-	if os.Getenv("SPRING_G27") == "" {
-		t.Skip("G27 open: swing still depends on substeps (set SPRING_G27=1 to run)")
-	}
-	l4, o4, s4 := swingMetrics(t, 4)
-	l16, o16, s16 := swingMetrics(t, 16)
-	t.Logf("sub 4: lag %.4f over %.4f settle %.3f s; sub 16: lag %.4f over %.4f settle %.3f s", l4, o4, s4, l16, o16, s16)
-	if r := math.Abs(l4-l16) / l16; r > 0.15 {
-		t.Errorf("tip lag differs %.0f%% between 4 and 16 substeps (%.4f vs %.4f m)", r*100, l4, l16)
-	}
-	if r := math.Abs(o4-o16) / o16; r > 0.15 {
-		t.Errorf("overshoot differs %.0f%% between 4 and 16 substeps (%.4f vs %.4f m)", r*100, o4, o16)
-	}
-	if s4 > 1.5 || s16 > 1.5 {
-		t.Errorf("settle %.3f / %.3f s, want <= 1.5 s", s4, s16)
+	for _, k := range []float64{0.3, 0.7, 0.9} {
+		l4, o4, s4 := swingMetricsK(t, k, 4)
+		l16, o16, s16 := swingMetricsK(t, k, 16)
+		t.Logf("stiffness %.1f sub 4: lag %.4f over %.4f settle %.3f s; sub 16: lag %.4f over %.4f settle %.3f s", k, l4, o4, s4, l16, o16, s16)
+		if r := math.Abs(l4-l16) / l16; r > 0.15 {
+			t.Errorf("stiffness %.1f: tip lag differs %.0f%% between 4 and 16 substeps (%.4f vs %.4f m)", k, r*100, l4, l16)
+		}
+		if r := math.Abs(o4-o16) / o16; r > 0.15 {
+			t.Errorf("stiffness %.1f: overshoot differs %.0f%% between 4 and 16 substeps (%.4f vs %.4f m)", k, r*100, o4, o16)
+		}
+		if s4 > 1.5 || s16 > 1.5 {
+			t.Errorf("stiffness %.1f: settle %.3f / %.3f s, want <= 1.5 s", k, s4, s16)
+		}
 	}
 }
 
 // TestSpringSimSwingSubstepTable logs the swing metrics per substep count
 // (run with -v); it is the measurement behind G27.
 func TestSpringSimSwingSubstepTable(t *testing.T) {
-	for _, sub := range []int{1, 2, 4, 8, 16} {
-		l, o, s := swingMetrics(t, sub)
-		t.Logf("sub %2d: lag %.4f m, overshoot %.4f m, settle %.3f s", sub, l, o, s)
+	for _, k := range []float64{0.3, 0.7, 0.9} {
+		for _, sub := range []int{1, 2, 4, 8, 16, 64} {
+			l, o, s := swingMetricsK(t, k, sub)
+			t.Logf("stiffness %.1f sub %2d: lag %.4f m, overshoot %.4f m, settle %.3f s", k, sub, l, o, s)
+		}
 	}
 }

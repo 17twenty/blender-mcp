@@ -396,14 +396,16 @@ Klaudia's tool search, pay neither up front.
   left) and reporting what went; drive the chains with keys or a spring bake), `spring_bake` (secondary motion for bone chains such as hair and tails:
   simulates each chain root and its descendants following the animation under gravity, with
   `stiffness` (default 0.7: how hard each joint is pulled back to its animated shape relative to
-  its parent, so groomed hair lags and overshoots on fast moves; 1 follows rigidly), and a
+  its parent, so groomed hair lags and overshoots on fast moves; a bending constraint between each
+  bone and its parent, solved with the bone lengths and pulling both ways, so the swing is the same
+  at any `substeps` (4 and 16 agree within 15% on tip lag and overshoot); 1 follows rigidly), and a
   rest-equilibrium term: the pose at the frame range's start is the groom's rest, so at it each
   joint gets the force that cancels gravity there, fixed in its bone's animated frame (stiffness 0
   gets none). A chain of any length then rests on its groom, where the stiffness alone would let
   each joint sag (9.81/fps²)·(1−s)/s off its parent and the sag compound down the chain (a 0.64 m,
   8-bone chain's tip 7-26 cm off at the defaults), while a chain the animation tilts or swings
   still falls toward gravity relative to its tilted rest. `damping` (default 0.25: a swing settles to within
-  5% of the chain length about 0.8 s after the motion stops at 24 fps), `drag`, `max_angle`, a
+  5% of the chain length about 0.5 s after the motion stops at 24 fps), `drag`, `max_angle`, a
   settling `preroll` (critically damped) and ellipsoid `colliders` riding on animated bones that
   every bone clears along its whole length by `margin` (default 0.005 m); contacts are inelastic
   with friction, so hair resting on a shoulder or in the crease between two colliders stays still,

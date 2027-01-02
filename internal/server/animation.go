@@ -68,7 +68,7 @@ type gltfIn struct {
 	Skins          *bool    `json:"skins,omitempty" jsonschema:"default true"`
 	ShapeKeys      *bool    `json:"shape_keys,omitempty" jsonschema:"default true"`
 	Tangents       *bool    `json:"tangents,omitempty" jsonschema:"default true (needed for normal maps)"`
-	VertexColors   *bool    `json:"vertex_colors,omitempty" jsonschema:"default true"`
+	VertexColors   *bool    `json:"vertex_colors,omitempty" jsonschema:"default true: export the colour attributes a material reads, or a mesh without material its render colour; no others"`
 	Cameras        bool     `json:"cameras,omitempty"`
 	Lights         bool     `json:"lights,omitempty"`
 	Extras         *bool    `json:"extras,omitempty" jsonschema:"custom properties as glTF extras (Godot metadata); default true"`
@@ -187,7 +187,7 @@ func (s *Server) registerAnimation() {
 
 	add(s, &mcp.Tool{
 		Name:        "blender_animate",
-		Description: "Keyframe a property through several values in one call: a turntable, a bob, a door swing. Extends the frame range to cover the keys. Give bone to key a pose bone of an armature: its rotation_euler is in degrees and a bone in quaternion mode is switched to XYZ Euler (its pose kept), so 0 to 360 spins a full turn.",
+		Description: "Keyframe a property through several values in one call: a turntable, a bob, a door swing. Extends the frame range to cover the keys. Give bone to key a pose bone of an armature: its rotation_euler is in degrees and a bone in quaternion or axis-angle mode is switched to XYZ Euler (its pose kept), so 0 to 360 spins a full turn.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in animateIn) (any, error) {
 		if len(in.Keyframes) == 0 {
 			return nil, fmt.Errorf("keyframes is required")
@@ -324,10 +324,15 @@ func (s *Server) gltf(ctx context.Context, req *mcp.CallToolRequest, in gltfIn, 
 		"export_normals":      true,
 		"export_tangents":     orTrue(in.Tangents),
 		"export_vertex_color": vc, // Blender 4.2 replaced export_colors with this
-		"export_cameras":      in.Cameras,
-		"export_lights":       in.Lights,
-		"export_extras":       orTrue(in.Extras),
-		"use_selection":       selected,
+		// Its default (true) also writes every other colour attribute, and on
+		// a mesh without material all of them from COLOR_0: a paint_region
+		// mask would darken the base colour in viewers. Only the colours a
+		// material reads (or a material-less mesh's render colour) export.
+		"export_all_vertex_colors": false,
+		"export_cameras":           in.Cameras,
+		"export_lights":            in.Lights,
+		"export_extras":            orTrue(in.Extras),
+		"use_selection":            selected,
 	}
 	var steps []bridge.Step
 	if selected && len(in.Objects) > 0 {

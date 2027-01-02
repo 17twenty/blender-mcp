@@ -39,8 +39,9 @@ func (s *Server) registerPaintRegion() {
 			"and whose B is color (or value), blended by blend (MIX, MULTIPLY, ...). Rerunning with the same name replaces the mask and updates those nodes instead of stacking new ones. " +
 			"Uses: scalp colour under a parting, blush, freckle density, dirt, a garment tint. To make it permanent, run blender_bake_texture afterwards: " +
 			"baking the albedo folds the mix into the image and relinks Base Color to it. " +
-			"glTF: the Mix node does not export; bake first. The attribute is a colour attribute, which the exporter may write as COLOR_0 (multiplied into base colour by viewers), " +
-			"so export with vertex_colors false or after removing it.",
+			"The mask is never made the mesh's active or render colour attribute (those stay as they were, or none), so a default glTF export (vertex_colors true) leaves it out: " +
+			"it exports only the colour attributes a material reads, or the render one on a mesh without material. " +
+			"glTF: the Mix node does not export, and the mask is not written even when wired into it, so bake first to keep the paint.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in paintRegionIn) (any, error) {
 		if in.Object == "" {
 			return nil, fmt.Errorf("object is required")
@@ -92,7 +93,8 @@ func (s *Server) registerPaintRegion() {
 		if err != nil {
 			return nil, err
 		}
-		if res, err = s.batch(ctx, req, "", bridge.List(obj+".data.color_attributes", "name", "data_type", "domain")); err != nil {
+		if res, err = s.batch(ctx, req, "", bridge.List(obj+".data.color_attributes", "name", "data_type", "domain"),
+			bridge.Get(obj+".data.color_attributes", "active_color_name", "default_color_name")); err != nil {
 			return nil, err
 		}
 		attrs, err := decode[[]struct {
@@ -103,6 +105,24 @@ func (s *Server) registerPaintRegion() {
 		if err != nil {
 			return nil, err
 		}
+		// The mesh's own active and render (default) colours: a new colour
+		// attribute on a mesh without one becomes both, and glTF exports the
+		// render colour as COLOR_0 on a mesh without material, which viewers
+		// multiply into base colour. The mask is never left as either.
+		cur, err := decode[struct {
+			Active  string `json:"active_color_name"`
+			Default string `json:"default_color_name"`
+		}](res[1])
+		if err != nil {
+			return nil, err
+		}
+		keep := func(n string) string {
+			if n == name {
+				return ""
+			}
+			return n
+		}
+		colorNames := map[string]any{"active_color_name": keep(cur.Active), "default_color_name": keep(cur.Default)}
 
 		// Every armature that moves the mesh: its Armature modifiers' and a
 		// bone or armature parent's.
@@ -224,7 +244,7 @@ func (s *Server) registerPaintRegion() {
 			steps = append(steps, bridge.Call(ca+".new", name, dataType, "POINT"))
 		}
 		steps = append(steps, bridge.Call(bridge.Item(ca, name)+".data.foreach_set", "color", colors),
-			bridge.Call(obj+".data.update"))
+			bridge.Set(ca, colorNames), bridge.Call(obj+".data.update"))
 		if _, err := s.batch(ctx, req, "paint region", steps...); err != nil {
 			return nil, err
 		}

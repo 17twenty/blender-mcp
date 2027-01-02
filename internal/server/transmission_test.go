@@ -212,7 +212,7 @@ func TestIntegrationEyeCornea(t *testing.T) {
 		s.call("blender_delete_object", map[string]any{"name": o})
 	}
 	s.must("blender_set_world", map[string]any{"color": []float64{0.3, 0.3, 0.3}, "strength": 1.0})
-	s.must("blender_set_render_settings", map[string]any{"engine": "BLENDER_EEVEE", "samples": 16, "resolution_x": 128, "resolution_y": 128, "resolution_percentage": 100})
+	s.must("blender_set_render_settings", map[string]any{"engine": "BLENDER_EEVEE", "samples": 16, "resolution_x": 256, "resolution_y": 256, "resolution_percentage": 100})
 	disc := func(name string, r, y float64, color []float64) {
 		s.must("blender_create_object", map[string]any{"type": "CYLINDER", "name": name, "size": r, "location": []float64{0, y, 0}, "rotation": []float64{90, 0, 0}, "options": map[string]any{"depth": 0.00005, "vertices": 48}})
 		s.must("blender_create_material", map[string]any{"name": name, "color": color, "roughness": 0.6})
@@ -230,10 +230,13 @@ func TestIntegrationEyeCornea(t *testing.T) {
 
 	// The mean colour of the iris between the pupil and its rim: 2 mm
 	// from the centre at 0.0284 m, where the frame is 0.72 x 0.0284 wide.
-	// Each render names its engine, so a Cycles check cannot quietly be an
-	// EEVEE one.
+	// And the iris's apparent radius: along 32 rays from the pupil out,
+	// the last brown pixel before three non-brown ones in a row (so a
+	// reflection of the iris further out does not count). Each render names
+	// its engine, so a Cycles check cannot quietly be an EEVEE one.
+	type look struct{ r, g, b, radius float64 }
 	n := 0
-	brown := func(engine, what string) bool {
+	measure := func(engine, what string) look {
 		t.Helper()
 		n++
 		path := filepath.Join(dir, fmt.Sprintf("e%d.png", n))
@@ -247,18 +250,35 @@ func TestIntegrationEyeCornea(t *testing.T) {
 			t.Fatal(err)
 		}
 		f := 0.002 / (0.72 * 0.0284)
-		var r, g, b float64
+		var l look
 		for i := 0; i < 16; i++ {
 			a := float64(i) * math.Pi / 8
 			c := at(img, 0.5+f*math.Cos(a), 0.5+f*math.Sin(a))
-			r, g, b = r+float64(c.R)/16, g+float64(c.G)/16, b+float64(c.B)/16
+			l.r, l.g, l.b = l.r+float64(c.R)/16, l.g+float64(c.G)/16, l.b+float64(c.B)/16
 		}
-		t.Logf("%s, %s: iris ring mean %.0f %.0f %.0f", engine, what, r, g, b)
-		return r > 1.4*b && r-b > 15 && r < 235
+		w := float64(img.Bounds().Dx())
+		for i := 0; i < 32; i++ {
+			a := float64(i) * math.Pi / 16
+			last, miss := 0.0, 0
+			for d := 0.06; d < 0.3 && miss < 3; d += 0.25 / w {
+				c := at(img, 0.5+d*math.Cos(a), 0.5+d*math.Sin(a))
+				if float64(c.R) > 1.25*float64(c.B) && int(c.R)-int(c.B) > 10 {
+					last, miss = d, 0
+				} else {
+					miss++
+				}
+			}
+			l.radius += last * w / 32
+		}
+		t.Logf("%s, %s: iris ring mean %.0f %.0f %.0f, iris radius %.1f px", engine, what, l.r, l.g, l.b, l.radius)
+		return l
 	}
+	isBrown := func(l look) bool { return l.r > 1.4*l.b && l.r-l.b > 15 && l.r < 235 }
+	brown := func(engine, what string) bool { t.Helper(); return isBrown(measure(engine, what)) }
+	bare := map[string]look{}
 	s.must("blender_set", map[string]any{"path": `bpy.data.objects["Cornea"]`, "values": map[string]any{"hide_render": true}})
 	for _, e := range []string{"EEVEE", "CYCLES"} {
-		if !brown(e, "no cornea") {
+		if bare[e] = measure(e, "no cornea"); !isBrown(bare[e]) {
 			t.Fatalf("%s: the iris itself does not render brown", e)
 		}
 	}
@@ -279,9 +299,22 @@ func TestIntegrationEyeCornea(t *testing.T) {
 	r = s.must("blender_create_material", map[string]any{"name": "ClearCornea", "eye_cornea": true})
 	t.Logf("eye_cornea: %s", r.text)
 	s.must("blender_assign_material", map[string]any{"object": "Cornea", "material": "ClearCornea"})
+	// Through eye_cornea the iris keeps its brightness and size in both
+	// engines (the front-face Fresnel mirror may take a little). Cycles
+	// was once ~45% darker: the Fresnel node inverts the IOR on the
+	// sphere's inside, so shadow rays leaving it towards the light met a
+	// near-total mirror and were blocked.
 	for _, e := range []string{"EEVEE", "CYCLES"} {
-		if !brown(e, "eye_cornea, no probe, no ray tracing") {
+		l := measure(e, "eye_cornea, no probe, no ray tracing")
+		if !isBrown(l) {
 			t.Errorf("%s: iris not visible through an eye_cornea cornea", e)
+		}
+		b := bare[e]
+		if lum, bl := l.r+l.g+l.b, b.r+b.g+b.b; lum < 0.9*bl || lum > 1.1*bl {
+			t.Errorf("%s: iris through eye_cornea is %.0f%% as bright as with no cornea, want 90-110%%", e, 100*lum/bl)
+		}
+		if math.Abs(l.radius-b.radius) > 0.03*b.radius {
+			t.Errorf("%s: iris radius through eye_cornea %.1f px, %.1f px with no cornea: want within 3%%", e, l.radius, b.radius)
 		}
 	}
 }

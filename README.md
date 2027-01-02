@@ -349,8 +349,9 @@ Klaudia's tool search, pay neither up front.
   when looking straight through) or a Sphere light probe sits inside the object, between its
   surface and what is behind it: `create_light_probe` with `inside` places one (below). For an
   eye's cornea use `create_material` with `eye_cornea: true` instead (Fresnel-weighted glossy over
-  Transparent: the iris shows in EEVEE and Cycles; no magnification), since a probe there sees only
-  the pupil straight behind it. The tool result warns about this; Cycles needs neither
+  Transparent, the mirror on the outside only: the iris shows in EEVEE and Cycles at the same
+  brightness as with no cornea; no magnification, which measures as nothing at a 0.4 mm
+  cornea-iris gap but about 9% at 3 mm), since a probe there sees only the pupil straight behind it. The tool result warns about this; Cycles needs neither
 - **Nodes** (materials, world, geometry nodes): `list_nodes`, `get_node`,
   `add_node`, `set_node`, `link_nodes`, `remove_node`
 - **Camera, light, world**: `create_camera`, `create_light`, `look_at`, `set_world` (colour or HDRI),

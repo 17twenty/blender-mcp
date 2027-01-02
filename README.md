@@ -416,7 +416,12 @@ Klaudia's tool search, pay neither up front.
   image) for iterating a model towards a turnaround sheet; `project_texture` (paint a material
   from front/side/back views projected in world space and blended by facing, no UVs needed; each
   view can keep to its own region with feathered edges, skip the backdrop, or take only pixels
-  near the material's own colours, and the material's previous colour shows everywhere else);
+  near the material's own colours, and the material's previous colour shows everywhere else;
+  a view's `exclude` areas, `{ellipse: [cx, cy, rx, ry]}` or `{rect: [x, y, w, h]}` in its image
+  pixels with an optional `feather`, leave parts of the photo out, such as eye openings and lash
+  lines that would paint rims on the lids: `exclude_fill: "surround"` (default) fills each area
+  from the photo just past its edge by sampling along the ray from its centre, with no edited
+  copy of the image, and `"fallback"` shows the material's previous colour there);
   `projection_fit` (check one view before projecting it: with the same view, origin, scale and
   region, the meshes' orthographic silhouette is rasterised in the image's pixels and compared
   with the image's figure: IoU over the image and the region, centroid and bounding-box

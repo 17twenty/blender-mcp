@@ -44,7 +44,26 @@ func TestHairGraph(t *testing.T) {
 	if lv[`inputs["To Min"].default_value`] != 0.7 || lv[`inputs["To Max"].default_value`] != 1.1 {
 		t.Errorf("root-to-tip shade = %v, want 0.7 at the root to 1.1 at the tip", lv)
 	}
-	for _, bad := range []hairShading{{BaseColor: []float64{1, 0}}, {Roughness: ptr(1.5)}, {StrandVariation: ptr(-0.1)}, {TipValue: ptr(3.0)}} {
+	if v := byName["Hair EEVEE Value"].Values[`inputs[1].default_value`]; v != 0.8 {
+		t.Errorf("EEVEE brightness = %v, want the default 0.8", v)
+	}
+	if v := byName["Hair EEVEE BSDF"].Values[`inputs["Specular IOR Level"].default_value`]; v != 0.3 {
+		t.Errorf("EEVEE specular = %v, want the default 0.3", v)
+	}
+	nodes, _, _, err = hairGraph(hairShading{EeveeValue: ptr(1.0), EeveeSpecular: ptr(0.5)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range nodes {
+		if n.Name == "Hair EEVEE Value" && n.Values[`inputs[1].default_value`] != 1.0 {
+			t.Errorf("eevee_value 1 gave %v", n.Values)
+		}
+		if n.Name == "Hair EEVEE BSDF" && n.Values[`inputs["Specular IOR Level"].default_value`] != 0.5 {
+			t.Errorf("eevee_specular 0.5 gave %v", n.Values)
+		}
+	}
+	for _, bad := range []hairShading{{BaseColor: []float64{1, 0}}, {Roughness: ptr(1.5)}, {StrandVariation: ptr(-0.1)}, {TipValue: ptr(3.0)},
+		{EeveeValue: ptr(-0.1)}, {EeveeValue: ptr(2.5)}, {EeveeSpecular: ptr(-0.1)}, {EeveeSpecular: ptr(1.5)}} {
 		if _, _, _, err := hairGraph(bad); err == nil {
 			t.Errorf("hairGraph(%+v) accepted bad shading", bad)
 		}
@@ -310,5 +329,143 @@ func TestHairShadingEEVEE(t *testing.T) {
 	t.Logf("EEVEE vs Cycles: ΔE %.1f, saturation ratio %.2f; base hue %.3f", de, es/cs, baseHue)
 	if de > 3 || es < 0.9*cs || math.Abs(eh-baseHue) > 0.03 {
 		t.Errorf("EEVEE hair ΔE %.1f from Cycles (want <= 3), saturation %.3f vs Cycles %.3f (want >= 0.9x), hue %.3f vs base %.3f (want within 0.03)", de, es, cs, eh, baseHue)
+	}
+
+	// eevee_value and eevee_specular tune that match per scene: full
+	// brightness renders lighter in EEVEE, and Cycles is unchanged.
+	if r := s.call("blender_hair_strands", map[string]any{"name": "Bad", "front_z": 0.03, "side_z": 0.0, "back_z": -0.03, "shading": map[string]any{"eevee_value": 3}}); !r.isErr {
+		t.Errorf("eevee_value 3 accepted: %s", r.text)
+	}
+	s.must("blender_hair_strands", map[string]any{"name": "Bright", "count": 10, "length": 0.05, "front_z": 0.03, "side_z": 0.0, "back_z": -0.03,
+		"skull":   map[string]any{"center": []float64{0, 0, 0}, "radii": []float64{0.1, 0.1, 0.1}},
+		"shading": map[string]any{"base_color": base, "roughness": 0.45, "anisotropic": 0.8, "eevee_value": 1.0, "eevee_specular": 0.5}})
+	s.must("blender_delete_object", map[string]any{"name": "Bright"})
+	s.must("blender_assign_material", map[string]any{"object": "Groom", "material": "Bright Hair"})
+	bl, _, _ := measure("BLENDER_EEVEE", 32)
+	bc, _, _ := measure("CYCLES", 32)
+	t.Logf("eevee_value 1, eevee_specular 0.5: EEVEE L* %.1f (default %.1f), Cycles L* %.1f (default %.1f)", bl[0], el[0], bc[0], cl[0])
+	if bl[0] < el[0]+2 || math.Abs(bc[0]-cl[0]) > 1 {
+		t.Errorf("eevee_value 1 / eevee_specular 0.5: EEVEE L* %.1f, want >= 2 above the default's %.1f; Cycles L* %.1f, want within 1 of %.1f", bl[0], el[0], bc[0], cl[0])
+	}
+}
+
+// srgbToLinear inverts the display transform of the Standard view.
+func srgbToLinear(c float64) float64 {
+	if c <= 0.04045 {
+		return c / 12.92
+	}
+	return math.Pow((c+0.055)/1.055, 2.4)
+}
+
+// rootTipMeans bins the pixels of img that are at least half covered
+// (alpha against the transparent film), with their colour unpremultiplied, by the hair_root_tip value rendered into tmap, and
+// returns the mean linear luminance and the mean t of the root pixels
+// (t < 0.3) and of the tip pixels (t > 0.7), and the pixel counts.
+func rootTipMeans(img, tmap image.Image) (root, tip, rootT, tipT float64, nr, nt int) {
+	b := img.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			r, g, bb, a := img.At(x, y).RGBA()
+			_, _, _, ta := tmap.At(x, y).RGBA()
+			if a < 0x8000 || ta < 0x8000 {
+				continue
+			}
+			tr, _, _, _ := tmap.At(x, y).RGBA()
+			t := srgbToLinear(float64(tr) / float64(ta))
+			fa := float64(a)
+			l := 0.2126*srgbToLinear(float64(r)/fa) + 0.7152*srgbToLinear(float64(g)/fa) + 0.0722*srgbToLinear(float64(bb)/fa)
+			switch {
+			case t < 0.3:
+				root, rootT, nr = root+l, rootT+t, nr+1
+			case t > 0.7:
+				tip, tipT, nt = tip+l, tipT+t, nt+1
+			}
+		}
+	}
+	if nr > 0 {
+		root, rootT = root/float64(nr), rootT/float64(nr)
+	}
+	if nt > 0 {
+		tip, tipT = tip/float64(nt), tipT/float64(nt)
+	}
+	return root, tip, rootT, tipT, nr, nt
+}
+
+// TestHairRootTip renders a groom (the head removed) under a uniform
+// white world in headless Cycles on the CPU at 16 samples, against a
+// transparent film, with the default root_value 0.7 / tip_value 1.1, with
+// both 1, with a plain Principled of the same colour as the lighting
+// reference, and with an emission of hair_root_tip that tells root pixels
+// (t < 0.3) from tip pixels (t > 0.7).
+//
+// The raw root/tip brightness is not the shade: with even shading the
+// roots on the crown render brighter than the tips in the hanging curtain,
+// which the neighbouring strands occlude. So each bin's mean is divided by
+// the plain material's over the same pixels. Then:
+//   - default: normalised root/tip must be within 0.05 of the shade ratio
+//     (0.7 + 0.4 t_root) / (0.7 + 0.4 t_tip) at the bins' mean t, about
+//     0.77. The specular is not scaled by the shade and pulls the ratio
+//     toward 1 by its share of the light (about 0.15 here, so ~0.03), and
+//     a 0.05 band is still under a quarter of the 0.23 effect.
+//   - root_value = tip_value = 1: normalised root/tip within 0.03 of 1,
+//     against the default's 0.2 below it.
+func TestHairRootTip(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	s := newSession(t, ctx)
+	dir := t.TempDir()
+	if d := os.Getenv("HAIRSHADE_KEEP"); d != "" {
+		dir = d
+	}
+	for _, o := range []string{"Cube", "Camera", "Light"} {
+		s.call("blender_delete_object", map[string]any{"name": o})
+	}
+	s.must("blender_set", map[string]any{"path": "bpy.context.scene.view_settings", "values": map[string]any{"view_transform": "Standard", "look": "None"}})
+	s.must("blender_set", map[string]any{"path": "bpy.context.scene.render", "values": map[string]any{"film_transparent": true, "image_settings.color_mode": "RGBA"}})
+	s.must("blender_set_render_settings", map[string]any{"engine": "CYCLES", "samples": 16, "resolution_x": 128, "resolution_y": 128, "resolution_percentage": 100})
+	s.must("blender_set_world", map[string]any{"color": []float64{1, 1, 1}, "strength": 1})
+	s.must("blender_create_object", map[string]any{"type": "UV_SPHERE", "name": "Head", "size": 0.1})
+	s.must("blender_create_camera", map[string]any{"name": "Back", "location": []float64{0, 0.55, 0.0}, "look_at": []float64{0, 0, -0.03}, "lens": 45})
+	base := []float64{0.4, 0.28, 0.15}
+	groom := func(name string, shading map[string]any) {
+		shading["base_color"] = base
+		shading["strand_variation"], shading["hue_variation"], shading["roughness_variation"] = 0, 0, 0
+		s.must("blender_hair_strands", map[string]any{"name": name, "count": 4000, "segments": 12, "length": 0.12,
+			"skull":   map[string]any{"center": []float64{0, 0, 0}, "radii": []float64{0.1, 0.1, 0.1}},
+			"front_z": 0.03, "side_z": 0.0, "back_z": -0.03, "part_width": 0.004, "seed": 1, "shading": shading})
+	}
+	groom("Groom", map[string]any{})
+	groom("Even", map[string]any{"root_value": 1, "tip_value": 1})
+	s.must("blender_delete_object", map[string]any{"name": "Even"})
+	s.must("blender_delete_object", map[string]any{"name": "Head"})
+	s.must("blender_create_material", map[string]any{"name": "Plain", "color": base, "roughness": 0.3})
+	s.must("blender_create_material", map[string]any{"name": "TMap"})
+	s.must("blender_add_node", map[string]any{"material": "TMap", "type": "ShaderNodeAttribute", "name": "T", "properties": map[string]any{"attribute_name": "hair_root_tip"}})
+	s.must("blender_add_node", map[string]any{"material": "TMap", "type": "ShaderNodeEmission", "name": "Flat"})
+	s.must("blender_link_nodes", map[string]any{"material": "TMap", "from_node": "T", "from_socket": "Fac", "to_node": "Flat", "to_socket": "Color"})
+	s.must("blender_link_nodes", map[string]any{"material": "TMap", "from_node": "Flat", "from_socket": "Emission", "to_node": "Material Output", "to_socket": "Surface"})
+
+	render := func(mat string) image.Image {
+		s.must("blender_assign_material", map[string]any{"object": "Groom", "material": mat})
+		return renderPixels(t, s, "Back", filepath.Join(dir, "roottip_"+mat+".png"))
+	}
+	tmap := render("TMap")
+	pr, pt, rt, tt, nr, nt := rootTipMeans(render("Plain"), tmap)
+	t.Logf("root pixels %d (mean t %.2f), tip pixels %d (mean t %.2f); plain root %.4f tip %.4f", nr, rt, nt, tt, pr, pt)
+	if nr < 300 || nt < 300 {
+		t.Fatalf("too few root (%d) or tip (%d) pixels", nr, nt)
+	}
+	ratio := func(mat string) float64 {
+		r, tp, _, _, _, _ := rootTipMeans(render(mat), tmap)
+		q := (r / pr) / (tp / pt)
+		t.Logf("%s: root %.4f tip %.4f raw ratio %.3f; normalised by plain: root %.3f tip %.3f ratio %.3f", mat, r, tp, r/tp, r/pr, tp/pt, q)
+		return q
+	}
+	want := (0.7 + 0.4*rt) / (0.7 + 0.4*tt)
+	if got := ratio("Groom Hair"); math.Abs(got-want) > 0.05 {
+		t.Errorf("default shading: normalised root/tip %.3f, want within 0.05 of the shade ratio %.3f", got, want)
+	}
+	if got := ratio("Even Hair"); math.Abs(got-1) > 0.03 {
+		t.Errorf("root_value = tip_value = 1: normalised root/tip %.3f, want within 0.03 of 1", got)
 	}
 }

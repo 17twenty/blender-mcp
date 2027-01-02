@@ -313,8 +313,11 @@ Klaudia's tool search, pay neither up front.
   lengths for face-framing strands, and part cover that leaves a visible parting, with
   root-to-tip attributes and a HairUV map for shading; `shading: {}` also builds and assigns a
   hair material: anisotropic highlights along the strands, per-strand colour and roughness
-  variation, darker roots; EEVEE, which has no anisotropy, gets its own output with a dimmer,
-  less specular copy so it renders the same brown as Cycles instead of a lighter grey sheen),
+  variation, roots darker than tips (`root_value` 0.7 / `tip_value` 1.1, measured in a Cycles
+  render); EEVEE, which has no anisotropy, gets its own output with a dimmer, less specular copy
+  so it renders the same brown as Cycles instead of a lighter grey sheen, tunable per scene with
+  `eevee_value` (brightness, 0-2, default 0.8) and `eevee_specular` (0-1, default 0.3); Cycles
+  ignores both),
   `soft_deform` (proportional edits: move,
   scale, rotate or smooth the vertices in a soft region, mirrored if asked, to sculpt existing geometry;
   `rotate: {axis, angle}` (world-space axis, degrees) turns each vertex about `pivot` (default the

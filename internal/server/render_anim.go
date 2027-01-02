@@ -25,8 +25,12 @@ const cyclesPrefs = `bpy.context.preferences.addons["cycles"].preferences`
 // cyclesDevice says which device Cycles will render the scene on, the way
 // Cycles itself decides it: the scene's device (CPU by default, whatever
 // the preferences say) and, for GPU, a device of the preferences' compute
-// type that is ticked. A scene set to GPU with no such device silently
-// renders on the CPU, so that is said too. It only reads the preferences.
+// type that is ticked. A scene set to GPU with no such device renders on
+// the CPU with no warning or error (measured on Blender 5.3.1, factory
+// settings: compute type METAL, no device ticked; a 16x16 render succeeds
+// and Cycles logs the same devices and CPU kernels as with device CPU; see
+// TestCyclesDeviceFactoryGPUFallback), so that is said too. It only reads the
+// preferences.
 func (s *Server) cyclesDevice(ctx context.Context, req *mcp.CallToolRequest) (string, error) {
 	res, err := s.batch(ctx, req, "",
 		bridge.Get(scenePath).Props(map[string]string{"device": "cycles.device"}),
@@ -68,7 +72,7 @@ func (s *Server) cyclesDevice(ctx context.Context, req *mcp.CallToolRequest) (st
 func describeDevice(scene, computeType string, gpus []string, cpuToo bool) string {
 	if strings.EqualFold(scene, "GPU") {
 		if len(gpus) == 0 {
-			return "CPU (the scene's device is GPU, but no GPU is enabled in Preferences > System > Cycles Render Devices, so Cycles falls back to the CPU)"
+			return "CPU (the scene's device is GPU, but no GPU is enabled in Preferences > System > Cycles Render Devices, so Cycles renders on the CPU, with no warning or error)"
 		}
 		d := fmt.Sprintf("GPU (%s: %s)", computeType, strings.Join(gpus, ", "))
 		if cpuToo {

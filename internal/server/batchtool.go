@@ -103,7 +103,7 @@ func (s *Server) registerBatch() {
 			"calls: [{tool, args, as}]; a later call's args may use {\"$result\": \"label.field\"} for an earlier result, e.g. the real name Blender gave (Cube.001). " +
 			"Every call is checked first (tool name, arguments, labels) and nothing runs if any is wrong. " +
 			"NO ROLLBACK: it stops at the first failing call; calls before it stay done (each is its own undo step). The result says ok, how many completed, a summary per call, and for the failure its index (1-based), tool, args and error. " +
-			"return: [labels] gives those calls' full results. Images are not returned: a render inside a batch is saved to a file and its path reported. " +
+			"return: [labels] gives those calls' full results. Images are not returned: a render inside a batch is saved to its path; given none, to a temporary file that is deleted when the batch ends unless its label is in return (then the returned result gives the path). " +
 			"Not allowed inside: blender_batch, blender_open_file, blender_new_file, blender_viewport_capture, blender_contact_sheet.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in batchIn) (any, error) {
 		return s.runBatch(ctx, req, in)
@@ -197,15 +197,28 @@ func (s *Server) runBatch(ctx context.Context, req *mcp.CallToolRequest, in batc
 
 	out := &batchOut{Total: len(plans), Calls: []batchSummary{}}
 	results := map[string]any{}
+	returned := func(as string) bool {
+		return as != "" && (slices.Contains(in.Return, as) || slices.Contains(in.Return, "*"))
+	}
+	// Images given a temporary path live in one per-batch dir. They stay
+	// readable by later calls ($result paths) until the batch ends; then
+	// only those whose results are returned are kept.
 	var tmpDir string
+	defer func() {
+		if tmpDir != "" && keepReturnedImages(tmpDir, out.Results) == 0 {
+			os.RemoveAll(tmpDir)
+		}
+	}()
 	for i, p := range plans {
 		args, rerr := resolveBatchRefs(p.args, results)
+		temp := false
 		if rerr == nil && batchImageTools[p.tool] {
 			if path, _ := args["path"].(string); path == "" {
 				if tmpDir == "" {
 					tmpDir, rerr = os.MkdirTemp("", "blender-mcp-batch-")
 				}
 				if rerr == nil {
+					temp = true
 					args["path"] = filepath.Join(tmpDir, fmt.Sprintf("%02d-%s.png", p.index, strings.TrimPrefix(p.tool, "blender_")))
 				}
 			}
@@ -240,9 +253,13 @@ func (s *Server) runBatch(ctx context.Context, req *mcp.CallToolRequest, in batc
 		if p.as != "" {
 			results[p.as] = value
 		}
-		out.Calls = append(out.Calls, batchSummary{Index: p.index, Tool: p.tool, As: p.as, Output: quiet(value)})
+		summary := quiet(value)
+		if temp && !returned(p.as) {
+			summary = tempSummary(summary)
+		}
+		out.Calls = append(out.Calls, batchSummary{Index: p.index, Tool: p.tool, As: p.as, Output: summary})
 		out.Completed++
-		if p.as != "" && (slices.Contains(in.Return, p.as) || slices.Contains(in.Return, "*")) {
+		if returned(p.as) {
 			if out.Results == nil {
 				out.Results = map[string]any{}
 			}
@@ -252,9 +269,56 @@ func (s *Server) runBatch(ctx context.Context, req *mcp.CallToolRequest, in batc
 	out.OK = true
 	out.Status = fmt.Sprintf("ok: all %d calls done", len(plans))
 	if tmpDir != "" {
-		out.Notes = append(out.Notes, "images were saved under "+tmpDir+" (see each render's path)")
+		if keepReturnedImages(tmpDir, out.Results) > 0 {
+			out.Notes = append(out.Notes, "returned images were kept under "+tmpDir+" (see each result's path); the other images made without a path were temporary and are deleted")
+		} else {
+			out.Notes = append(out.Notes, "images rendered without a path were temporary and are deleted; give a path, or list the call's label in return, to keep one")
+		}
 	}
 	return out, nil
+}
+
+// tempDeleted stands in for the path in the summary of a temporary image
+// that the batch deletes when it ends.
+const tempDeleted = "temporary, deleted after the batch (give a path or list this label in return to keep it)"
+
+func tempSummary(summary any) any {
+	m, ok := summary.(map[string]any)
+	if !ok {
+		return summary
+	}
+	c := make(map[string]any, len(m))
+	for k, v := range m {
+		if k != "path" {
+			c[k] = v
+		}
+	}
+	c["image"] = tempDeleted
+	return c
+}
+
+// keepReturnedImages deletes the files in dir that no returned result
+// names by path, and reports how many remain.
+func keepReturnedImages(dir string, results map[string]any) int {
+	named := map[string]bool{}
+	for _, v := range results {
+		if m, ok := v.(map[string]any); ok {
+			if p, ok := m["path"].(string); ok {
+				named[filepath.Clean(p)] = true
+			}
+		}
+	}
+	entries, _ := os.ReadDir(dir)
+	n := 0
+	for _, e := range entries {
+		p := filepath.Join(dir, e.Name())
+		if named[p] {
+			n++
+			continue
+		}
+		os.RemoveAll(p)
+	}
+	return n
 }
 
 // innerSession connects a client to this server in memory. Its calls take

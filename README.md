@@ -300,7 +300,8 @@ Klaudia's tool search, pay neither up front.
 - **Scene & file**: `status` (and `check_connection`, the original's name for it), `get_scene_info`,
   `list_objects`, `new_file`, `open_file`, `save_file`, `set_frame`, `set_render_settings`
   (engine, Cycles `device` CPU or GPU, resolution, samples; its `cycles_device` says which device
-  Cycles will actually render on, and whether a GPU enabled in Preferences is going unused)
+  Cycles will actually render on, and whether a GPU enabled in Preferences is going unused; device
+  GPU with no GPU ticked in Preferences renders on the CPU with no warning, and it says so)
 - **Objects**: `create_object` (14 primitives, empties, text, curves),
   `create_mesh` (from vertices/faces), `get_object_info`, `delete_object`,
   `duplicate_object`, `set_transform`, `set_name`, `set_parent`, `select_objects`,
@@ -389,7 +390,8 @@ Klaudia's tool search, pay neither up front.
   the current pose: applies its Armature modifiers, bakes the deform of meshes parented with
   parent type Armature (`applied_parent_deform`), unparents its children where they stand,
   deletes it, and reports any constraint, modifier or driver variable that still pointed at it
-  or its armature data), `hair_rig` (rig a `hair_strands` groom so it can move: clusters the
+  or its armature data; `remove_drivers: true` also deletes the drivers with a variable on the
+  rig or its data, listed under `removed_drivers`, and leaves every other driver), `hair_rig` (rig a `hair_strands` groom so it can move: clusters the
   strands into `chains` of `bones_per_chain` bones named `<prefix>_<chain>_<segment>` off
   `parent_bone`, and weights the hair to them, fully on the head below `root_weight` and blended
   between the two nearest chains, so the rest pose is unchanged; `max_blend_distance` (metres)
@@ -524,7 +526,10 @@ given with or without the `blender_` prefix.
   `created`, `deleted`, `path`... fields, or the first 200 characters). `return: ["label", ...]`
   (or `["*"]`) gives those calls' full results.
 - **Images.** A batch returns no images. `render` and `compare_to_reference` are saved to their
-  `path` (a temporary file when none is given) and the path reported; `viewport_capture` and
+  `path` and the path reported. Given no `path`, the image goes to a per-batch temporary
+  directory: later calls in the batch can use it (`{"$result": "shot.path"}`), and when the batch
+  ends it is deleted unless the call's label is in `return`, whose result then gives the kept
+  path (the summary of a deleted one says `image: temporary, deleted...`). `viewport_capture` and
   `contact_sheet`, which cannot save to a path, are refused inside a batch.
 - **Refused inside a batch**: `batch` itself, `open_file`, `new_file`, and `call_operator` with an
   operator that opens, reloads, resets or quits the file (`wm.open_mainfile`, `wm.read_homefile`,

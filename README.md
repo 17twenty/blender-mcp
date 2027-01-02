@@ -518,7 +518,10 @@ given with or without the `blender_` prefix.
   `created`, `deleted`, `path`... fields, or the first 200 characters). `return: ["label", ...]`
   (or `["*"]`) gives those calls' full results.
 - **Images.** A batch returns no images. `render` and `compare_to_reference` are saved to their
-  `path` (a temporary file when none is given) and the path reported; `viewport_capture` and
+  `path` and the path reported. Given no `path`, the image goes to a per-batch temporary
+  directory: later calls in the batch can use it (`{"$result": "shot.path"}`), and when the batch
+  ends it is deleted unless the call's label is in `return`, whose result then gives the kept
+  path (the summary of a deleted one says `image: temporary, deleted...`). `viewport_capture` and
   `contact_sheet`, which cannot save to a path, are refused inside a batch.
 - **Refused inside a batch**: `batch` itself, `open_file`, `new_file`, and `call_operator` with an
   operator that opens, reloads, resets or quits the file (`wm.open_mainfile`, `wm.read_homefile`,

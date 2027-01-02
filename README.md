@@ -300,7 +300,8 @@ Klaudia's tool search, pay neither up front.
 - **Scene & file**: `status` (and `check_connection`, the original's name for it), `get_scene_info`,
   `list_objects`, `new_file`, `open_file`, `save_file`, `set_frame`, `set_render_settings`
   (engine, Cycles `device` CPU or GPU, resolution, samples; its `cycles_device` says which device
-  Cycles will actually render on, and whether a GPU enabled in Preferences is going unused)
+  Cycles will actually render on, and whether a GPU enabled in Preferences is going unused; device
+  GPU with no GPU ticked in Preferences renders on the CPU with no warning, and it says so)
 - **Objects**: `create_object` (14 primitives, empties, text, curves),
   `create_mesh` (from vertices/faces), `get_object_info`, `delete_object`,
   `duplicate_object`, `set_transform`, `set_name`, `set_parent`, `select_objects`,

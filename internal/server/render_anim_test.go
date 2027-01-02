@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -31,6 +32,10 @@ func TestDescribeDevice(t *testing.T) {
 		{"GPU", "METAL", m2, false, "GPU (METAL: Apple M2 (GPU - 10 cores))"},
 		{"GPU", "METAL", m2, true, "GPU (METAL: Apple M2 (GPU - 10 cores)) + CPU"},
 		{"GPU", "NONE", nil, false, "CPU (the scene's device is GPU, but no GPU is enabled"},
+		// Factory settings on a Mac: compute type METAL, nothing ticked
+		// (TestCyclesDeviceFactoryGPUFallback measures that this renders on CPU).
+		{"GPU", "METAL", nil, false, "CPU (the scene's device is GPU, but no GPU is enabled in Preferences > System > Cycles Render Devices, so Cycles renders on the CPU, with no warning or error)"},
+		{"GPU", "METAL", nil, true, "CPU (the scene's device is GPU, but no GPU is enabled"},
 	} {
 		if got := describeDevice(c.scene, c.typ, c.gpus, c.cpu); !strings.HasPrefix(got, c.want) {
 			t.Errorf("describeDevice(%s, %s, %v, %v) = %q, want prefix %q", c.scene, c.typ, c.gpus, c.cpu, got, c.want)
@@ -227,5 +232,85 @@ func TestCyclesDevice(t *testing.T) {
 		"resolution_x": 32, "resolution_y": 32})
 	if r.json["cycles_device"] != gpu || r.json["engine"] != "CYCLES" {
 		t.Errorf("render_animation: %s, want cycles_device %q", r.text, gpu)
+	}
+}
+
+// gpuFallbackCheck renders 16x16 with Cycles and the scene's device set to
+// os.environ["DEVICE"], in a Blender started with --factory-startup so no
+// GPU is ticked and the user's preferences are not read. It never ticks a
+// device, and exits 3 without rendering if one is ticked anyway.
+const gpuFallbackCheck = `import bpy, os, sys
+prefs = bpy.context.preferences.addons["cycles"].preferences
+ticked = [d.name for d in prefs.devices if d.use and d.type != "CPU"]
+print("FALLBACK compute_device_type=%s ticked=%s" % (prefs.compute_device_type, ticked))
+if ticked:
+    sys.exit(3)
+sc = bpy.context.scene
+sc.render.engine = "CYCLES"
+sc.cycles.device = os.environ["DEVICE"]
+sc.cycles.samples = 1
+sc.render.resolution_x = sc.render.resolution_y = 16
+sc.render.resolution_percentage = 100
+sc.render.filepath = os.environ["OUT"]
+bpy.ops.render.render(write_still=True)
+print("FALLBACK rendered device=%s" % sc.cycles.device)
+`
+
+// TestCyclesDeviceFactoryGPUFallback measures what Cycles does with the scene's
+// device GPU and no GPU ticked in the preferences: it renders on the CPU,
+// without an error or warning, and logs the same devices and kernels as
+// with device CPU. describeDevice says that for this state.
+// It sets the scene's device to GPU (nothing ticked, so Cycles only lists
+// the GPU), so it is named to fall under -skip 'TestCyclesDevice' while a
+// live GPU render must not be disturbed; run it on its own with -run.
+func TestCyclesDeviceFactoryGPUFallback(t *testing.T) {
+	if os.Getenv("BLENDER_MCP_INTEGRATION") == "" {
+		t.Skip("set BLENDER_MCP_INTEGRATION=1 to run against a real Blender")
+	}
+	exe, err := bridge.FindBlender()
+	if err != nil {
+		t.Skip(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	run := func(device string) (deviceLines []string, prefsLine string) {
+		out := filepath.Join(t.TempDir(), device+".png")
+		cmd := exec.CommandContext(ctx, exe, "--background", "--factory-startup", "--python-exit-code", "1",
+			"--python-expr", gpuFallbackCheck, "--debug-cycles")
+		cmd.Env = append(os.Environ(), "DEVICE="+device, "OUT="+out)
+		log, err := cmd.CombinedOutput()
+		if code := cmd.ProcessState.ExitCode(); code == 3 {
+			t.Fatalf("a GPU is ticked even with --factory-startup; not rendering:\n%s", log)
+		}
+		if err != nil {
+			t.Fatalf("device %s: render failed: %v\n%s", device, err, log)
+		}
+		if st, err := os.Stat(out); err != nil || st.Size() == 0 {
+			t.Fatalf("device %s: no image written: %v", device, err)
+		}
+		for _, l := range strings.Split(string(log), "\n") {
+			if strings.HasPrefix(l, "FALLBACK compute_device_type=") {
+				prefsLine = l
+			}
+			if strings.Contains(strings.ToLower(l), "warning") {
+				t.Errorf("device %s: warning: %s", device, l)
+			}
+			// Cycles' device and kernel choice, without the timestamp.
+			if _, rest, ok := strings.Cut(l, "cycles "); ok && (strings.Contains(rest, "device") || strings.Contains(rest, "kernel")) &&
+				!strings.Contains(rest, "memory") && !strings.Contains(rest, "sent to the device") {
+				deviceLines = append(deviceLines, strings.TrimSpace(rest))
+			}
+		}
+		return deviceLines, prefsLine
+	}
+	gpu, prefs := run("GPU")
+	cpu, _ := run("CPU")
+	t.Logf("%s; device GPU logs %q", prefs, gpu)
+	if !slices.Contains(gpu, "| Using default CPU kernels.") || !slices.Equal(gpu, cpu) {
+		t.Errorf("device GPU with no GPU ticked should run as device CPU does:\n GPU: %q\n CPU: %q", gpu, cpu)
+	}
+	typ, _, _ := strings.Cut(strings.TrimPrefix(prefs, "FALLBACK compute_device_type="), " ")
+	if got := describeDevice("GPU", typ, nil, false); !strings.HasPrefix(got, "CPU (the scene's device is GPU") {
+		t.Errorf("describeDevice for this state = %q, want the CPU fallback", got)
 	}
 }

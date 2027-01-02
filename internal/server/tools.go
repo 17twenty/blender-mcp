@@ -32,6 +32,19 @@ func add[In any](s *Server, t *mcp.Tool, fn handler[In]) {
 				}
 			}
 		}
+		if b, ok := any(in).(backgrounder); ok && b.inBackground() && jobOf(ctx) == nil {
+			out, err := s.startJob(ctx, req, t.Name, func(ctx context.Context, req *mcp.CallToolRequest) (any, error) {
+				out, err := fn(ctx, req, in)
+				if err != nil {
+					return nil, s.explainMissing(ctx, req, explainDrop(t.Name, err))
+				}
+				return out, nil
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, out, nil
+		}
 		out, err := fn(ctx, req, in)
 		if err != nil {
 			return nil, nil, s.explainMissing(ctx, req, explainDrop(t.Name, err))
@@ -134,6 +147,7 @@ func (s *Server) register() {
 	}
 	// Whatever groups are on: it only runs the tools that are.
 	s.registerBatch()
+	s.registerJobs()
 }
 
 // ---------------------------------------------------------------------------

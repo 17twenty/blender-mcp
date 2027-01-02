@@ -25,15 +25,18 @@ import (
 // tangent-space image behind a Normal Map node, it exports and filters.
 
 type bakeIn struct {
-	Objects []string `json:"objects" jsonschema:"mesh objects to bake; each gets its own copy of its materials and its own image"`
-	Dir     string   `json:"dir" jsonschema:"folder for the baked PNGs (created if missing); one <object>_albedo.png (and <object>_normal.png) each"`
-	Maps    []string `json:"maps,omitempty" jsonschema:"what to bake: albedo (Base Color) and/or normal (a tangent-space normal map of the Normal input, e.g. procedural bump, wired back through a Normal Map node). Default [albedo]"`
-	Size    int      `json:"size,omitempty" jsonschema:"image size in pixels, square (default 2048)"`
-	Margin  int      `json:"margin,omitempty" jsonschema:"pixels of padding grown past each UV island, so seams do not show (default 16)"`
-	Samples int      `json:"samples,omitempty" jsonschema:"Cycles samples for the bake (default 16; colour needs few)"`
-	Unwrap  bool     `json:"unwrap,omitempty" jsonschema:"smart-project fresh UVs even where the mesh has them (a modelled UV map may be too stretched to bake into)"`
-	Keep    bool     `json:"keep_nodes,omitempty" jsonschema:"keep the nodes that only fed the baked inputs (by default they are removed: the images replace them)"`
+	Objects    []string `json:"objects" jsonschema:"mesh objects to bake; each gets its own copy of its materials and its own image"`
+	Dir        string   `json:"dir" jsonschema:"folder for the baked PNGs (created if missing); one <object>_albedo.png (and <object>_normal.png) each"`
+	Maps       []string `json:"maps,omitempty" jsonschema:"what to bake: albedo (Base Color) and/or normal (a tangent-space normal map of the Normal input, e.g. procedural bump, wired back through a Normal Map node). Default [albedo]"`
+	Size       int      `json:"size,omitempty" jsonschema:"image size in pixels, square (default 2048)"`
+	Margin     int      `json:"margin,omitempty" jsonschema:"pixels of padding grown past each UV island, so seams do not show (default 16)"`
+	Samples    int      `json:"samples,omitempty" jsonschema:"Cycles samples for the bake (default 16; colour needs few)"`
+	Unwrap     bool     `json:"unwrap,omitempty" jsonschema:"smart-project fresh UVs even where the mesh has them (a modelled UV map may be too stretched to bake into)"`
+	Keep       bool     `json:"keep_nodes,omitempty" jsonschema:"keep the nodes that only fed the baked inputs (by default they are removed: the images replace them)"`
+	Background bool     `json:"background,omitempty" jsonschema:"start as a background job and return {job_id} at once; follow it with blender_job_status and blender_job_cancel. Use it when the call may run for minutes: clients cut calls off after a fixed time"`
 }
+
+func (in bakeIn) inBackground() bool { return in.Background }
 
 type bakedObject struct {
 	Object string `json:"object"`

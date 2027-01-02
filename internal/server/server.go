@@ -26,6 +26,7 @@ type Server struct {
 	opts     Options
 	version  string
 	mutating []string // tools that change the scene or the disk
+	jobs     jobTable
 }
 
 // New builds the MCP server with the tools opts allows.
@@ -38,7 +39,7 @@ func New(m *bridge.Manager, version string, opts Options) *mcp.Server {
 		Instructions: text,
 	})
 	s := &Server{blender: m, ms: ms, opts: opts, version: version}
-	ms.AddReceivingMiddleware(unwrapParams, s.pythonOff)
+	ms.AddReceivingMiddleware(unwrapParams, s.pythonOff, s.jobSessions)
 	s.register()
 	if !opts.Python {
 		ms.RemoveTools("blender_execute_python")
@@ -140,11 +141,23 @@ const pythonInstructions = ` blender_execute_python runs arbitrary bpy code and 
 // notifications when the client asked for them, which is what keeps a long
 // render from looking hung.
 func (s *Server) call(ctx context.Context, req *mcp.CallToolRequest, command string, params, out any) error {
+	if j := s.jobs.current(); j != nil && jobOf(ctx) != j {
+		return j.busy()
+	}
 	conn, err := s.blender.Conn(ctx)
 	if err != nil {
 		return err
 	}
 	onProgress, _ := ctx.Value(progressHookKey{}).(func(bridge.Progress))
+	if sink := jobSink(ctx); onProgress == nil && sink != nil {
+		onProgress = func(p bridge.Progress) {
+			frac := -1.0
+			if p.Total > 0 {
+				frac = p.Progress / p.Total
+			}
+			sink(frac, p.Message)
+		}
+	}
 	if onProgress == nil && req != nil && req.Params != nil && req.Session != nil {
 		if token := req.Params.GetProgressToken(); token != nil {
 			n := 0.0

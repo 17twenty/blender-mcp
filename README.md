@@ -452,6 +452,8 @@ Klaudia's tool search, pay neither up front.
   are cached and MD5-checked. Powered by [Poly Haven](https://polyhaven.com).
 
 - **Batch**: `batch` runs many of the tools above in one call (see below).
+- **Jobs**: `job_status`, `job_cancel`, for the long tools started with `background: true` (see
+  Long calls)
 
 All tool names carry a `blender_` prefix.
 
@@ -497,10 +499,34 @@ given with or without the `blender_` prefix.
 - **Long calls.** Progress that inner calls report (a render's samples, a simulation's frames) is
   forwarded as the batch's progress, prefixed `call 3/5 blender_render:`, when the client asks for
   progress; nothing on the server times a batch out. A client that times out a call regardless of
-  progress will still time out a long batch: split it, or keep renders out of it.
+  progress will still time out a long batch: give the batch `background: true` (see Long calls).
+  Inside a batch, a call's own `background` is ignored and it runs inline.
 - **Undo.** In the GUI each inner call pushes its own undo step, as it would on its own; a batch
   is not one undo step.
 - Up to 500 calls per batch. It is removed with the other editing tools in read-only mode.
+
+### Long calls
+
+Some MCP clients kill a tool call after a fixed time (10 minutes, say) even while progress
+notifications flow. `render_animation`, `spring_bake`, `simulate`, `bake_texture` and `batch`
+therefore take `background: true`: the call starts a job and returns `{"job_id": 3, "tool": ...}`
+at once.
+
+- `blender_job_status {job_id, wait_seconds}` gives the job's `state` (`running`, `done`, `failed`,
+  `cancelled`), `progress` (`fraction` 0-1 and the tool's last progress `message`), `started`,
+  `elapsed_seconds`, and once it ends the tool's normal `result` or its `error`. `wait_seconds`
+  (up to 50) blocks until the job ends or the wait runs out, so polling costs one call a minute or
+  less. Without `job_id` it lists the last 20 jobs; a finished job's result stays readable.
+- `blender_job_cancel {job_id}` cancels the job. `spring_bake` leaves the armature as it was,
+  `render_animation` keeps the frames already written (run it again to resume), a batch stops
+  between calls and reports the ones it completed.
+- **One job at a time.** While a job runs, every other call that reaches Blender (and a second
+  job) is refused: `Blender is busy with job 3 (blender_spring_bake, 45%: frame 76/168); poll
+  blender_job_status or blender_job_cancel`. The add-on runs one request at a time on Blender's
+  main thread, so a queued call would wait as long as the job and hit the same client timeout,
+  and one run between the job's steps would change the scene mid-bake. The job tools and calls
+  that do not reach Blender keep working.
+- Jobs live in the server process: they end with it.
 
 ## Security
 

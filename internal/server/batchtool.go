@@ -31,9 +31,12 @@ type batchCall struct {
 }
 
 type batchIn struct {
-	Calls  []batchCall `json:"calls" jsonschema:"the calls, run in order"`
-	Return []string    `json:"return,omitempty" jsonschema:"labels whose full results to return (\"*\" for all); the rest get a short summary"`
+	Calls      []batchCall `json:"calls" jsonschema:"the calls, run in order"`
+	Return     []string    `json:"return,omitempty" jsonschema:"labels whose full results to return (\"*\" for all); the rest get a short summary"`
+	Background bool        `json:"background,omitempty" jsonschema:"start as a background job and return {job_id} at once; follow it with blender_job_status and blender_job_cancel. Use it when the call may run for minutes: clients cut calls off after a fixed time"`
 }
+
+func (in batchIn) inBackground() bool { return in.Background }
 
 type batchOut struct {
 	OK        bool           `json:"ok"`
@@ -132,7 +135,21 @@ func (s *Server) runBatch(ctx context.Context, req *mcp.CallToolRequest, in batc
 	if req != nil && req.Params != nil {
 		token = req.Params.GetProgressToken()
 	}
+	// As a background job, progress goes to the job: the fraction of
+	// calls done, counting the running call's own progress.
+	sink := jobSink(ctx)
+	var doneCalls, inner float64
 	notify := func(msg string) {
+		if sink != nil {
+			mu.Lock()
+			frac := -1.0
+			if n := float64(len(in.Calls)); n > 0 {
+				frac = (doneCalls + inner) / n
+			}
+			mu.Unlock()
+			sink(frac, msg)
+			return
+		}
 		if token == nil || req.Session == nil {
 			return
 		}
@@ -146,6 +163,11 @@ func (s *Server) runBatch(ctx context.Context, req *mcp.CallToolRequest, in batc
 		mu.Lock()
 		c := current
 		mu.Unlock()
+		if p.Total > 0 {
+			mu.Lock()
+			inner = min(p.Progress/p.Total, 1)
+			mu.Unlock()
+		}
 		msg := p.Message
 		if msg == "" && p.Total > 0 {
 			msg = fmt.Sprintf("%g/%g", p.Progress, p.Total)
@@ -195,11 +217,15 @@ func (s *Server) runBatch(ctx context.Context, req *mcp.CallToolRequest, in batc
 		label := fmt.Sprintf("call %d/%d %s", p.index, len(plans), p.tool)
 		mu.Lock()
 		current = label
+		doneCalls, inner = float64(i), 0
 		mu.Unlock()
 		notify(label)
 
+		// A call inside a batch runs inline: a job started from here
+		// would have the batch's next calls refused as busy.
+		delete(args, "background")
 		params := &mcp.CallToolParams{Name: p.tool, Arguments: args}
-		if token != nil {
+		if token != nil || sink != nil {
 			params.SetProgressToken(p.index)
 		}
 		res, cerr := cs.CallTool(ctx, params)
@@ -239,6 +265,11 @@ func (s *Server) innerSession(ctx context.Context, onProgress func(*mcp.Progress
 	if err != nil {
 		return nil, nil, err
 	}
+	unbind := func() {}
+	if j := jobOf(ctx); j != nil {
+		// Calls on this session are the job's own: allowed while it runs.
+		unbind = s.jobs.bindSession(ss, j)
+	}
 	client := mcp.NewClient(&mcp.Implementation{Name: batchTool, Version: s.version}, &mcp.ClientOptions{
 		ProgressNotificationHandler: func(_ context.Context, r *mcp.ProgressNotificationClientRequest) {
 			if r != nil && r.Params != nil {
@@ -249,9 +280,10 @@ func (s *Server) innerSession(ctx context.Context, onProgress func(*mcp.Progress
 	cs, err := client.Connect(ctx, ct, nil)
 	if err != nil {
 		ss.Close()
+		unbind()
 		return nil, nil, err
 	}
-	return cs, func() { cs.Close(); ss.Close() }, nil
+	return cs, func() { cs.Close(); ss.Close(); unbind() }, nil
 }
 
 func fillFailure(out *batchOut, plans []batchPlan, i int, args any, msg string) {

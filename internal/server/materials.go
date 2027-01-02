@@ -33,7 +33,7 @@ type pbr struct {
 
 type createMaterialIn struct {
 	Name      string `json:"name"`
-	EyeCornea bool   `json:"eye_cornea,omitempty" jsonschema:"build a clear eye cornea that shows the iris in EEVEE without ray tracing or a light probe, and in Cycles: transparent, with a mirror layer weighted by Fresnel (ior, default 1.376; roughness, default 0). Takes no other PBR fields"`
+	EyeCornea bool   `json:"eye_cornea,omitempty" jsonschema:"build a clear eye cornea that shows the iris in EEVEE without ray tracing or a light probe, and in Cycles: transparent, with a mirror layer on its outside weighted by Fresnel (ior, default 1.376; roughness, default 0). Takes no other PBR fields"`
 	pbr
 }
 
@@ -250,14 +250,33 @@ func pbrResult(out map[string]any, p pbr) map[string]any {
 // Moving the probe (0.3-3 mm gaps, or in front of the cornea), its clip,
 // custom parallax, SLAB thickness or hiding the cornea from the capture
 // did not bring the iris back. A transparent shader with a Fresnel mirror
-// layer shows the iris in both engines; it drops the cornea's slight
-// magnification of the iris, which a thin shell barely has anyway.
-const eyeCorneaNote = "Transparent BSDF mixed with a Glossy BSDF by Fresnel: the iris shows through in EEVEE (no ray tracing or light probe needed) and Cycles, " +
-	"with the cornea's reflections of lights and world on top. Assign it to the cornea object; a light probe inside the cornea is not needed and does not help. " +
+// layer shows the iris in both engines.
+//
+// The mirror is on the outside only (Fresnel minus Backfacing): the
+// Fresnel node inverts the IOR on backfaces, so on the inside of the
+// cornea, where shadow rays from the iris leave for the light, it weighted
+// the Glossy heavily (total internal reflection past 46.6° for IOR 1.376)
+// and Cycles shaded the iris with the world alone (88,58,43
+// against 162,111,79 with no cornea; hiding the cornea from shadow rays
+// or zeroing the backface Fresnel gave 160-161; 64 transparent and total
+// bounces changed nothing). EEVEE was unaffected.
+//
+// Magnification is dropped. Measured in Cycles at 384 px: with the iris
+// 0.4 mm behind the cornea's front (the character's gap) a glass cornea
+// (Principled, transmission 1, IOR 1.376) renders the iris at the same
+// radius as no cornea (52.3 px both); 3 mm behind, glass magnifies it
+// 1.088x (52.2 vs 47.9 px) but blocks the light's shadow rays (126,84,59
+// against 161,111,79), and glass made transparent to shadow rays (Light
+// Path Is Shadow Ray) gives 1.095x at 172,124,94. A Cycles-only glass
+// output would therefore make the two engines disagree on the iris size
+// in deep eyes for no gain at the character's gap, so it is not built.
+const eyeCorneaNote = "Transparent BSDF mixed with a Glossy BSDF by Fresnel on the outside only: the iris shows through in EEVEE (no ray tracing or light probe needed) and Cycles, " +
+	"as bright as with no cornea, with the cornea's reflections of lights and world on top. It does not magnify the iris as a real cornea does (nothing measurable when the iris is under a millimetre behind the cornea, about 9% at 3 mm). Assign it to the cornea object; a light probe inside the cornea is not needed and does not help. " +
 	"It has no Principled BSDF, so set_material_pbr does not apply; edit the Fresnel (IOR) and Glossy (Roughness) nodes with blender_set_node."
 
 // createEyeCornea builds the eye_cornea material: Transparent and Glossy
-// BSDFs mixed by a Fresnel node, in place of the Principled BSDF.
+// BSDFs mixed by a Fresnel node that is zero on backfaces, in place of the
+// Principled BSDF.
 func (s *Server) createEyeCornea(ctx context.Context, req *mcp.CallToolRequest, in createMaterialIn) (any, error) {
 	p := in.pbr
 	if p.Color != nil || p.Metallic != nil || p.Alpha != nil || p.Emission != nil || p.EmissionStrength != nil ||
@@ -293,6 +312,8 @@ func (s *Server) createEyeCornea(ctx context.Context, req *mcp.CallToolRequest, 
 		{"ShaderNodeFresnel", "Cornea Fresnel", -400, 200, map[string]any{`inputs["IOR"].default_value`: ior}},
 		{"ShaderNodeBsdfTransparent", "Cornea Transparent", -400, 0, nil},
 		{"ShaderNodeBsdfGlossy", "Cornea Glossy", -400, -150, map[string]any{`inputs["Roughness"].default_value`: rough}},
+		{"ShaderNodeNewGeometry", "Cornea Geometry", -650, 350, nil},
+		{"ShaderNodeMath", "Cornea Front Only", -400, 350, map[string]any{"operation": "SUBTRACT", "use_clamp": true}},
 		{"ShaderNodeMixShader", "Cornea Mix", -150, 0, nil},
 	}
 	steps := []bridge.Step{bridge.Call(tree+".nodes.remove", bridge.Ref(bsdf))}
@@ -304,7 +325,9 @@ func (s *Server) createEyeCornea(ctx context.Context, req *mcp.CallToolRequest, 
 		steps = append(steps, bridge.Call(tree+".nodes.new", n.typ), bridge.Set(fmt.Sprintf("$%d", len(steps)), v))
 	}
 	for _, l := range [][4]string{
-		{"Cornea Fresnel", "Fac", "Cornea Mix", "0"},
+		{"Cornea Fresnel", "Fac", "Cornea Front Only", "0"},
+		{"Cornea Geometry", "Backfacing", "Cornea Front Only", "1"},
+		{"Cornea Front Only", "Value", "Cornea Mix", "0"},
 		{"Cornea Transparent", "BSDF", "Cornea Mix", "1"},
 		{"Cornea Glossy", "BSDF", "Cornea Mix", "2"},
 		{"Cornea Mix", "Shader", "Material Output", "Surface"},

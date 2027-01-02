@@ -516,11 +516,13 @@ func newSpringSimBase(bones []springBone, p0 springPose, prm springParams) *spri
 // newSpringSim is a sim starting at rest in p0, the held frame_start pose,
 // with the rest-equilibrium term (G34): each joint gets a constant force,
 // fixed in its bone's animated frame, that makes p0 exactly a rest state.
-// The stiffness alone lets every joint sag (g/fps²)(1-k)/k off its parent,
-// which compounds down a long chain (a 0.64 m chain's tip 7-26 cm off its
-// groom at the defaults). Once the animation tilts a bone the term turns
-// with it, so gravity pulls the chain off its tilted groom. Stiffness 0
-// holds no shape and 1 follows the animation, so neither gets the term.
+// Without it the stiffness alone lets every joint sag off its parent, and
+// the sag compounds down a long chain (measured with the earlier one-way
+// pull: a 0.64 m chain's tip 7-26 cm off its groom at the defaults; not
+// re-measured with the bending constraint). Once the animation tilts a bone
+// the term turns with it, so gravity pulls the chain off its tilted groom.
+// Stiffness 0 holds no shape and 1 follows the animation, so neither gets
+// the term.
 func newSpringSim(bones []springBone, p0 springPose, prm springParams) *springSim {
 	s := newSpringSimBase(bones, p0, prm)
 	if prm.stiffness > 0 && prm.stiffness < 1 {

@@ -420,9 +420,7 @@ Klaudia's tool search, pay neither up front.
   scene is only read until the simulation is done, so a bake cancelled before its final write
   leaves the earlier keys and the scene frame as they were; the target animation is the chain's
   at rest rotation, whatever rotation keys it has), and reports each
-  chain's `max_tip_lag` and any bone left more than 0.5 mm inside a collider. High stiffness with
-  low damping rings: stiffness 0.8 with damping 0.4 is about 0.13 of critical, an 8 Hz ring at 24
-  fps), `fit_colliders`
+  chain's `max_tip_lag` and any bone left more than 0.5 mm inside a collider), `fit_colliders`
   (ellipsoid colliders fitted to the body instead of typed in: for one or more meshes (body,
   shirt, trousers) skinned or bone-parented to `armature`, groups each bone's rest-pose world
   vertices (weight at least `min_weight`, default 0.5, or only the strongest bone with

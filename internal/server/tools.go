@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -31,12 +32,47 @@ func add[In any](s *Server, t *mcp.Tool, fn handler[In]) {
 				}
 			}
 		}
+		if b, ok := any(in).(backgrounder); ok && b.inBackground() && jobOf(ctx) == nil {
+			out, err := s.startJob(ctx, req, t.Name, func(ctx context.Context, req *mcp.CallToolRequest) (any, error) {
+				out, err := fn(ctx, req, in)
+				if err != nil {
+					return nil, s.explainMissing(ctx, req, explainDrop(t.Name, err))
+				}
+				return out, nil
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, out, nil
+		}
 		out, err := fn(ctx, req, in)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, s.explainMissing(ctx, req, explainDrop(t.Name, err))
+		}
+		if data, err := json.Marshal(out); err == nil && len(data) > maxToolResult {
+			return nil, nil, fmt.Errorf("the result is %.1f MB of JSON, over the %d MB a tool result may be (a client drops the whole connection on a frame much larger, and the JSON is sent twice: as text and as structured content). Ask for less: a slice, fewer props, the packed mesh tools, or write it to a file with blender_execute_python and read that",
+				float64(len(data))/(1<<20), maxToolResult>>20)
 		}
 		return nil, out, nil
 	})
+}
+
+// maxToolResult bounds a tool's JSON. The Go SDK's client refuses inbound
+// frames over 16 MB and closes the session: a 65 MB execute_python result
+// did that, ending every later call too, instead of failing the one.
+const maxToolResult = 4 << 20
+
+// explainDrop turns a connection that died under a call into advice. Bare,
+// it read "blender connection closed: EOF", which in the T-pose build hid
+// that join_objects had crashed the whole app and lost unsaved work.
+func explainDrop(tool string, err error) error {
+	if !errors.Is(err, bridge.ErrClosed) {
+		return err
+	}
+	return fmt.Errorf("%s: the connection to Blender dropped while this call was running, so Blender may have crashed (%w). "+
+		"Unsaved work in that Blender is lost unless File > Recover > Last Session or Auto Save has it. "+
+		"Live mode: reopen Blender and reconnect; headless: the next call starts a fresh, empty Blender. "+
+		"If this call is what crashed it, change the arguments before retrying", tool, err)
 }
 
 var (
@@ -59,19 +95,43 @@ var Groups = []struct {
 }{
 	{"scene", (*Server).registerScene, false},
 	{"objects", (*Server).registerObjects, false},
-	{"mesh", (*Server).registerMesh, false},
+	{"mesh", func(s *Server) {
+		s.registerMesh()
+		s.registerLoft()
+		s.registerHair()
+		s.registerSoftDeform()
+		s.registerShapeKey()
+	}, false},
 	{"modifiers", (*Server).registerModifiers, false},
 	{"materials", (*Server).registerMaterials, false},
 	{"nodes", (*Server).registerNodes, false},
-	{"camera", func(s *Server) { s.registerCameraLight(); s.registerCameraExtras() }, false},
+	{"camera", func(s *Server) { s.registerCameraLight(); s.registerCameraExtras(); s.registerLightProbe() }, false},
 	{"animation", (*Server).registerAnimation, false},
 	{"io", (*Server).registerIO, false},
-	{"capture", func(s *Server) { s.registerCapture(); s.registerSheet() }, false},
+	{"capture", func(s *Server) { s.registerCapture(); s.registerSheet(); s.registerRenderAnimation() }, false},
 	{"physics", (*Server).registerPhysics, false},
 	{"shapes", (*Server).registerShapes, false},
 	{"checks", (*Server).registerChecks, false},
-	{"rigging", func(s *Server) { s.registerRigging(); s.registerSkinning() }, false},
-	{"generic", (*Server).registerGeneric, false},
+	{"rigging", func(s *Server) {
+		s.registerRigging()
+		s.registerSkinning()
+		s.registerUnrig()
+		s.registerHairRig()
+		s.registerFitColliders()
+		s.registerPaintRegion()
+	}, false},
+	// Matching a model to reference images, as the T-pose build needed.
+	{"reference", func(s *Server) {
+		s.registerCompare()
+		s.registerProject()
+		s.registerBake()
+		s.registerReference()
+		s.registerInflate()
+		s.registerMeasure()
+		s.registerProjectionFit()
+		s.registerIntersections()
+	}, false},
+	{"generic", func(s *Server) { s.registerGeneric(); s.registerDocs() }, false},
 	{"assets", (*Server).registerAssets, true},
 }
 
@@ -85,6 +145,9 @@ func (s *Server) register() {
 			g.register(s)
 		}
 	}
+	// Whatever groups are on: it only runs the tools that are.
+	s.registerBatch()
+	s.registerJobs()
 }
 
 // ---------------------------------------------------------------------------
@@ -122,6 +185,7 @@ type renderSettingsIn struct {
 	FPS                  int    `json:"fps,omitempty"`
 	Samples              int    `json:"samples,omitempty" jsonschema:"render samples for the engine in use (Cycles samples or EEVEE TAA samples)"`
 	FilmTransparent      *bool  `json:"film_transparent,omitempty" jsonschema:"render the background transparent"`
+	Device               string `json:"device,omitempty" jsonschema:"CPU or GPU: the device Cycles renders on (the scene's setting; GPU needs a GPU ticked in Preferences > System, which this does not change)"`
 }
 
 const scenePath = "bpy.context.scene"
@@ -145,6 +209,21 @@ func (s *Server) registerScene() {
 		var out map[string]any
 		err := s.call(ctx, req, "status", nil, &out)
 		return out, err
+	})
+
+	// The original server's health check, kept so its prompts and scripts
+	// work. Like it, this never fails: no Blender is {"connected": false}.
+	add(s, &mcp.Tool{
+		Name:        "blender_check_connection",
+		Description: "Whether Blender is reachable: blender_status plus connected; connected false with the reason instead of an error.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, req *mcp.CallToolRequest, _ empty) (any, error) {
+		var out map[string]any
+		if err := s.call(ctx, req, "status", nil, &out); err != nil {
+			return map[string]any{"connected": false, "reason": err.Error()}, nil
+		}
+		out["connected"] = true
+		return out, nil
 	})
 
 	add(s, &mcp.Tool{
@@ -275,11 +354,28 @@ func (s *Server) registerScene() {
 
 	add(s, &mcp.Tool{
 		Name:        "blender_set_render_settings",
-		Description: "Render engine, resolution, frame rate, samples and transparent background.",
+		Description: "Render engine, Cycles device (CPU/GPU), resolution, frame rate, samples and transparent background. The result's cycles_device says which device Cycles will actually render on.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in renderSettingsIn) (any, error) {
+		// The original's bounds (fps 1-240, resolution 1 or more). Here a
+		// negative value was silently skipped and fps 1000 accepted.
+		switch {
+		case in.FPS < 0 || in.FPS > 240:
+			return nil, fmt.Errorf("fps is %d; it must be between 1 and 240", in.FPS)
+		case in.ResolutionX < 0 || in.ResolutionY < 0:
+			return nil, fmt.Errorf("resolution must be 1 pixel or more, got %dx%d", in.ResolutionX, in.ResolutionY)
+		case in.ResolutionPercentage < 0:
+			return nil, fmt.Errorf("resolution_percentage must be 1 or more, got %d", in.ResolutionPercentage)
+		}
 		vals := map[string]any{}
 		if in.Engine != "" {
 			vals["render.engine"] = strings.ToUpper(in.Engine)
+		}
+		if in.Device != "" {
+			d := strings.ToUpper(strings.TrimSpace(in.Device))
+			if d != "CPU" && d != "GPU" {
+				return nil, fmt.Errorf("device %q: want CPU or GPU", in.Device)
+			}
+			vals["cycles.device"] = d
 		}
 		if in.ResolutionX > 0 {
 			vals["render.resolution_x"] = in.ResolutionX
@@ -305,26 +401,28 @@ func (s *Server) registerScene() {
 			"film_transparent":      "render.film_transparent",
 		})
 		res, err := s.batch(ctx, req, "render settings", bridge.Set(scenePath, vals), summary)
-		if err != nil || in.Samples <= 0 {
-			if err != nil {
-				return nil, err
-			}
-			return json.RawMessage(res[1]), nil
+		if err != nil {
+			return nil, err
 		}
-		// Samples live on the engine's own settings, so which property
-		// depends on the engine this call may just have set.
 		got, err := decode[map[string]any](res[1])
 		if err != nil {
 			return nil, err
 		}
-		prop := "eevee.taa_render_samples"
-		if got["engine"] == "CYCLES" {
-			prop = "cycles.samples"
+		if in.Samples > 0 {
+			// Samples live on the engine's own settings, so which property
+			// depends on the engine this call may just have set.
+			prop := "eevee.taa_render_samples"
+			if got["engine"] == "CYCLES" {
+				prop = "cycles.samples"
+			}
+			if _, err := s.batch(ctx, req, "render samples", bridge.Set(scenePath, map[string]any{prop: in.Samples})); err != nil {
+				return nil, err
+			}
+			got["samples"] = in.Samples
 		}
-		if _, err := s.batch(ctx, req, "render samples", bridge.Set(scenePath, map[string]any{prop: in.Samples})); err != nil {
-			return nil, err
+		if d, err := s.cyclesDevice(ctx, req); err == nil {
+			got["cycles_device"] = d
 		}
-		got["samples"] = in.Samples
 		return got, nil
 	})
 }
@@ -335,9 +433,28 @@ func (s *Server) registerScene() {
 
 type renderIn struct {
 	Camera               string `json:"camera,omitempty" jsonschema:"camera object to render from; default the scene camera"`
-	Engine               string `json:"engine,omitempty" jsonschema:"BLENDER_EEVEE, CYCLES or BLENDER_WORKBENCH; default the scene's"`
-	ResolutionPercentage int    `json:"resolution_percentage,omitempty" jsonschema:"percentage of the scene resolution, 1-100; lower is faster"`
+	Engine               string `json:"engine,omitempty" jsonschema:"CYCLES, EEVEE or WORKBENCH (Blender's BLENDER_EEVEE / BLENDER_WORKBENCH also work); default the scene's"`
+	ResolutionPercentage int    `json:"resolution_percentage,omitempty" jsonschema:"percentage of the resolution, 1-100; lower is faster"`
+	ResolutionX          int    `json:"resolution_x,omitempty" jsonschema:"width in pixels for this render only (the scene's is put back afterwards)"`
+	ResolutionY          int    `json:"resolution_y,omitempty" jsonschema:"height in pixels for this render only"`
 	Path                 string `json:"path,omitempty" jsonschema:"also keep the full-size PNG at this path"`
+}
+
+// renderEngines maps the names people use to Blender's identifiers. Blender
+// itself only knows BLENDER_EEVEE, and "EEVEE" failed with a raw TypeError.
+var renderEngines = map[string]string{
+	"CYCLES": "CYCLES", "EEVEE": "BLENDER_EEVEE", "BLENDER_EEVEE": "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT": "BLENDER_EEVEE",
+	"WORKBENCH": "BLENDER_WORKBENCH", "BLENDER_WORKBENCH": "BLENDER_WORKBENCH",
+}
+
+func renderEngine(name string) (string, error) {
+	if name == "" {
+		return "", nil
+	}
+	if e, ok := renderEngines[strings.ToUpper(strings.TrimSpace(name))]; ok {
+		return e, nil
+	}
+	return "", fmt.Errorf("engine %q: want CYCLES, EEVEE or WORKBENCH", name)
 }
 
 type viewportIn struct {
@@ -355,11 +472,25 @@ func (s *Server) registerCapture() {
 		Description: "Render the scene through a camera and return the image (at most 2000 px a side). Long renders report progress rather than timing out.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in renderIn) (*mcp.CallToolResult, any, error) {
 		in.Path = absPath(in.Path)
+		eng, err := renderEngine(in.Engine)
+		if err != nil {
+			return nil, nil, err
+		}
+		in.Engine = eng
+		restore, err := s.overrideResolution(ctx, req, in.ResolutionX, in.ResolutionY)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer restore()
+		caption := "render"
+		if d := s.engineDevice(ctx, req, in.Engine); d != "" {
+			caption = "render, Cycles on " + d
+		}
 		var out captureOut
 		if err := s.call(ctx, req, "render", in, &out); err != nil {
 			return nil, nil, err
 		}
-		res, err := imageResult(out.Path, in.Path != "", "render")
+		res, err := imageResult(out.Path, in.Path != "", caption)
 		return res, nil, err
 	})
 
@@ -491,6 +622,15 @@ func (s *Server) call2(ctx context.Context, req *mcp.CallToolRequest, undo strin
 	return out, err
 }
 
+// batchWrites is batch for steps that only write (set, keyframe_insert,
+// ...) and read nothing derived: Blender skips its depsgraph update
+// between the steps, which on a big scene cost far more than the steps.
+func (s *Server) batchWrites(ctx context.Context, req *mcp.CallToolRequest, undo string, steps ...bridge.Step) ([]json.RawMessage, error) {
+	var out []json.RawMessage
+	err := s.call(ctx, req, "batch", map[string]any{"steps": steps, "undo": undo, "update": false}, &out)
+	return out, err
+}
+
 // selection is an operator context override acting on active (and, if
 // given, the selected objects; else just active).
 func selection(active string, selected []string) map[string]any {
@@ -502,6 +642,10 @@ func selection(active string, selected []string) map[string]any {
 		selected = []string{active}
 	}
 	if len(selected) > 0 {
+		// Repeats must go: an object listed twice in selected_objects made
+		// object.join crash Blender outright (join with `into` also in
+		// `objects`, found in the T-pose build).
+		selected = dedupe(selected)
 		refs := make([]any, len(selected))
 		for i, n := range selected {
 			refs[i] = bridge.Ref(bridge.Obj(n))
@@ -510,6 +654,19 @@ func selection(active string, selected []string) map[string]any {
 		ctx["selected_editable_objects"] = refs
 	}
 	return ctx
+}
+
+// dedupe drops repeated names, keeping the first of each in order.
+func dedupe(names []string) []string {
+	seen := make(map[string]bool, len(names))
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func orEmpty(m map[string]any) map[string]any {

@@ -106,6 +106,12 @@ func (m *Manager) Conn(ctx context.Context) (*Conn, error) {
 		if errors.Is(err, ErrUnauthorised) {
 			return nil, fmt.Errorf("the Blender on 127.0.0.1:%d refused this server's token (%s): %w", m.cfg.Port, TokenPath(), err)
 		}
+		// Likewise a stale add-on after an upgrade: it is the user's Blender,
+		// just not reinstalled yet.
+		var pe *ProtocolError
+		if errors.As(err, &pe) {
+			return nil, fmt.Errorf("the Blender on 127.0.0.1:%d: %w", m.cfg.Port, err)
+		}
 		if m.cfg.Mode == ModeLive {
 			return nil, fmt.Errorf("no Blender add-on on 127.0.0.1:%d (%v): open Blender with the Blender MCP add-on enabled (`blender-mcp install`)", m.cfg.Port, err)
 		}

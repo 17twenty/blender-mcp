@@ -86,7 +86,11 @@ func TestProtocolMatchesShim(t *testing.T) {
 	}
 }
 
-const goodHello = `{"type":"hello","protocol":5,"blender":"5.2.2","background":true,"auth":"token"}`
+var goodHello = hello(Protocol, true)
+
+func hello(protocol int, background bool) string {
+	return fmt.Sprintf(`{"type":"hello","protocol":%d,"blender":"5.2.2","background":%t,"auth":"token"}`, protocol, background)
+}
 
 func TestDialHello(t *testing.T) {
 	for _, tc := range []struct {
@@ -94,8 +98,8 @@ func TestDialHello(t *testing.T) {
 	}{
 		{"add-on", goodHello, testToken, ""},
 		{"not the add-on", `SSH-2.0-OpenSSH`, testToken, "not a blender-mcp add-on"},
-		{"older add-on", `{"type":"hello","protocol":4}`, testToken, "rerun `blender-mcp install`, then restart Blender"},
-		{"newer add-on", `{"type":"hello","protocol":6}`, testToken, "rerun `blender-mcp install`"},
+		{"add-on without reload", `{"type":"hello","protocol":5}`, testToken, "rerun `blender-mcp install`, then restart Blender"},
+		{"add-on with reload", hello(Protocol+1, false), testToken, "rerun `blender-mcp install`, then run `blender-mcp reload`"},
 		{"wrong token", goodHello, "nope", "unauthorised"},
 		{"no token", goodHello, "", "unauthorised"},
 	} {
@@ -135,6 +139,9 @@ func TestCall(t *testing.T) {
 				w(fmt.Sprintf(`{"id":%d,"type":"progress","progress":%d,"total":3,"message":"step"}`, id, i))
 			}
 			w(fmt.Sprintf(`{"id":%d,"type":"result","ok":true,"result":"done"}`, id))
+		case "nan":
+			// What Python's json.dumps writes for float("nan"): not JSON.
+			w(fmt.Sprintf(`{"id": %d, "type": "result", "ok": true, "result": NaN}`, id))
 		case "never":
 		}
 	})
@@ -154,6 +161,8 @@ func TestCall(t *testing.T) {
 		{command: "ok", want: `{"n":1}`},
 		{command: "raises", wantErr: "ValueError: nope"},
 		{command: "progress", want: `"done"`, wantProgress: 3},
+		// Skipped as unreadable before, so the call waited out its deadline.
+		{command: "nan", timeout: 2 * time.Second, wantErr: "not valid JSON"},
 		{command: "never", timeout: 50 * time.Millisecond, wantErr: context.DeadlineExceeded.Error()},
 	} {
 		t.Run(tc.command, func(t *testing.T) {

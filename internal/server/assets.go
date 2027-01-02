@@ -23,7 +23,9 @@ type phSearchIn struct {
 type phImportIn struct {
 	ID         string  `json:"id" jsonschema:"asset id from blender_polyhaven_search"`
 	Resolution string  `json:"resolution,omitempty" jsonschema:"1k, 2k (default) or 4k"`
-	ApplyTo    string  `json:"apply_to,omitempty" jsonschema:"textures: also assign the material to this object"`
+	ApplyTo    string  `json:"apply_to,omitempty" jsonschema:"textures: also put the material on this object (its other material slots are kept; it is UV-unwrapped if it has no UVs)"`
+	Slot       int     `json:"slot,omitempty" jsonschema:"textures: the material slot apply_to replaces (default 0)"`
+	TargetSize float64 `json:"target_size,omitempty" jsonschema:"models: scale the import so its largest dimension is this many metres"`
 	Strength   float64 `json:"strength,omitempty" jsonschema:"HDRIs: world strength (default 1)"`
 }
 
@@ -41,7 +43,13 @@ func (s *Server) registerAssets() {
 	var client *polyhaven.Client
 	var cerr error
 	ph := func() (*polyhaven.Client, error) {
-		once.Do(func() { client, cerr = polyhaven.New(s.version) })
+		once.Do(func() {
+			if s.opts.PolyHaven != nil {
+				client = s.opts.PolyHaven
+				return
+			}
+			client, cerr = polyhaven.New(s.version)
+		})
 		return client, cerr
 	}
 
@@ -151,14 +159,15 @@ func (s *Server) registerAssets() {
 			}
 			out["material"], out["maps"] = mat, used
 			if in.ApplyTo != "" {
-				o := bridge.Obj(in.ApplyTo)
-				if _, err := s.batch(ctx, req, "assign material",
-					bridge.Call(o+".data.materials.clear"),
-					bridge.Call(o+".data.materials.append", bridge.Ref(matPath(mat)))); err != nil {
+				// One slot, not all: clearing every slot (as ahujasid's
+				// set_texture also does) wiped the object's other materials.
+				if err := s.putInSlot(ctx, req, in.ApplyTo, in.Slot, mat); err != nil {
 					return nil, err
 				}
-				out["applied_to"] = in.ApplyTo
-				out["note"] = "replaced its materials; the maps need UVs to land (blender_uv_unwrap if it has none)"
+				if _, err := s.ensureUVs(ctx, req, []string{in.ApplyTo}); err != nil {
+					return nil, err
+				}
+				out["applied_to"], out["slot"] = in.ApplyTo, in.Slot
 			}
 		case polyhaven.Model:
 			f, got, err := files.Pick("gltf", res, "gltf")
@@ -183,6 +192,13 @@ func (s *Server) registerAssets() {
 				}
 			}
 			out["resolution"], out["objects"] = got, added
+			if in.TargetSize != 0 {
+				size, err := s.scaleTo(ctx, req, added, in.TargetSize)
+				if err != nil {
+					return nil, err
+				}
+				out["size"] = size
+			}
 		}
 		return out, nil
 	})

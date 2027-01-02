@@ -22,7 +22,7 @@ that stays open for many requests.
   result    {"id": 1, "type": "result", "ok": true, "result": ...}
             {"id": 1, "type": "result", "ok": false, "error": "...", "traceback": "..."}
 
-Commands: ping, status, batch, render, screenshot. A batch runs its steps in
+Commands: ping, status, batch, render, screenshot, reload. A batch runs its steps in
 one main-thread hop; each step is one of
 
   {"get": PATH, "props": [PROP, ...]}       props omitted: the value itself
@@ -31,6 +31,7 @@ one main-thread hop; each step is one of
   {"call": PATH, "args": [...], "kwargs": {...}}
   {"op": "mesh.primitive_cube_add", "kwargs": {...}, "context": {...}, "mode": "EDIT"}
   {"exec": CODE}
+  {"dir": PATH}                             public names on the object, sorted
 
 PATH is a bpy expression (`bpy.data.objects["Cube"].modifiers`), or `$N` for
 step N's result, optionally followed by more (`$0.data.vertices`). PROP is an
@@ -60,6 +61,7 @@ import contextlib
 import hmac
 import io
 import json
+import linecache
 import os
 import queue
 import re
@@ -73,7 +75,7 @@ import traceback
 import bpy
 import mathutils
 
-PROTOCOL = 5
+PROTOCOL = 9
 DEFAULT_PORT = 9878
 READY_PREFIX = "BLENDER_MCP_READY"
 
@@ -118,7 +120,21 @@ class Client:
         self.authed = False
 
     def send(self, msg):
-        data = (json.dumps(msg, default=_jsonable) + "\n").encode("utf-8")
+        data = _dumps(msg)
+        if len(data) > _MAX_REPLY and msg.get("type") == "result" and msg.get("ok"):
+            data = _dumps(
+                {
+                    "id": msg.get("id"),
+                    "type": "result",
+                    "ok": False,
+                    "error": (
+                        f"the reply is {len(data) // (1024 * 1024)} MB of JSON, over the "
+                        f"{_MAX_REPLY // (1024 * 1024)} MB limit: ask for less (a slice, fewer props), "
+                        "use the packed array/nested reads for mesh data, or write it to a file"
+                    ),
+                }
+            )
+        data = (data + "\n").encode("utf-8")
         with self.lock:
             if not self.alive:
                 return
@@ -154,6 +170,8 @@ class Client:
             pass
         finally:
             self.alive = False
+            with self.server.clients_lock:
+                self.server.clients.discard(self)
             with contextlib.suppress(OSError):
                 self.conn.close()
 
@@ -227,6 +245,8 @@ class Server:
         self.sock.listen(16)
         self.port = self.sock.getsockname()[1]
         self.running = True
+        self.clients = set()
+        self.clients_lock = threading.Lock()
         threading.Thread(target=self._accept, daemon=True, name="blender-mcp-accept").start()
 
     def _accept(self):
@@ -236,12 +256,23 @@ class Server:
             except OSError:
                 break
             client = Client(self, conn)
+            with self.clients_lock:
+                self.clients.add(client)
             threading.Thread(target=client.serve, daemon=True, name="blender-mcp-client").start()
 
     def stop(self):
+        """Stop listening and drop every client. A client left connected to
+        a stopped server queues work nobody pumps, so after a reload the Go
+        side would hang instead of reconnecting to the new add-on."""
         self.running = False
         with contextlib.suppress(OSError):
             self.sock.close()
+        with self.clients_lock:
+            clients, self.clients = self.clients, set()
+        for c in clients:
+            c.alive = False
+            with contextlib.suppress(OSError):
+                c.conn.shutdown(socket.SHUT_RDWR)
 
     def run_one(self, item):
         """Run one queued request. Main thread only."""
@@ -268,8 +299,10 @@ class Server:
                     "id": req_id,
                     "type": "result",
                     "ok": False,
-                    "error": f"{type(e).__name__}: {e}",
-                    "traceback": traceback.format_exc(),
+                    # A StepError already says what failed; its class name
+                    # only added noise ahead of an agent's own traceback.
+                    "error": str(e) if isinstance(e, StepError) else f"{type(e).__name__}: {e}",
+                    "traceback": "" if getattr(e, "quiet", False) else traceback.format_exc(),
                 }
             )
 
@@ -288,10 +321,45 @@ class Server:
 # Values in and out
 # ---------------------------------------------------------------------------
 
-_LIST_CAP = 2000  # longest collection returned in full; more is summarised
+# No list is cut short. A cap of 2000 used to end a list with
+# {"$truncated": n}, which no Go tool checked: a 2,450-vertex mesh lost its
+# weights, and list_objects in a large scene missed objects. A reply that
+# is too big to be useful fails instead, saying how to ask for less.
+_MAX_REPLY = 64 * 1024 * 1024
 # $N anywhere in a path is step N's result. The Go side writes a "$" inside
 # a string literal as \u0024, so a name like "Price$1" is never mistaken.
 _STEP_REF = re.compile(r"\$(\d+)")
+
+
+class _Converted:
+    """A value already in JSON form, which _to_json passes through: exec
+    converts its result with no depth limit, and the batch must not cut it
+    again at its own depth."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+
+def _finite(v):
+    """v with NaN and infinities as strings. json.dumps writes them as bare
+    NaN/Infinity, which is not JSON: Go dropped the whole reply and the call
+    hung (`_result = float("nan")` never returned)."""
+    if isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))):
+        return str(v)
+    if isinstance(v, dict):
+        return {k: _finite(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_finite(x) for x in v]
+    return v
+
+
+def _dumps(msg):
+    try:
+        return json.dumps(msg, default=_jsonable, allow_nan=False)
+    except ValueError:
+        return json.dumps(_finite(json.loads(json.dumps(msg, default=_jsonable))), allow_nan=False)
 
 
 def _jsonable(v):
@@ -304,7 +372,11 @@ def _to_json(v, depth=2):
     repr is a bpy expression that evaluates back to the same struct."""
     if v is None or isinstance(v, (bool, int, str)):
         return v
+    if isinstance(v, _Converted):
+        return v.value
     if isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            return str(v)
         return round(v, 6)
     if isinstance(v, mathutils.Matrix):
         return [[round(x, 6) for x in row] for row in v]
@@ -328,11 +400,7 @@ def _to_json(v, depth=2):
     if hasattr(v, "__len__") and hasattr(v, "__getitem__"):
         if depth <= 0:
             return {"$len": len(v)}
-        n = len(v)
-        out = [_to_json(v[i], depth - 1) for i in range(min(n, _LIST_CAP))]
-        if n > _LIST_CAP:
-            out.append({"$truncated": n - _LIST_CAP})
-        return out
+        return [_to_json(v[i], depth - 1) for i in range(len(v))]
     return str(v)
 
 
@@ -432,6 +500,37 @@ def cmd_status(params, job):
     }
 
 
+@command("reload")
+def cmd_reload(params, job):
+    """Reload this add-on from disk, so a newer `blender-mcp install` takes
+    effect without restarting Blender (and losing the session). The reload
+    runs from a timer, after this reply has gone out: unloading the module
+    in the middle of its own command would drop the reply."""
+    if bpy.app.background:
+        raise RuntimeError("a headless Blender runs the add-on embedded in blender-mcp; there is nothing to reload")
+    bpy.app.timers.register(reload_addon, first_interval=0.2)
+    return {"scheduled": True, "protocol": PROTOCOL}
+
+
+def reload_addon():
+    """Disable, forget and re-enable this add-on, reading the file again.
+
+    Dropping it from sys.modules is the step that matters: addon_utils.enable
+    on a module still in sys.modules reuses the old code, which is why
+    toggling the checkbox in Preferences does not pick up a reinstall."""
+    import addon_utils
+
+    name = __name__
+    addon_utils.disable(name, default_set=False)
+    sys.modules.pop(name, None)
+    mod = addon_utils.enable(name, default_set=False, persistent=True, handle_error=None)
+    if mod is None:
+        print(f"[blender-mcp] reload failed: {name} did not re-enable; restart Blender")
+    else:
+        print(f"[blender-mcp] reloaded add-on, protocol {mod.PROTOCOL}")
+    return None
+
+
 def _view3d():
     """The largest 3D viewport as (window, area, region), or None."""
     if bpy.app.background:
@@ -446,6 +545,35 @@ def _view3d():
     window, area = best
     region = next((r for r in area.regions if r.type == "WINDOW"), None)
     return window, area, region
+
+
+def _how_to_show(obj):
+    """The call that makes obj visible. "Unhide it with
+    blender_set_visibility" was wrong when a collection hid it: the object
+    was not hidden itself, so that call changed nothing."""
+    if obj.hide_get() or obj.hide_viewport:
+        return f'Unhide it first: blender_set_visibility {{"name": {json.dumps(obj.name)}, "hidden": false, "hide_viewport": false}}'
+    mine = set(obj.users_collection)
+    fixes = []
+
+    def walk(lc, path, blocked):
+        for child in lc.children:
+            p = f"{path}.children[{json.dumps(child.name)}]"
+            fix = blocked
+            if not fix and child.exclude:
+                fix = f'blender_set {{"path": {json.dumps(p)}, "values": {{"exclude": false}}}}'
+            elif not fix and child.hide_viewport:
+                fix = f'blender_set {{"path": {json.dumps(p)}, "values": {{"hide_viewport": false}}}}'
+            elif not fix and child.collection.hide_viewport:
+                fix = f'blender_set {{"path": {json.dumps(p + ".collection")}, "values": {{"hide_viewport": false}}}}'
+            if child.collection in mine and fix and fix not in fixes:
+                fixes.append(fix)
+            walk(child, p, fix)
+
+    walk(bpy.context.view_layer.layer_collection, "bpy.context.view_layer.layer_collection", None)
+    if fixes:
+        return "A collection it is in hides it. To show it: " + ", or ".join(fixes)
+    return "Neither it nor its collections say why; check local view and the viewport's filters"
 
 
 def _run_op(step, results):
@@ -466,17 +594,27 @@ def _run_op(step, results):
         # A hidden object cannot enter edit mode, so its operators would act
         # on whatever selection the mesh last had: a "delete selected" after
         # a select that silently did nothing deletes the wrong geometry.
-        raise RuntimeError(
-            f"{active.name!r} is hidden (or in an excluded collection); "
-            f"bpy.ops.{step['op']} needs it visible. Unhide it with blender_set_visibility first"
-        )
+        raise RuntimeError(f"{active.name!r} is hidden, and bpy.ops.{step['op']} needs it visible. {_how_to_show(active)}")
     # No override when there is nothing to override: loading a file inside
     # temp_override frees the window and screen it points at, and every
     # later op then sees a context with no edit_object.
     scope = bpy.context.temp_override(**override) if override else contextlib.nullcontext()
     with scope:
         previous = bpy.context.mode
+        reselected = []
         if mode and not previous.startswith(mode):
+            # mode_set takes every *selected* mesh into edit mode with the
+            # active one, from the view layer's own flags, not the override:
+            # edit_mesh "Target" with the user's Cube still selected deleted
+            # the Cube's faces too. So the view layer selects exactly the
+            # step's objects while in the mode, then gets the user's back.
+            keep = override.get("selected_objects") or ([active] if active is not None else None)
+            if keep is not None:
+                keep = {o.name for o in keep}
+                for o in bpy.context.view_layer.objects:
+                    if o.select_get() != (o.name in keep):
+                        reselected.append((o, o.select_get()))
+                        o.select_set(o.name in keep)
             bpy.ops.object.mode_set(mode=mode)
         try:
             result = op(**kwargs)
@@ -493,17 +631,53 @@ def _run_op(step, results):
             if mode and bpy.context.mode != previous:
                 # context.mode says EDIT_MESH where mode_set wants EDIT.
                 bpy.ops.object.mode_set(mode="EDIT" if previous.startswith("EDIT") else previous)
+            for o, was in reselected:
+                with contextlib.suppress(ReferenceError):  # the op may have deleted it
+                    o.select_set(was)
     if "CANCELLED" in result:
         raise RuntimeError(f"bpy.ops.{step['op']} was cancelled (wrong context, or nothing to act on)")
     return {"result": sorted(result), "active_object": _to_json(bpy.context.view_layer.objects.active, 0)}
 
 
+class ExecError(Exception):
+    """Agent code that raised. Its message is the whole report (traceback of
+    the agent's own lines, then what it printed first), so the batch passes
+    it on as it is."""
+
+
+# Deep enough for any structure an agent builds by hand; the batch's own
+# depth (3) cut a list of lists of lists to {"$len": n}.
+_EXEC_DEPTH = 64
+
+
 def _exec(code, results):
     namespace = {"bpy": bpy, "mathutils": mathutils, "_r": results, "__name__": "__blender_mcp__"}
+    # Registered so a traceback quotes the agent's lines, not just numbers.
+    linecache.cache["<blender-mcp>"] = (len(code), None, code.splitlines(True), "<blender-mcp>")
     out = io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-        exec(compile(code, "<blender-mcp>", "exec"), namespace)  # noqa: S102
-    return {"stdout": out.getvalue(), "result": namespace.get("_result")}
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            exec(compile(code, "<blender-mcp>", "exec"), namespace)  # noqa: S102
+    except SystemExit as e:
+        # Not an Exception, so it went past every handler and ended
+        # Blender's main loop: a stray exit() in agent code quit the app.
+        printed = out.getvalue()
+        raise ExecError(
+            f"the code called exit({e.code!r}); it was stopped there and Blender keeps running"
+            + ("\n\nprinted before the exit:\n" + printed.rstrip() if printed else "")
+        ) from None
+    except Exception as e:  # noqa: BLE001 - reported to the agent in full
+        te = traceback.TracebackException.from_exception(e)
+        # Drop this function's frame: the agent's code starts below it.
+        te.stack = traceback.StackSummary.from_list([f for f in te.stack if f.filename != __file__])
+        report = "".join(te.format()).rstrip()
+        printed = out.getvalue()
+        if printed:
+            # Lost before: an exception threw away everything printed, which
+            # is often what explains it.
+            report += "\n\nprinted before the error:\n" + printed.rstrip()
+        raise ExecError(report) from None
+    return {"stdout": out.getvalue(), "result": _Converted(_to_json(namespace.get("_result"), _EXEC_DEPTH))}
 
 
 def _props(step):
@@ -539,6 +713,10 @@ def _run_step(step, results):
         return _nested(step, results)
     if "exec" in step:
         return _exec(step["exec"], results)
+    if "dir" in step:
+        # Public names on an object, for API lookup: bpy.types and each
+        # bpy.ops module are not collections, and paths have no builtins.
+        return sorted(n for n in dir(_resolve(step["dir"], results)) if not n.startswith("_"))
     raise ValueError(f"unknown step {sorted(step)}")
 
 
@@ -590,7 +768,9 @@ def _nested(step, results):
 
 
 class StepError(Exception):
-    pass
+    # quiet: the message already holds the traceback that matters (the
+    # agent's own code), and the shim's frames would only bury it.
+    quiet = False
 
 
 @command("batch")
@@ -605,9 +785,13 @@ def cmd_batch(params, job):
     # reads it after a step that moved something sees the old value: a
     # re-parent "kept" a pre-move matrix and snapped the object back.
     stale = True
+    # "update": false is for batches of pure writes (keyframe inserts, say)
+    # that read nothing derived: the update per step re-evaluated the whole
+    # scene (a skinned mesh) after every key, the bulk of a spring bake.
+    update = params.get("update", True)
     for i, step in enumerate(params.get("steps") or []):
         try:
-            if stale:
+            if stale and (update or i == 0):
                 bpy.context.view_layer.update()
             r = _run_step(step, results)
             results.append(r)
@@ -615,9 +799,13 @@ def cmd_batch(params, job):
             # one returned (leaving edit mode frees every EditBone), and
             # reading a freed struct returns garbage or crashes Blender.
             out.append(_to_json(r, depth))
-            stale = not ("get" in step or "list" in step or "array" in step or "nested" in step)
+            stale = not ("get" in step or "list" in step or "array" in step or "nested" in step or "dir" in step)
         except Exception as e:
-            kind = next((k for k in ("get", "list", "set", "call", "op", "array", "nested", "exec") if k in step), "?")
+            if isinstance(e, ExecError):
+                err = StepError(f"the Python code raised:\n{e}")
+                err.quiet = True
+                raise err from None
+            kind = next((k for k in ("get", "list", "set", "call", "op", "array", "nested", "exec", "dir") if k in step), "?")
             what = "code" if kind == "exec" else step.get(kind)
             raise StepError(f"step {i} ({kind} {what}): {type(e).__name__}: {e}") from e
     if params.get("undo") and not bpy.app.background:
@@ -797,11 +985,15 @@ def unregister():
 # ---------------------------------------------------------------------------
 
 
-def _watch_stdin():
+def _watch_stdin(fd):
     """Exit when the Go process that launched us goes away, even if it was
-    killed without a chance to stop us: its end of our stdin closes."""
+    killed without a chance to stop us: its end of our stdin closes.
+
+    fd is a duplicate of stdin read raw. Reading sys.stdin.buffer held its
+    lock for good, so agent code calling exit() (which closes sys.stdin
+    first) waited on that lock forever and the call hung."""
     with contextlib.suppress(Exception):
-        while sys.stdin.buffer.read(4096):
+        while os.read(fd, 4096):
             pass
     os._exit(0)
 
@@ -810,7 +1002,7 @@ def run_headless():
     # The launching Go process picks the token and passes it here; it never
     # touches disk, so each headless Blender has its own.
     server = Server(int(os.environ.get("BLENDER_MCP_PORT", "0")), os.environ.get("BLENDER_MCP_TOKEN", ""))
-    threading.Thread(target=_watch_stdin, daemon=True, name="blender-mcp-stdin").start()
+    threading.Thread(target=_watch_stdin, args=(os.dup(sys.stdin.fileno()),), daemon=True, name="blender-mcp-stdin").start()
     print(f"{READY_PREFIX} port={server.port}", flush=True)
     while True:
         try:

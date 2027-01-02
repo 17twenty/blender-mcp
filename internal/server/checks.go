@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -325,9 +326,10 @@ func (s *Server) collectionBlock(ctx context.Context, req *mcp.CallToolRequest, 
 		path                 string
 		excluded, hidden     bool
 		excludedBy, hiddenBy string
+		fix                  string
 	}
 	level := []node{{path: "bpy.context.view_layer.layer_collection"}}
-	var excluded, hidden []string // "collection (because of ancestor)" descriptions
+	var excluded, hidden, fixes []string // "collection (because of ancestor)" descriptions; the calls that clear them
 	for depth := 0; len(level) > 0 && depth < 16; depth++ {
 		var next []node
 		for _, n := range level {
@@ -347,19 +349,32 @@ func (s *Server) collectionBlock(ctx context.Context, req *mcp.CallToolRequest, 
 				return err
 			}
 			for _, k := range kids {
-				c := node{path: bridge.Item(n.path+".children", k.Name), excluded: n.excluded, hidden: n.hidden, excludedBy: n.excludedBy, hiddenBy: n.hiddenBy}
+				c := node{path: bridge.Item(n.path+".children", k.Name), excluded: n.excluded, hidden: n.hidden, excludedBy: n.excludedBy, hiddenBy: n.hiddenBy, fix: n.fix}
+				// fix is the blender_set call that clears the outermost
+				// block: the message used to say only "include it", with
+				// no tool that could.
 				if k.Exclude && !c.excluded {
 					c.excluded, c.excludedBy = true, k.Name
+					c.fix = fmt.Sprintf(`blender_set {"path": %q, "values": {"exclude": false}}`, c.path)
 				}
 				if (k.Hide || k.Disabled) && !c.hidden {
 					c.hidden, c.hiddenBy = true, k.Name
+					if !c.excluded {
+						if k.Hide {
+							c.fix = fmt.Sprintf(`blender_set {"path": %q, "values": {"hide_viewport": false}}`, c.path)
+						} else {
+							c.fix = fmt.Sprintf(`blender_set {"path": %q, "values": {"hide_viewport": false}}`, c.path+".collection")
+						}
+					}
 				}
 				if want[k.Name] {
 					switch {
 					case c.excluded:
 						excluded = append(excluded, describe(k.Name, c.excludedBy))
+						fixes = append(fixes, c.fix)
 					case c.hidden:
 						hidden = append(hidden, describe(k.Name, c.hiddenBy))
+						fixes = append(fixes, c.fix)
 					}
 				}
 				next = append(next, c)
@@ -367,11 +382,12 @@ func (s *Server) collectionBlock(ctx context.Context, req *mcp.CallToolRequest, 
 		}
 		level = next
 	}
+	fix := strings.Join(slices.Compact(fixes), ", then ")
 	switch {
 	case len(excluded) > 0:
-		return fmt.Errorf("%q is in %s, excluded from the view layer (the unticked checkbox in the Outliner): include it to edit the object", object, strings.Join(excluded, ", "))
+		return fmt.Errorf("%q is in %s, excluded from the view layer (the unticked checkbox in the Outliner), so it cannot be edited. To include it: %s", object, strings.Join(excluded, ", "), fix)
 	case len(hidden) > 0:
-		return fmt.Errorf("%q is in %s, hidden in the viewport (the eye or screen icon in the Outliner): show it to edit the object", object, strings.Join(hidden, ", "))
+		return fmt.Errorf("%q is in %s, hidden in the viewport (the eye or screen icon in the Outliner), so it cannot be edited. To show it: %s", object, strings.Join(hidden, ", "), fix)
 	}
 	return fmt.Errorf("%q is not visible in the view layer, and neither it nor its collections say why; check its local view or the viewport's filters", object)
 }

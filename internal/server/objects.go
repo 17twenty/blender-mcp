@@ -21,12 +21,12 @@ type objectIn struct {
 }
 
 type createObjectIn struct {
-	Type       string         `json:"type" jsonschema:"CUBE, UV_SPHERE (or SPHERE), ICO_SPHERE, CYLINDER, CONE, TORUS, PLANE, CIRCLE, GRID, MONKEY, EMPTY, TEXT or BEZIER_CURVE"`
+	Type       string         `json:"type,omitempty" jsonschema:"CUBE (default), UV_SPHERE (or SPHERE), ICO_SPHERE, CYLINDER, CONE, TORUS, PLANE, CIRCLE, GRID, MONKEY, EMPTY, TEXT or BEZIER_CURVE"`
 	Name       string         `json:"name,omitempty"`
 	Location   []float64      `json:"location,omitempty" jsonschema:"[x, y, z]"`
 	Rotation   []float64      `json:"rotation,omitempty" jsonschema:"[x, y, z] in degrees"`
 	Scale      []float64      `json:"scale,omitempty" jsonschema:"[x, y, z]"`
-	Size       float64        `json:"size,omitempty" jsonschema:"overall size: edge length for cubes, planes and grids, radius for round shapes"`
+	Size       float64        `json:"size,omitempty" jsonschema:"full edge length for CUBE, PLANE, GRID, MONKEY; RADIUS, not diameter, for SPHERE, UV_SPHERE, ICO_SPHERE, CYLINDER, CONE (base), CIRCLE, TORUS (major), EMPTY, TEXT, BEZIER_CURVE. A 1 m ball is size 0.5"`
 	Collection string         `json:"collection,omitempty" jsonschema:"put it in this collection (created if missing)"`
 	Options    map[string]any `json:"options,omitempty" jsonschema:"extra operator settings, e.g. {\"segments\": 64, \"ring_count\": 32} for a sphere, {\"vertices\": 6, \"depth\": 0.2} for a cylinder, {\"x_subdivisions\": 10} for a grid"`
 }
@@ -85,6 +85,7 @@ type renameIn struct {
 type parentIn struct {
 	Child         string `json:"child"`
 	Parent        string `json:"parent,omitempty" jsonschema:"omit to clear the parent"`
+	Bone          string `json:"bone,omitempty" jsonschema:"with an armature parent: follow this bone rigidly (eyes, teeth, props in a hand) instead of the whole armature"`
 	KeepTransform *bool  `json:"keep_transform,omitempty" jsonschema:"keep the child where it is in the world (default true)"`
 }
 
@@ -147,7 +148,9 @@ func (s *Server) registerObjects() {
 		Name:        "blender_create_object",
 		Description: "Add a primitive (cube, sphere, cylinder, cone, torus, plane, grid, monkey...), an empty, text or a curve. Returns the new object's details.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in createObjectIn) (any, error) {
-		kind := strings.ToUpper(strings.TrimSpace(in.Type))
+		// CUBE when omitted, as the original server did: its calls left type
+		// out and were refused here while type was required.
+		kind := strings.ToUpper(strings.TrimSpace(or(in.Type, "CUBE")))
 		p, ok := primitives[kind]
 		if !ok {
 			return nil, fmt.Errorf("type %q: want one of %s", in.Type, strings.Join(sortedKeys(primitives), ", "))
@@ -199,36 +202,7 @@ func (s *Server) registerObjects() {
 		if in.Name == "" || len(in.Vertices) == 0 {
 			return nil, fmt.Errorf("name and vertices are required")
 		}
-		edges, faces := in.Edges, in.Faces
-		if edges == nil {
-			edges = [][]int{}
-		}
-		if faces == nil {
-			faces = [][]int{}
-		}
-		steps := []bridge.Step{
-			bridge.Call("bpy.data.meshes.new", in.Name),
-			bridge.Call("$0.from_pydata", in.Vertices, edges, faces),
-			bridge.Call("$0.validate"),
-			bridge.Call("bpy.data.objects.new", in.Name, bridge.Ref("$0")),
-			bridge.Call("bpy.context.collection.objects.link", bridge.Ref("$3")),
-		}
-		if in.Location != nil {
-			steps = append(steps, bridge.Set("$3", map[string]any{"location": in.Location}))
-		}
-		if in.Smooth {
-			steps = append(steps, bridge.Call("$0.shade_smooth"))
-		}
-		steps = append(steps, bridge.Get("$3", "name"))
-		res, err := s.batch(ctx, req, "create mesh", steps...)
-		if err != nil {
-			return nil, err
-		}
-		name, err := nameOf(res[len(res)-1])
-		if err != nil {
-			return nil, err
-		}
-		return s.objectInfo(ctx, req, name)
+		return s.buildMesh(ctx, req, "create mesh", in)
 	})
 
 	add(s, &mcp.Tool{
@@ -338,14 +312,26 @@ func (s *Server) registerObjects() {
 
 	add(s, &mcp.Tool{
 		Name:        "blender_set_parent",
-		Description: "Parent one object to another (or clear its parent), keeping it where it is in the world by default.",
+		Description: "Parent one object to another (or clear its parent), keeping it where it is in the world by default. Give bone to attach rigidly to one bone of an armature.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in parentIn) (any, error) {
 		keep := in.KeepTransform == nil || *in.KeepTransform
+		if in.Bone != "" && in.Parent == "" {
+			return nil, fmt.Errorf("bone needs parent: the armature that has it")
+		}
 		steps := []bridge.Step{bridge.Get(bridge.Obj(in.Child)), bridge.Call("$0.matrix_world.copy")}
-		if in.Parent == "" {
-			steps = append(steps, bridge.Set("$0", map[string]any{"parent": nil}))
-		} else {
-			steps = append(steps, bridge.Set("$0", map[string]any{"parent": bridge.Ref(bridge.Obj(in.Parent))}))
+		switch {
+		case in.Parent == "":
+			steps = append(steps, bridge.Set("$0", map[string]any{"parent": nil, "parent_type": "OBJECT"}))
+		case in.Bone != "":
+			// Look the bone up first so a wrong name fails with Blender's
+			// KeyError rather than silently parenting to the armature.
+			steps = append(steps, bridge.Get(bridge.Item(bridge.Obj(in.Parent)+".data.bones", in.Bone)),
+				bridge.Set("$0", map[string]any{"parent": bridge.Ref(bridge.Obj(in.Parent)), "parent_type": "BONE", "parent_bone": in.Bone}),
+				// Setting matrix_world below solves the local transform
+				// against the bone, so no inverse is needed.
+				bridge.Call("$0.matrix_parent_inverse.identity"))
+		default:
+			steps = append(steps, bridge.Set("$0", map[string]any{"parent": bridge.Ref(bridge.Obj(in.Parent)), "parent_type": "OBJECT"}))
 			// Without the inverse, the child jumps by the parent's transform.
 			steps = append(steps, bridge.Set("$0", map[string]any{"matrix_parent_inverse": bridge.Ref("$0.parent.matrix_world.inverted()")}))
 		}
@@ -353,7 +339,11 @@ func (s *Server) registerObjects() {
 			steps = append(steps, bridge.Set("$0", map[string]any{"matrix_world": bridge.Ref("$1")}))
 		}
 		_, err := s.batch(ctx, req, "parent", steps...)
-		return map[string]any{"child": in.Child, "parent": in.Parent}, err
+		out := map[string]any{"child": in.Child, "parent": in.Parent}
+		if in.Bone != "" {
+			out["bone"] = in.Bone
+		}
+		return out, err
 	})
 
 	add(s, &mcp.Tool{
@@ -388,7 +378,13 @@ func (s *Server) registerObjects() {
 		Description: "Merge several mesh objects into one.",
 		Annotations: destructive,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in joinIn) (any, error) {
-		sel := append([]string{in.Into}, in.Objects...)
+		if in.Into == "" {
+			return nil, fmt.Errorf("into is required: the object the others merge into")
+		}
+		sel := dedupe(append([]string{in.Into}, in.Objects...))
+		if len(sel) < 2 {
+			return nil, fmt.Errorf("nothing to join: objects must name at least one object other than into %q", in.Into)
+		}
 		if _, err := s.batch(ctx, req, "join", bridge.Op("object.join", nil).Ctx(selection(in.Into, sel))); err != nil {
 			return nil, err
 		}
@@ -530,6 +526,7 @@ func (s *Server) objectInfo(ctx context.Context, req *mcp.CallToolRequest, name 
 			"visible":        "=_o.visible_get()",
 			"hide_render":    "hide_render",
 			"parent":         "parent.name",
+			"parent_bone":    "parent_bone",
 			"data":           "data.name",
 		}).Depth(3),
 		bridge.List(obj+".children", "name"),

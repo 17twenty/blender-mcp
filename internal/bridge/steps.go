@@ -47,6 +47,9 @@ func Op(name string, kwargs map[string]any) Step { return Step{"op": name, "kwar
 // Exec runs Python. Only the escape-hatch tool uses it.
 func Exec(code string) Step { return Step{"exec": code} }
 
+// Dir lists the public names on the object at path, sorted.
+func Dir(path string) Step { return Step{"dir": path} }
+
 // Array bulk-reads attr of every item in the collection at coll
 // (foreach_get), width values per item, as typ "float", "int" or "bool".
 // Decode the result with Floats or Ints.

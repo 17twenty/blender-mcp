@@ -111,7 +111,7 @@ checking and exporting assets.
 
 | | Blender Lab (as documented, January 2027) | this |
 |---|---|---|
-| How the agent makes changes | writes Python, which runs in Blender | 78 tools, most for a specific job; `execute_python` covers the rest |
+| How the agent makes changes | writes Python, which runs in Blender | 102 tools, most for a specific job; `execute_python` covers the rest |
 | Its documented examples | analysing a scene, finding and fixing problems, renaming data-blocks, documenting node setups | [building a lamp from nothing, and reworking an asset](#blender-mcp) |
 | Guards | none on generated code; its docs recommend a virtual machine, or a system without sensitive data | a [token](#security) on the connection; raw Python can be switched off; a read-only mode |
 | Install | an add-on, plus an `.mcpb` bundle or a source install | one binary, then `blender-mcp install` |

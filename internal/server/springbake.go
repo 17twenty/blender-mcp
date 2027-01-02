@@ -32,8 +32,8 @@ type springBakeIn struct {
 	Prefix     string           `json:"prefix,omitempty" jsonschema:"instead of bones: every bone whose name starts with this and whose parent's does not is a chain root"`
 	FrameStart *int             `json:"frame_start,omitempty" jsonschema:"first frame baked (default the scene's)"`
 	FrameEnd   *int             `json:"frame_end,omitempty" jsonschema:"last frame baked (default the scene's)"`
-	Stiffness  *float64         `json:"stiffness,omitempty" jsonschema:"0-1, how hard each joint is held to its animated shape relative to its parent, the same at any substeps: at 1 substep the fraction of the way pulled back per frame; a joint under gravity sits (9.81/fps²)(1-s)/s m off its shape, 7 mm at 24 fps for the default, while fast moves still swing; 1 follows the animation rigidly (default 0.7)"`
-	Damping    *float64         `json:"damping,omitempty" jsonschema:"0-1, fraction of a joint's velocity relative to the animation's own motion lost per frame; the default settles a swing to within 5% of the chain length about 0.8 s after the motion stops at 24 fps, 0.1 takes about 2 s; 1 never swings (default 0.25)"`
+	Stiffness  *float64         `json:"stiffness,omitempty" jsonschema:"0-1, how hard each joint is held to its animated shape relative to its parent: a bending spring between each bone and its parent that pulls both, so the swing (lag, overshoot, settling) is the same at any substeps; at 1 substep about the fraction of the way pulled back per frame; the groom at frame_start is the exact rest, while fast moves still swing; 1 follows the animation rigidly (default 0.7)"`
+	Damping    *float64         `json:"damping,omitempty" jsonschema:"0-1, fraction of a joint's velocity relative to the animation's own motion lost per frame; the default settles a swing to within 5% of the chain length about 0.5 s after the motion stops at 24 fps, 0.1 takes about 1.5 s; 1 never swings (default 0.25)"`
 	Gravity    any              `json:"gravity,omitempty" jsonschema:"m/s² straight down (default 9.81), or a world vector [x, y, z]"`
 	Drag       *float64         `json:"drag,omitempty" jsonschema:"0-1, fraction of a joint's world velocity lost per frame to air (default 0)"`
 	Substeps   *int             `json:"substeps,omitempty" jsonschema:"simulation steps per frame, 1-64 (default 4)"`
@@ -448,6 +448,9 @@ type springSim struct {
 	bones                 []springBone
 	prm                   springParams
 	h, kSub, dampF, dragF float64
+	alphaT                float64 // bending compliance per substep, α/h²
+	lam                   []vec3  // bending multipliers this substep
+	bendHit               []bool  // the bending target met a collider in this substep's first sweep
 	grav                  vec3
 	restInv               []quat // frame_start's animated rotations, inverted; nil for no rest term
 	restComp              []vec3 // the rest-equilibrium term per substep at frame_start
@@ -483,19 +486,26 @@ func newSpringSimBase(bones []springBone, p0 springPose, prm springParams) *spri
 	sub := float64(prm.substeps)
 	s := &springSim{
 		bones: bones, prm: prm,
-		h:     1 / (prm.fps * sub),
-		kSub:  subStiffness(prm.stiffness, sub),
-		dampF: math.Pow(1-prm.damping, 1/sub),
-		dragF: math.Pow(1-prm.drag, 1/sub),
-		fricF: math.Pow(1-springFriction, 1/sub),
-		x:     append([]vec3(nil), p0.tail...),
-		xPrev: append([]vec3(nil), p0.tail...),
-		aPrev: append([]vec3(nil), p0.tail...),
-		pred:  make([]vec3, n), q: make([]quat, n),
+		h:       1 / (prm.fps * sub),
+		kSub:    subStiffness(prm.stiffness, sub),
+		lam:     make([]vec3, n),
+		bendHit: make([]bool, n),
+		dampF:   math.Pow(1-prm.damping, 1/sub),
+		dragF:   math.Pow(1-prm.drag, 1/sub),
+		fricF:   math.Pow(1-springFriction, 1/sub),
+		x:       append([]vec3(nil), p0.tail...),
+		xPrev:   append([]vec3(nil), p0.tail...),
+		aPrev:   append([]vec3(nil), p0.tail...),
+		pred:    make([]vec3, n), q: make([]quat, n),
 		head: make([]vec3, n), tdir: make([]vec3, n),
 		length: make([]float64, n), connected: make([]bool, n),
 	}
 	s.grav = prm.gravity.scale(s.h * s.h)
+	if springBend && prm.stiffness > 0 && prm.stiffness < 1 {
+		k := prm.stiffness
+		s.alphaT = springBendScale * (1 - k) / k * sub * sub
+		s.kSub = 1 / (1 + s.alphaT)
+	}
 	for i, b := range bones {
 		s.q[i] = quatIdentity
 		s.connected[i] = b.parent >= 0 && p0.head[i].sub(p0.tail[b.parent]).len() < 1e-6
@@ -644,9 +654,22 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 			s.pred[i] = s.pred[i].add(r.rot(s.restComp[i]))
 		}
 	}
+	bend := s.alphaT > 0
+	if bend {
+		for i := range s.bones {
+			s.lam[i] = vec3{}
+			s.bendHit[i] = true
+			s.frame1(i, p, s.pred)
+			s.bend(i, p)
+			s.frame1(i, p, s.pred)
+		}
+	}
 	// Stiffness: pull toward the animated shape carried on the simulated
 	// parent.
 	for i := range s.bones {
+		if bend {
+			break
+		}
 		s.frame1(i, p, s.pred)
 		if s.kSub > 0 && s.length[i] > 1e-9 {
 			target := s.head[i].add(s.tdir[i].scale(s.length[i]))
@@ -671,6 +694,10 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 	for it := 0; it < springIterations; it++ {
 		for i, b := range s.bones {
 			s.frame1(i, p, s.pred)
+			if bend && it > 0 {
+				s.bend(i, p)
+				s.frame1(i, p, s.pred)
+			}
 			if s.length[i] < 1e-9 {
 				continue
 			}
@@ -760,6 +787,130 @@ func (s *springSim) step(p springPose, final bool, frame int, res *springResult)
 		}
 	}
 	s.prevXf = append(s.prevXf[:0], p.coll...)
+}
+
+// springBend selects the bending-constraint stiffness (G27): XPBD on the
+// direction of each bone relative to its simulated parent, solved with the
+// length constraints, with equal and opposite corrections on the parent.
+// False is the G23 pull on the predicted position, kept for comparison.
+var springBend = true
+
+// springBendScale scales the bending compliance α = scale·(1-k)/(k·fps²),
+// the same compliance as the G23 pull (kSub = 1/(1+α/h²)), so the rest
+// sag and the preroll's critical damping keep their meaning.
+const springBendScale = 1.0
+
+// bendMat is a 3x3 matrix, rows first.
+type bendMat [3][3]float64
+
+func (m bendMat) mulV(v vec3) vec3 {
+	return vec3{m[0][0]*v[0] + m[0][1]*v[1] + m[0][2]*v[2], m[1][0]*v[0] + m[1][1]*v[1] + m[1][2]*v[2], m[2][0]*v[0] + m[2][1]*v[1] + m[2][2]*v[2]}
+}
+
+func (m bendMat) tr() bendMat {
+	var t bendMat
+	for r := 0; r < 3; r++ {
+		for c := 0; c < 3; c++ {
+			t[r][c] = m[c][r]
+		}
+	}
+	return t
+}
+
+// aat adds w·m·mᵀ to k.
+func (k *bendMat) aat(m bendMat, w float64) {
+	for r := 0; r < 3; r++ {
+		for c := 0; c < 3; c++ {
+			k[r][c] += w * (m[r][0]*m[c][0] + m[r][1]*m[c][1] + m[r][2]*m[c][2])
+		}
+	}
+}
+
+// solve returns m⁻¹v by Cramer's rule.
+func (m bendMat) solve(v vec3) vec3 {
+	c0, c1, c2 := vec3{m[0][0], m[1][0], m[2][0]}, vec3{m[0][1], m[1][1], m[2][1]}, vec3{m[0][2], m[1][2], m[2][2]}
+	det := c0.dot(c1.cross(c2))
+	if math.Abs(det) < 1e-300 {
+		return vec3{}
+	}
+	return vec3{v.dot(c1.cross(c2)) / det, c0.dot(v.cross(c2)) / det, c0.dot(c1.cross(v)) / det}
+}
+
+// bend is one XPBD projection of bone i's bending constraint
+// C = tail - head - L·tdir, the offset of the tail from the animated
+// direction carried on the simulated parent. The target turns rigidly with
+// the parent about the parent's head, so C depends on the child's tail,
+// the parent's tail and the parent's head; all three move, with equal and
+// opposite corrections, so the constraint is conservative and a chain
+// gets the reaction on its parents instead of a follower force.
+func (s *springSim) bend(i int, p springPose) {
+	b := s.bones[i]
+	if s.length[i] < 1e-9 {
+		return
+	}
+	prm := s.prm
+	T := s.tdir[i].scale(s.length[i])
+	moved := false
+	if len(prm.colliders) > 0 && s.bendHit[i] {
+		// A target inside a collider is put against it, on the joint's
+		// side: pulling into the collider would be undone by the
+		// push-out every substep, leaving the pull's tangential part to
+		// slide the strand forever. Such a target depends on the
+		// collider, not only on the bones, so the collider takes the
+		// reaction: the child alone is pulled, and the parents are not
+		// shoved into the collider by a constraint it is blocking.
+		target, _ := segOut(s.head[i], s.head[i].add(T), prm.colliders, p.coll, s.inv, s.bnd, prm.margin, s.tdir[i], s.x[i])
+		if t2 := target.sub(s.head[i]); t2.sub(T).len() > 1e-12 {
+			T, moved = t2, true
+		}
+		// Only a target that met a collider in the first sweep is
+		// tested again in the iterations; they barely move it.
+		s.bendHit[i] = moved
+	}
+	at := s.alphaT
+	rhs := s.pred[i].sub(s.head[i]).sub(T).add(s.lam[i].scale(at)).scale(-1)
+	pp := b.parent
+	var r vec3
+	lp := 0.0
+	if s.connected[i] {
+		r = s.pred[pp].sub(s.head[pp])
+		lp = r.len()
+	}
+	if lp < 1e-9 || s.length[pp] < 1e-9 || moved {
+		dl := rhs.scale(1 / (1 + at))
+		s.lam[i] = s.lam[i].add(dl)
+		s.pred[i] = s.pred[i].add(dl)
+		return
+	}
+	u := r.scale(1 / lp)
+	// J·v = ((u × v) × T)/lp: how the target moves with the parent's tail.
+	var J, gb bendMat
+	for c := 0; c < 3; c++ {
+		var e vec3
+		e[c] = 1
+		col := u.cross(e).cross(T).scale(1 / lp)
+		for rr := 0; rr < 3; rr++ {
+			J[rr][c] = col[rr]
+			gb[rr][c] = -col[rr]
+		}
+		gb[c][c] -= 1
+	}
+	gp := s.bones[pp].parent
+	wa := 0.0
+	if s.connected[pp] && s.length[gp] > 1e-9 {
+		wa = 1
+	}
+	var K bendMat
+	K[0][0], K[1][1], K[2][2] = 1+at, 1+at, 1+at
+	K.aat(gb, 1)
+	K.aat(J, wa)
+	dl := K.solve(rhs)
+	s.lam[i] = s.lam[i].add(dl)
+	s.pred[i] = s.pred[i].add(dl)
+	s.pred[pp] = s.pred[pp].add(gb.tr().mulV(dl))
+	if wa > 0 {
+		s.pred[gp] = s.pred[gp].add(J.tr().mulV(dl))
+	}
 }
 
 // springFriction is the fraction of a joint's velocity along a collider,

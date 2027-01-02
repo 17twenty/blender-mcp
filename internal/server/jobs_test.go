@@ -122,19 +122,21 @@ func TestBackgroundJobs(t *testing.T) {
 		const frames = 200
 		start := s.must("blender_render_animation", anim("cancel", frames, "CYCLES", 32, true))
 		id := startedJob(t, start, "blender_render_animation")
-		// Let it render a frame or two.
-		deadline := time.Now().Add(time.Minute)
+		// Let it write a frame first: progress arrives while frame 1 is still
+		// rendering, and on a loaded machine cancelling then leaves nothing on
+		// disk, which is right but not what this checks.
+		deadline := time.Now().Add(2 * time.Minute)
 		for {
 			st := s.must("blender_job_status", map[string]any{"job_id": id})
 			if st.json["state"] != "running" {
 				t.Fatalf("ended before it could be cancelled: %s", st.text)
 			}
-			if p, _ := st.json["progress"].(map[string]any); p != nil {
-				t.Logf("progress before cancel: %v", p)
+			if done, _ := filepath.Glob(filepath.Join(dir, "cancel", "f*.png")); len(done) > 0 {
+				t.Logf("progress before cancel: %v", st.json["progress"])
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("no progress recorded: %s", st.text)
+				t.Fatalf("no frame written: %s", st.text)
 			}
 			time.Sleep(200 * time.Millisecond)
 		}

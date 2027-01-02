@@ -23,6 +23,8 @@ type hairShading struct {
 	RoughnessVariation *float64  `json:"roughness_variation,omitempty" jsonschema:"per-strand roughness spread, +/- this, 0-0.5 (default 0.05)"`
 	RootValue          *float64  `json:"root_value,omitempty" jsonschema:"brightness multiplier at the root, 0-2 (default 0.7: roots darker)"`
 	TipValue           *float64  `json:"tip_value,omitempty" jsonschema:"brightness multiplier at the tip, 0-2 (default 1.1: tips lighter)"`
+	EeveeValue         *float64  `json:"eevee_value,omitempty" jsonschema:"EEVEE only: brightness multiplier on the EEVEE output, 0-2 (default 0.8; EEVEE does not shadow strand on strand, so hair renders lighter there than in Cycles; raise it for sparse or thin hair, lower it for dense)"`
+	EeveeSpecular      *float64  `json:"eevee_specular,omitempty" jsonschema:"EEVEE only: Specular IOR Level of the EEVEE output, 0-1 (default 0.3; EEVEE has no anisotropy, so the sheen is round and spread over the groom rather than a band)"`
 }
 
 // hairPrefix names the nodes the tool adds, so they read as its own.
@@ -34,14 +36,6 @@ func orDefault(p *float64, d float64) float64 {
 	}
 	return *p
 }
-
-// eeveeValue and eeveeSpecular scale the EEVEE branch's brightness and
-// Specular IOR Level (Principled default 0.5) so its mean colour matches
-// the Cycles branch's.
-const (
-	eeveeValue    = 0.8
-	eeveeSpecular = 0.3
-)
 
 // hairGraph plans the shading nodes and links, and the values for the
 // Principled BSDF (linked by the caller under the name "BSDF").
@@ -60,12 +54,18 @@ func hairGraph(sh hairShading) (nodes []projNode, links []projLink, bsdf map[str
 	rv := orDefault(sh.RoughnessVariation, 0.05)
 	root := orDefault(sh.RootValue, 0.7)
 	tip := orDefault(sh.TipValue, 1.1)
+	// The EEVEE branch's brightness and Specular IOR Level (Principled
+	// default 0.5): the defaults make its mean colour match the Cycles
+	// branch's on the hair shading EEVEE test scene and on a character.
+	eeveeValue := orDefault(sh.EeveeValue, 0.8)
+	eeveeSpecular := orDefault(sh.EeveeSpecular, 0.3)
 	for _, c := range []struct {
 		name      string
 		v, lo, hi float64
 	}{
 		{"roughness", rough, 0, 1}, {"anisotropic", aniso, 0, 1}, {"strand_variation", sv, 0, 0.5},
 		{"hue_variation", hv, 0, 0.1}, {"roughness_variation", rv, 0, 0.5}, {"root_value", root, 0, 2}, {"tip_value", tip, 0, 2},
+		{"eevee_value", eeveeValue, 0, 2}, {"eevee_specular", eeveeSpecular, 0, 1},
 	} {
 		if c.v < c.lo || c.v > c.hi {
 			return nil, nil, nil, fmt.Errorf("shading.%s must be %g-%g, got %g", c.name, c.lo, c.hi, c.v)
@@ -112,8 +112,9 @@ func hairGraph(sh hairShading) (nodes []projNode, links []projLink, bsdf map[str
 	// isotropic sheen over the whole groom instead of a band, on diffuse
 	// that is never shadowed between strands. The Cycles output above is
 	// kept for Cycles only; EEVEE gets its own BSDF on the same colour with
-	// the brightness and the specular scaled down to match Cycles' mean
-	// colour (measured in the hair shading EEVEE test and on a character).
+	// the brightness and the specular scaled down (eevee_value, eevee_specular)
+	// to match Cycles' mean colour (measured in the hair shading EEVEE test
+	// and on a character).
 	node("EEVEE Value", "ShaderNodeMath", map[string]any{"1": eeveeValue}, map[string]any{"operation": "MULTIPLY"})
 	link("Value", "Value", "EEVEE Value", "0")
 	node("EEVEE Colour", "ShaderNodeHueSaturation", map[string]any{"Color": []float64{base[0], base[1], base[2], 1}}, nil)
